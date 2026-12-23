@@ -1,31 +1,46 @@
 # Cubase MCP for Windows
 
-[English](README.md) · **简体中文** · [离线试用](#离线试用) · [连接 Cubase](#连接-cubase) · [工具索引](docs/TOOLS.md) · [反馈](#反馈)
+[English](README.md) · **简体中文** · [工具索引](docs/TOOLS.md) · [连接 Cubase](#连接-cubase) · [离线试用](#离线试用) · [反馈](#反馈)
 
-用 Claude、Codex、Cursor 或其他本地 MCP 客户端，在 **Cubase Pro 15** 里改 MIDI、调合成器音色、写混音自动化、导出分轨。选中一段，告诉助手想怎么改，然后按下播放，直接在原工程里听效果。
+通过 Claude、Codex、Cursor 等本地 MCP 客户端操作 **Cubase Pro 15**。默认提供 **81 个工具**、[8 个资源与 6 个提示词](docs/TOOLS.md#mcp-resources-8)。可指定当前选区、轨道名，也能精确到单个音符、自动化点或插件实例。
 
-> 把选中的钢琴段落连同踏板一起复制到第 9 小节。只改副本，把 低于 C3 的音符力度都减 8，落点和时值别动。
+**实机要求**为 Windows 10/11 x64、指纹匹配的 `Cubase15.exe` **15.0.30.287** 和自行编译的原生桥。[检查兼容性](#连接-cubase) · [使用声明](NOTICE.md)
 
-![离线 MIDI 测试中的键盘、贝斯与延音踏板。第一组音符结束后 113 tick 才松开踏板，第 3 拍速度从 120 降到 104 BPM。](docs/midi-roundtrip.svg)
+## Cubase 功能覆盖
 
-**手指离键后，踏板又踩了 113 tick。** 图里的[离线 MIDI 示例](scripts/midi_roundtrip.py)在第 480 tick 松键，第 593 tick 松踏板。你可以把它拆成单轨再合并，脚本会逐个比对 MIDI 事件，连松踏板的时机和第 3 拍的变速都会核对。
-
-**连接真实工程**需要 Windows 10 或 11（x64）和指纹匹配的 `Cubase15.exe` **15.0.30.287**。原生桥需要自行编译。**离线试用 MIDI 和预设编辑**无需安装 Cubase 或原生桥。[检查兼容性](#连接-cubase) · [源码与使用说明](NOTICE.md)
-
-## 写歌时可以怎么用
-
-| 制作场景 | 可以这样告诉助手 |
+| Cubase 对象 | 支持的操作 |
 | --- | --- |
-| 弯音收得太早 | 把这段最后一个弯音点向后移 12 tick，其他点和音符都别动。 |
-| 和弦里只想弯一个音 | 看一下这个乐器支持哪些 Note Expression 类型。如果能调音高，只给最后一个和弦的最高音加弯音。 |
-| 只想让最后一个字带回声 | 第 8 小节最后一拍，把人声的发送 2 从 −26 dB 推到 −8 dB，第 9 小节一开始就收回去。 |
-| 两只噪声门重名 | 把 Trigger 这条 MIDI 轨送到 Pad 的第 3 个插入槽里那只 Gate，Bass 上那只别动。 |
-| 合成器的尾音太长 | 这份 Vital 预设的 ENV 1 Release 改成 85 ms，另存一份，保留原版。 |
-| 给混音师交分轨 | 把 Kick 和 Snare 的第 1 至 8 小节分别导出成 24 位 WAV，保留我现在的静音和独奏设置。 |
+| [工程与历史](docs/TOOLS.md#project--session-11) | 启动或连接宿主，新建、打开、切换、保存、另存及关闭工程，原生撤销与重做。 |
+| [工程窗口与选区](docs/TOOLS.md#project--session-11) | 读取轨道、Part 和事件，混选多类轨道，选中 Part，缩放到指定小节，收起下方区。 |
+| [走带控制](docs/TOOLS.md#transport-tempo--markers-5) | 播放、停止、按小节或秒定位、设置左右定位器、开关循环与节拍器、跳转标记。 |
+| [速度/拍号/标记](docs/TOOLS.md#transport-tempo--markers-5) | 设置固定速度，编辑跳变或渐变速度节点、拍号变化、位置标记和循环标记。 |
+| [轨道与文件夹](docs/TOOLS.md#tracks-folders-parts--audio-events-16) | 批量创建 MIDI、乐器、音频、编组、FX 和文件夹轨。改名、排序、着色、归入文件夹、展开、折叠、删除。为支持的轨道切换单声道或立体声，加载多轨预设。 |
+| [MIDI Part](docs/TOOLS.md#tracks-folders-parts--audio-events-16) | 新建、移动、修剪、滑移、拉伸、切分、粘合和删除。可连同 CC 跨轨或多次复制。 |
+| [音频事件](docs/TOOLS.md#tracks-folders-parts--audio-events-16) | 导入 WAV，移动、裁剪、切分、成组复制、删除。设置事件增益、静音、淡入淡出和交叉淡化。 |
+| [键盘编辑器](docs/TOOLS.md#midi-notes-expression--controllers-18) | 读取选中音符，逐音或批量改音高、力度、落点、时值和静音。支持三连音量化、摇摆、移调、连奏、力度渐变及写入和弦。 |
+| [MIDI 控制器](docs/TOOLS.md#midi-notes-expression--controllers-18) | 读写 CC、弯音、通道触后、复音触后、Program Change 和 SysEx。绘制 CC 渐变，改音符或 CC 的 MIDI 通道。 |
+| [Note Expression](docs/TOOLS.md#midi-notes-expression--controllers-18) | 为支持的 VST3 乐器读取、添加、修改和删除单个音符的表情曲线点。 |
+| [MixConsole](docs/TOOLS.md#mixer-routing--automation-14) | 读写推子、声相、静音和独奏。临时调整后按需恢复。读取通道峰值、削波、主输出 LUFS、LRA 和真峰值。 |
+| [输入输出与发送](docs/TOOLS.md#mixer-routing--automation-14) | 查询可选目标，设置音频输入输出、MIDI 端口和通道。调整发送 1–8 的目标、电平、声相及推子前后位置，连接侧链。 |
+| [自动化](docs/TOOLS.md#mixer-routing--automation-14) | 读写音量、声相、静音、发送电平和插件参数曲线。按点 ID 一次修改多个值，保留各点时间和曲线形状。显示或收起已用自动化。 |
+| [通道条](docs/TOOLS.md#mixer-routing--automation-14) | 查看 6 个槽位，加载或移除内置模块，批量调整模块参数。 |
+| [VST 乐器与插入](docs/TOOLS.md#plugins-synth-patching--kontakt-8-10) | 搜索、加载和移除插件。查看实例，移动、重排或旁通插入效果。按插件提供的显示单位或归一化值调参，读回实际值。 |
+| [音色与 Kontakt 8](docs/TOOLS.md#plugins-synth-patching--kontakt-8-10) | 加载预设，为支持的合成器保存和恢复轨上快照。管理 Kontakt 8 机架、音色槽、快照、控制映射及各槽的 MIDI 和音频输出路由。 |
+| [素材与 MediaBay](docs/TOOLS.md#media-export--batch-execution-7) | 查询 MediaBay 本地缓存，按名称、插件、调性或 BPM 搜索素材，预听 WAV。 |
+| [文件与渲染](docs/TOOLS.md#media-export--batch-execution-7) | 在 MIDI Part 与 MIDI 文件间导入导出。混缩总线，按名称、选区或全部通道分轨导出 WAV，无需改静音或独奏。支持就地渲染和 WAV 文件校验。 |
 
-[试试音色编辑和等响 A/B](#音色设计与试听) · [查看默认提供的 81 个工具](docs/TOOLS.md)
+[完整工具清单](docs/TOOLS.md) · [参数定义](docs/tools.full.json) · [导出选项](docs/INTERACTION.md) · [Kontakt 8](docs/UPGRADE-1.3.md)
 
-[分轨导出](docs/INTERACTION.md)会分别渲染指定的 Cubase 通道，原有的静音、独奏和路由仍会影响结果。如果想在工程里直接得到一条新的音频轨，可以用 **Render in Place（就地渲染）**。
+**批量操作**可以通过 [`cubase_batch`](docs/STDIO-CLIENT.md) 引用上一步的结果，例如新建编组后，直接用返回的 ID 把多条轨道路由到这个编组。每一步单独报告结果，撤销沿用 Cubase 原生历史，一次批处理可能对应多次撤销。
+
+## 文件工具与可选扩展
+
+- **标准 MIDI 文件**可离线检查、拆分与合并。
+- **表情映射**可在 Cubase 15 的 `.expressionmap` 文件中按 Sound Slot 分别设置起音提前量（Attack Compensation）和切换提前量（Separation）。编辑文件不会移动 MIDI 音符或自动给轨道指派映射。
+- **[合成器预设](docs/SYNTH.md)**支持离线查看、修改和对比 Serum 2、Vital 和 Phase Plant 的部分预设格式。启用[离线合成器宿主](extensions/synth-host/README.md)后，可用本机安装的 VST3 从 Init 开始做音色、重载核对和等响 A/B 试听，涵盖 Spire 和 NEXUS。各插件支持范围见指南。
+- **[Cubase Listen](extensions/codex-listen/README.md)** 可按小节或时间范围截取总线音频，把两次回放匹配响度后对比。需要单独的 MCP 入口、VST3 监听插件和支持接收音频的客户端。
+
+两个扩展默认关闭，需使用自己的 [Steinberg VST 3 SDK](https://github.com/steinbergmedia/vst3sdk) 在本机编译。另有 [`maintenance` 工具集](docs/TOOLS.md#maintenance-tools-maintenance-profile-only--3)，额外提供窗口控制、截图和 Cubase 命令三个工具。
 
 ## 离线试用
 
@@ -43,6 +58,15 @@ $python = ".\.venv\Scripts\python.exe"
 最后一行应为 `PASS | Type 1 | 480 PPQ | 3 tracks | tempo, notes, channels and pedal events preserved`。脚本会在本机启动临时 MCP 服务，使用临时文件，全程无需打开 Cubase。
 
 使用 Python 3.12 或 3.13 时，把 `py` 命令里的版本换成对应版本，安装依赖那一行改为 `& $python -m pip install .`。
+
+<details>
+<summary>查看离线示例中的音符、踏板和速度变化</summary>
+
+![离线 MIDI 测试中的键盘、贝斯与延音踏板。第一组音符结束后 113 tick 才松开踏板，第 3 拍速度从 120 降到 104 BPM。](docs/midi-roundtrip.svg)
+
+**手指离键后，踏板又踩了 113 tick。** 图里的[离线 MIDI 示例](scripts/midi_roundtrip.py)在第 480 tick 松键，第 593 tick 松踏板。你可以把它拆成单轨再合并，脚本会逐个比对 MIDI 事件，连松踏板的时机和第 3 拍的变速都会核对。
+
+</details>
 
 <details>
 <summary>试改 Vital 预设、列出默认的 81 个工具，或运行单元测试</summary>
@@ -177,19 +201,6 @@ claude mcp add cubase -- "C:\path\to\cubase-mcp\.venv\Scripts\python.exe" -I -m 
 | `CUBASE_MCP_SYNTH_HOST` | *（未设置）* | 指向本地构建的 `host.json`，用于启用离线 VST3 试听与 Init 建音色 |
 
 </details>
-
-## 音色设计与试听
-
-用 [synth_patch](docs/SYNTH.md) 查看和局部修改 Serum 2、Vital、Phase Plant、Spire 和 NEXUS 支持的预设。[Kontakt 8](docs/UPGRADE-1.3.md) 另有机架、快照和路由操作。
-
-如果想试听，可以用自己的 [Steinberg VST 3 SDK](https://github.com/steinbergmedia/vst3sdk) 编译下面两个可选扩展。两者默认都关闭。
-
-- [离线合成器宿主](extensions/synth-host/README.md)在独立进程中加载已安装的 VST3 插件，支持从 Init 开始做音色、重载检查和等响 A/B 试听。
-- [Cubase Listen](extensions/codex-listen/README.md)通过单独的入口和明确启用的 VST3 监听插件，截取工程总线上的一段音频。
-
-装好并开启 Cubase Listen 之后，可以试试这句。
-
-> 先把混音的第 9 至 12 小节录成 A。等我改完再把同一段录成 B，匹配响度后让我对比一下。
 
 ## 反馈
 

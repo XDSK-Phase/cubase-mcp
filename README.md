@@ -1,31 +1,46 @@
 # Cubase MCP for Windows
 
-**English** · [简体中文](README.zh-CN.md) · [Try it offline](#try-it-offline) · [Connect Cubase](#connect-cubase) · [Tool reference](docs/TOOLS.md) · [Feedback](#feedback)
+**English** · [简体中文](README.zh-CN.md) · [Tool index](docs/TOOLS.md) · [Connect Cubase](#connect-cubase) · [Try offline](#try-it-offline) · [Feedback](#feedback)
 
-Edit MIDI, shape synth patches, automate a mix and export stems in **Cubase Pro 15** with Claude, Codex, Cursor or another local MCP client. Select a part, describe the change and press play in the same project.
+Control **Cubase Pro 15** from Claude, Codex, Cursor or another local MCP client. The default profile includes **81 tools**, [8 resources and 6 prompts](docs/TOOLS.md#mcp-resources-8). Target a selection, a named track or an individual note, automation point or plug-in instance.
 
-> “Copy the selected piano part to bar 9, pedal and all. On the copy, lower the velocity of every note below C3 by 8. Leave the timing alone.”
+**Live control** requires Windows 10 or 11 x64 and a matching `Cubase15.exe` **15.0.30.287**. Build the native bridge from source. [Check compatibility](#connect-cubase) · [Usage terms](NOTICE.md)
 
-![MIDI test showing keys, bass and sustain. CC64 is released 113 ticks after the first notes end, before the tempo drops from 120 to 104 BPM.](docs/midi-roundtrip.svg)
+## Cubase controls
 
-**The pedal comes up 113 ticks after the keys.** Run the [offline MIDI example](scripts/midi_roundtrip.py) to split this file into tracks and merge them again. The test checks every event, including the pedal release at tick 593 and the tempo change on beat 3.
-
-**Live editing** requires Windows 10 or 11 (x64) and a verified match for `Cubase15.exe` **15.0.30.287**. You build the bridge from source. You can **try MIDI and preset editing offline** without a DAW or bridge. [Check compatibility](#connect-cubase) · [Source and usage terms](NOTICE.md)
-
-## What would you change in your session?
-
-| In Cubase | Ask your assistant |
+| Cubase feature | Available operations |
 | --- | --- |
-| A bend lands too early | “Move the last pitch bend point in this part 12 ticks later. Keep the notes and the rest of the bend where they are.” |
-| One note needs expression | “What Note Expression types does this instrument support? If it offers tuning, bend only the top note of the last chord.” |
-| The delay should catch one word | “On the vocal, raise Send 2 from −26 to −8 dB over the last beat of bar 8. Bring it back down on bar 9.” |
-| Two gate plug-ins share a name | “Route the Trigger MIDI track to the gate in insert 3 on Pad. Leave the one on Bass alone.” |
-| A synth tail is too long | “Set ENV 1 Release in this Vital preset to 85 ms and save a new copy. Keep the original.” |
-| You need stems | “Export bars 1–8 of Kick and Snare as separate 24-bit WAVs. Keep my mute and solo settings.” |
+| [Projects & history](docs/TOOLS.md#project--session-11) | Launch or connect to Cubase. Create, open, switch, save, copy and close projects. Check undo status, undo and redo. |
+| [Project window](docs/TOOLS.md#project--session-11) | Read tracks, MIDI parts, audio events and the current selection. Select tracks of different types or MIDI parts, zoom to bars and hide the Lower Zone. |
+| [Transport](docs/TOOLS.md#transport-tempo--markers-5) | Play, stop, locate by bar or second, set left and right locators, toggle cycle and metronome, jump to markers. |
+| [Tempo, signature & marker tracks](docs/TOOLS.md#transport-tempo--markers-5) | Set a fixed tempo or edit jumps and ramps. Add, change or delete time signatures, position markers and cycle markers. |
+| [Tracks & folders](docs/TOOLS.md#tracks-folders-parts--audio-events-16) | Create MIDI, instrument, audio, group, FX and folder tracks in batches. Rename, reorder, color, group, fold or delete. Switch mono/stereo where supported and load multi-track presets. |
+| [MIDI parts](docs/TOOLS.md#tracks-folders-parts--audio-events-16) | Create, move, trim, slip, stretch, split, glue and delete parts. Copy notes with their CC events to another track or multiple positions. |
+| [Audio events](docs/TOOLS.md#tracks-folders-parts--audio-events-16) | Import WAVs. Move, trim, split, duplicate groups or delete. Set event gain, mute, fades and crossfades. |
+| [Key Editor](docs/TOOLS.md#midi-notes-expression--controllers-18) | Read selected notes. Edit pitch, velocity, timing, length and mute. Write chords, transpose, apply legato, ramp velocity or quantize with triplets, strength and swing. |
+| [MIDI controllers](docs/TOOLS.md#midi-notes-expression--controllers-18) | Edit CC, pitch bend, channel and poly pressure, program changes and SysEx. Draw CC ramps and change note or CC channels. |
+| [Note Expression](docs/TOOLS.md#midi-notes-expression--controllers-18) | Read, add, edit and delete expression points on individual notes for supported VST3 instruments. |
+| [MixConsole](docs/TOOLS.md#mixer-routing--automation-14) | Set faders, pan, mute and solo, with optional temporary changes and restore. Read channel peaks, clipping, master LUFS, LRA and true peak. |
+| [Audio & MIDI routing](docs/TOOLS.md#mixer-routing--automation-14) | List native choices, route inputs and outputs, set MIDI ports and channels. Set send 1–8 destinations, levels, pan and pre/post fader. Connect plug-in sidechains. |
+| [Automation](docs/TOOLS.md#mixer-routing--automation-14) | Edit volume, pan, mute, send levels and plug-in curves. Set different values by point ID in one call, keeping times and shapes. Show or hide used lanes. |
+| [Channel Strip](docs/TOOLS.md#mixer-routing--automation-14) | Inspect all six slots, load or clear built-in modules and edit their parameters in batches. |
+| [VST instruments & inserts](docs/TOOLS.md#plugins-synth-patching--kontakt-8-10) | Find, load and remove plug-ins. Inspect instances, move, reorder or bypass inserts. Set parameters in native display units where available or use normalized values. Read back the result. |
+| [Presets & Kontakt 8](docs/TOOLS.md#plugins-synth-patching--kontakt-8-10) | Load presets. Snapshot, apply and restore supported synth patches on a track. Manage Kontakt 8 multis, slots, snapshots, control mappings and per-slot MIDI and output routing. |
+| [MediaBay & local media](docs/TOOLS.md#media-export--batch-execution-7) | Query the local MediaBay cache. Search libraries by name, plug-in, key or BPM and preview WAVs. |
+| [Import & export](docs/TOOLS.md#media-export--batch-execution-7) | Import or export a MIDI part. Mix down a bus, export named, selected or all channels as separate WAVs without toggling mute or solo, use Render in Place and verify WAV files. |
 
-[Explore synth editing and audio A/B](#sound-design-and-listening) · [Browse all 81 default tools](docs/TOOLS.md)
+[All tool names and profiles](docs/TOOLS.md) · [Parameter schemas](docs/tools.full.json) · [Export options](docs/INTERACTION.md) · [Kontakt 8](docs/UPGRADE-1.3.md)
 
-The [stem exporter](docs/INTERACTION.md) renders each chosen Cubase channel separately. Existing mutes, solos and routing still affect the audio. For a new audio track inside the project, ask for **Render in Place**.
+**Batch edits.** [`cubase_batch`](docs/STDIO-CLIENT.md) can pass the track ID from one step to the next, for example to create a group and route several channels to it. Each step reports its own result. Cubase controls undo history, so one batch can take several undo steps.
+
+## File tools and optional extensions
+
+- **Standard MIDI files.** Inspect, split and merge tracks offline.
+- **Expression Maps.** In Cubase 15 `.expressionmap` files, set Attack Compensation (note advance) and Separation (switch lead) per Sound Slot. File edits leave MIDI notes and live track assignments untouched.
+- **[Synth presets](docs/SYNTH.md).** Inspect, edit and compare supported Serum 2, Vital and Phase Plant files offline. The optional [synth host](extensions/synth-host/README.md) adds Init patches, reload checks and loudness-matched A/B auditioning with installed VST3s, including Spire and NEXUS. Support varies by plug-in.
+- **[Cubase Listen](extensions/codex-listen/README.md).** Capture a bar or time range from a live bus and compare two takes at matched loudness. Requires a separate MCP entry point, a VST3 tap and a client that accepts audio.
+
+Both extensions are off by default. Build them locally with your own [Steinberg VST 3 SDK](https://github.com/steinbergmedia/vst3sdk). The [maintenance profile](docs/TOOLS.md#maintenance-tools-maintenance-profile-only--3) separately adds three tools for window control, screenshots and Cubase commands.
 
 ## Try it offline
 
@@ -43,6 +58,15 @@ $python = ".\.venv\Scripts\python.exe"
 Look for `PASS | Type 1 | 480 PPQ | 3 tracks | tempo, notes, channels and pedal events preserved`. The script starts a local MCP server and uses temporary files. It never opens Cubase.
 
 For Python 3.12 or 3.13, select that version in the `py` command and install with `& $python -m pip install .` instead of the constrained install.
+
+<details>
+<summary>View the notes, pedal and tempo changes in the offline test</summary>
+
+![MIDI test showing keys, bass and sustain. CC64 is released 113 ticks after the first notes end, before the tempo drops from 120 to 104 BPM.](docs/midi-roundtrip.svg)
+
+**The pedal comes up 113 ticks after the keys.** Run the [offline MIDI example](scripts/midi_roundtrip.py) to split this file into tracks and merge them again. The test checks every event, including the pedal release at tick 593 and the tempo change on beat 3.
+
+</details>
 
 <details>
 <summary>Try a Vital preset, list the 81 default tools or run the tests</summary>
@@ -177,17 +201,6 @@ claude mcp add cubase -- "C:\path\to\cubase-mcp\.venv\Scripts\python.exe" -I -m 
 | `CUBASE_MCP_SYNTH_HOST` | *(unset)* | Path to locally built `host.json` to enable offline VST3 auditioning & Init patching |
 
 </details>
-
-## Sound design and listening
-
-Use [synth_patch](docs/SYNTH.md) to inspect and edit supported Serum 2, Vital, Phase Plant, Spire and NEXUS presets. [Kontakt 8](docs/UPGRADE-1.3.md) has separate rack, snapshot and routing controls.
-
-For audio, build the optional extensions with your own [Steinberg VST 3 SDK](https://github.com/steinbergmedia/vst3sdk). Both are off by default.
-
-- [Offline synth host](extensions/synth-host/README.md) loads installed VST3 plug-ins in isolation for Init patches, preset reload checks and loudness-matched A/B playback.
-- [Cubase Listen](extensions/codex-listen/README.md) uses an opt-in VST3 tap and a separate entry point to capture a phrase from a live bus.
-
-Want to hear a change in context? With Cubase Listen installed and enabled, try “Capture bars 9–12 of the mix as A. Wait for my edit, then capture those bars as B and match their loudness.”
 
 ## Feedback
 
