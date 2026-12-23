@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="316" viewBox="0 0 1120 316" role="img" aria-labelledby="title desc">
+  <title id="title">One bar from the Cubase MCP offline MIDI test</title>
+  <desc id="desc">Keys and bass start at ticks 0 and 960. Both notes on beat one end at tick 480. CC64 drops at tick 593, 113 ticks later. Tempo changes from 120 to 104 BPM at tick 960.</desc>
+  <defs>
+    <linearGradient id="paper" x2="1" y2=".4">
+      <stop stop-color="#111c35"/><stop offset="1" stop-color="#0d1527"/>
+    </linearGradient>
+    <linearGradient id="keys"><stop stop-color="#52d4ed"/><stop offset="1" stop-color="#74e7c7"/></linearGradient>
+    <linearGradient id="bass"><stop stop-color="#a697ff"/><stop offset="1" stop-color="#d1aaff"/></linearGradient>
+    <pattern id="grid" x="192" y="0" width="224" height="316" patternUnits="userSpaceOnUse">
+      <path d="M0 60V292" stroke="#576883" stroke-width="2"/>
+      <path d="M56 73V292 M112 73V292 M168 73V292" stroke="#24334d"/>
+    </pattern>
+  </defs>
+  <rect width="1120" height="316" rx="18" fill="url(#paper)"/>
+  <path d="M192 44H640V56H192Z" fill="#214457"/>
+  <path d="M640 44H1088V56H640Z" fill="#373561"/>
+  <rect x="192" width="896" height="316" fill="url(#grid)"/>
+  <path d="M1088 60V292 M30 149H1088 M30 224H1088 M30 73H1088" stroke="#344361"/>
+  <g font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="20" font-weight="600">
+    <text x="32" y="46" fill="#e7edfa">4/4</text>
+    <text x="78" y="46" fill="#a4b5d5" font-size="17">480 PPQ</text>
+    <g fill="#c0cde6" font-size="17">
+      <text x="192" y="33">1</text><text x="416" y="33">2</text>
+      <text x="640" y="33">3</text><text x="864" y="33">4</text>
+    </g>
+    <path d="M192 50H630 M640 50H1088" stroke="#d4e5ff" stroke-width="1.2" opacity=".32"/>
+    <g font-size="18">
+      <text x="208" y="33" fill="#79efd3">120 BPM</text><text x="656" y="33" fill="#cfbbff">104 BPM</text>
+    </g>
+    <g font-size="23">
+      <text x="73" y="119" fill="#8cefdc">Keys</text><text x="73" y="194" fill="#c9baff">Bass</text>
+      <text x="73" y="267" fill="#ffc476">CC64</text>
+    </g>
+    <g fill="#8cefdc">
+      <rect x="32" y="101" width="8" height="20" rx="2"/><rect x="43" y="101" width="8" height="20" rx="2"/><rect x="54" y="101" width="8" height="20" rx="2"/>
+    </g>
+    <path d="M32 186H36L41 175L47 197L53 181L57 186H62" fill="none" stroke="#c9baff" stroke-width="3.3" stroke-linejoin="round"/>
+    <path d="M32 266H39V251H54V266H62" stroke="#ffc476" stroke-width="3" fill="none" stroke-linejoin="round"/>
+    <g fill="url(#keys)">
+      <rect x="192" y="109" width="224" height="30" rx="5"/><rect x="640" y="83" width="168" height="30" rx="5"/>
+    </g>
+    <g fill="url(#bass)">
+      <rect x="192" y="184" width="224" height="30" rx="5"/><rect x="640" y="158" width="168" height="30" rx="5"/>
+    </g>
+    <g fill="#0d1b32" font-weight="700" font-size="19">
+      <text x="205" y="131">C3</text><text x="653" y="105">D3</text>
+      <text x="205" y="206">C1</text><text x="653" y="180">D1</text>
+    </g>
+    <path d="M192 245H468.733V282H192Z" fill="#ffb652" opacity=".12"/>
+    <path d="M416 73V282" stroke="#ffbf6c" stroke-dasharray="4 4" stroke-width="1.6"/>
+    <path d="M192 245H468.733V282H1088" stroke="#ffbd6a" stroke-width="3" fill="none"/>
+    <circle cx="192" cy="245" r="5" fill="#ffbd6a"/><circle cx="468.733" cy="282" r="5" fill="#ffbd6a"/>
+    <path d="M416 263H468.733 M416 258V268 M468.733 258V268" fill="none" stroke="#ffc476" stroke-width="2"/>
+    <text x="484" y="269" fill="#ffce8b" font-weight="700" font-size="21">+113 ticks</text>
+  </g>
+</svg>
