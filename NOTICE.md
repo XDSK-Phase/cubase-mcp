@@ -13,6 +13,10 @@ This repository makes source code publicly available for inspection and local us
 ### Trademarks & Non-Affiliation
 Cubase and VST are registered trademarks of Steinberg Media Technologies GmbH. Other product names, plug-in names, and trademarks mentioned in this repository remain the property of their respective owners. This project is not affiliated with, sponsored by, or endorsed by Steinberg Media Technologies GmbH, Yamaha Corporation, or any referenced plug-in vendor.
 
+### AI-Assisted Development
+
+The maintainer used Gemini 4 Neon (Google), Claude (Anthropic) and GPT (OpenAI, through ChatGPT and Codex) to develop Cubase MCP. The maintainer decides which changes to publish and is responsible for releases. These credits do not imply sponsorship or endorsement by the providers. See [Project contributors](CONTRIBUTORS.md).
+
 ### Third-Party References & Dependencies
 - **Steinberg VST 3 SDK**: The optional extensions (`extensions/synth-host` and `extensions/codex-listen`) require you to supply your own copy of the [Steinberg VST 3 SDK](https://github.com/steinbergmedia/vst3sdk). Retain and comply with the license and notices of the SDK version you build against. Licensing of the VST 3 SDK does not grant authorization over undocumented Cubase internal interfaces.
 - **Format References**:
@@ -35,6 +39,10 @@ Cubase and VST are registered trademarks of Steinberg Media Technologies GmbH. O
 
 ### 商标与非隶属声明
 Cubase、VST 为 Steinberg Media Technologies GmbH 的商标。仓库中提及的其他软件、插件与商标均归各自权利人所有。本项目与 Steinberg Media Technologies GmbH、Yamaha Corporation 及任何提及的插件厂商无隶属关系，亦未获其赞助或背书。
+
+### AI 辅助开发声明
+
+本项目在开发过程中使用了 Google 的 Gemini 4 Neon、Anthropic 的 Claude，以及 OpenAI 的 GPT（通过 ChatGPT 和 Codex）。维护者决定采纳哪些改动，并对发布的版本负责。列出这些工具不代表相关厂商赞助或认可本项目。详见[项目贡献者名单](CONTRIBUTORS.md#简体中文)。
 
 ### 第三方参考与依赖
 - **Steinberg VST 3 SDK**：可选扩展（`extensions/synth-host` 与 `extensions/codex-listen`）需由用户自行提供 [Steinberg VST 3 SDK](https://github.com/steinbergmedia/vst3sdk)，并保留与遵守所用 SDK 版本的许可及声明。SDK 许可不代表对 Cubase 非公开内部接口的授权。

@@ -1,6 +1,6 @@
 # Cubase MCP for Windows
 
-[English](README.md) · **简体中文** · [工具索引](docs/TOOLS.md) · [连接 Cubase](#连接-cubase) · [离线试用](#离线试用) · [反馈](#反馈)
+[English](README.md) · **简体中文** · [工具索引](docs/TOOLS.md) · [连接 Cubase](#连接-cubase) · [离线试用](#离线试用) · [反馈](#反馈) · [贡献者](#贡献者)
 
 通过 Claude、Codex、Cursor 等本地 MCP 客户端操作 **Cubase Pro 15**。默认提供 **81 个工具**、[8 个资源与 6 个提示词](docs/TOOLS.md#mcp-resources-8)。可指定当前选区、轨道名，也能精确到单个音符、自动化点或插件实例。
 
@@ -201,6 +201,16 @@ claude mcp add cubase -- "C:\path\to\cubase-mcp\.venv\Scripts\python.exe" -I -m 
 | `CUBASE_MCP_SYNTH_HOST` | *（未设置）* | 指向本地构建的 `host.json`，用于启用离线 VST3 试听与 Init 建音色 |
 
 </details>
+
+## 贡献者
+
+[**XDSK-Phase**](https://github.com/XDSK-Phase) 发起并维护 Cubase MCP。三方 AI 助手在开发中承担了不同的工作。
+
+- **Gemini 4 Neon**（Google）提出了精简 MCP 工具清单的主要思路。
+- **Claude**（Anthropic）承担了与 Cubase 互操作所需的大部分逆向分析工作。
+- **GPT**（OpenAI，通过 ChatGPT 和 Codex）负责后续盲测、主体代码优化、项目构建和维护。
+
+[项目贡献者名单与 AI 开发协助说明](CONTRIBUTORS.md#简体中文)
 
 ## 反馈
 

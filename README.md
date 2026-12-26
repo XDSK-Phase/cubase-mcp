@@ -1,6 +1,6 @@
 # Cubase MCP for Windows
 
-**English** · [简体中文](README.zh-CN.md) · [Tool index](docs/TOOLS.md) · [Connect Cubase](#connect-cubase) · [Try offline](#try-it-offline) · [Feedback](#feedback)
+**English** · [简体中文](README.zh-CN.md) · [Tool index](docs/TOOLS.md) · [Connect Cubase](#connect-cubase) · [Try offline](#try-it-offline) · [Feedback](#feedback) · [Contributors](#contributors)
 
 Control **Cubase Pro 15** from Claude, Codex, Cursor or another local MCP client. The default profile includes **81 tools**, [8 resources and 6 prompts](docs/TOOLS.md#mcp-resources-8). Target a selection, a named track or an individual note, automation point or plug-in instance.
 
@@ -201,6 +201,16 @@ claude mcp add cubase -- "C:\path\to\cubase-mcp\.venv\Scripts\python.exe" -I -m 
 | `CUBASE_MCP_SYNTH_HOST` | *(unset)* | Path to locally built `host.json` to enable offline VST3 auditioning & Init patching |
 
 </details>
+
+## Contributors
+
+[**XDSK-Phase**](https://github.com/XDSK-Phase) created and maintains Cubase MCP. Three AI assistants contributed to its development.
+
+- **Gemini 4 Neon** (Google) proposed the main approach to simplifying the MCP tool list.
+- **Claude** (Anthropic) carried out most of the reverse engineering needed to work with Cubase.
+- **GPT** (OpenAI, through ChatGPT and Codex) handled the later blind tests, optimized the core implementation, and took on build and maintenance work.
+
+[Project credits and AI contributions](CONTRIBUTORS.md)
 
 ## Feedback
 
