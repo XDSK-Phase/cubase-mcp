@@ -6,6 +6,8 @@
 #include "audio-source-unit-domain.hpp"
 #include "audio-event-native-plan.inc"
 #include "audio-sample-unit-join.hpp"
+#include "p0_audio_event_profiles.hpp"
+#include "p0_audio_event_owner_profile.hpp"
 namespace audio_event_geometry {
 struct Pin {std::shared_ptr<BridgeUnknown>p;};
 static std::shared_ptr<BridgeUnknown>pin(BridgeUnknown*p){if(!p)return {};p->addRef();return std::shared_ptr<BridgeUnknown>(p,[](BridgeUnknown*x){x->release();});}
@@ -22,8 +24,27 @@ struct Node {uintptr_t id=0,parent=0,vt=0;wchar_t name[256]{};bool track=false,a
 // the content of every MIDI Part in the project (all notes), nor -- for properties/fades -- every other Audio
 // event's deep payload. Lite captures keep the full node walk (identity, parent, roles), keep two captures that must
 // agree and the history checks; they skip only what the reply never uses. Every write keeps full captures.
-struct CaptureMode {bool midiContent=true;uintptr_t onlyAudio=0;};
+struct CaptureMode {
+ bool midiContent=true;uintptr_t onlyAudio=0;bool partContents=false;
+ const std::unordered_map<uintptr_t,size_t>* audioTargets=nullptr;
+ bool skipsAudio(uintptr_t id) const {
+  return onlyAudio && id!=onlyAudio && (!audioTargets || !audioTargets->count(id));
+ }
+};
 static CaptureMode captureMode;
+struct PartContentsScope {
+ bool previous=captureMode.partContents;
+ explicit PartContentsScope(bool readParts){captureMode.partContents=readParts;}
+ ~PartContentsScope(){captureMode.partContents=previous;}
+};
+// Retain/undo compares against a full write frame. Permit the same typed opaque peers here,
+// without enabling any cached reads across a native history step.
+static bool checkingAudioReceipt=false;
+struct ReceiptPeerScope {
+ bool wasChecking=checkingAudioReceipt;
+ ReceiptPeerScope(){checkingAudioReceipt=true;}
+ ~ReceiptPeerScope(){checkingAudioReceipt=wasChecking;}
+};
 // D104. A MIDI insertion never consumes an unrelated clip's converted
 // duration or a trim plan. Store a distinct, fresh content witness; never
 // pass it to an audio editor as a complete Audio. Retain the pin lifetimes.
@@ -43,7 +64,38 @@ static bool readPeerAudio(BridgeUnknown*g,uintptr_t parent,const unsigned char*h
  row.eventPin=pin(g);row.sourcePin=pin(source);if(aux)row.auxPin=pin(aux);
  return audio_event_payload::same(row.payload,audio_event_payload::capture(read,nullptr,row.id,(uintptr_t)h));
 }
-struct Graph {bool audioProfilesChecked=false;bool midiBoundary=false;std::vector<PeerAudio>audioPeers;double captureMilliseconds=0,audioMilliseconds=0,midiMilliseconds=0;bool lite=false;unsigned liteSkippedAudio=0;
+// Opaque peers are not valid targets. Lock the generic identity, owner, concrete class,
+// name (via Node), start and duration. Never promote a partial payload to Audio or Midi.
+struct PartChild {
+ uintptr_t id=0;
+ std::wstring name;
+ std::shared_ptr<BridgeUnknown>held;
+ double start=0,length=0;
+ std::shared_ptr<PeerAudio> detail;
+ const char*editIssue=nullptr;
+ bool operator==(const PartChild&x)const{
+  return bool(editIssue)==bool(x.editIssue)&&(!editIssue||!strcmp(editIssue,x.editIssue))&&
+         id==x.id&&name==x.name&&audio_event_payload::bitsEqual(start,x.start)&&
+         audio_event_payload::bitsEqual(length,x.length)&&bool(detail)==bool(x.detail)&&
+         (!detail||audio_event_payload::same(detail->payload,x.detail->payload));
+ }
+};
+struct Opaque {
+ uintptr_t id=0,parent=0,vt=0;
+ std::wstring name;
+ const char*kind=nullptr;const char*why=nullptr;
+ double start=0,length=0;
+ bool seconds=false;
+ std::shared_ptr<BridgeUnknown>held;
+ bool childrenKnown=false;
+ std::vector<PartChild>children;
+ const char*childrenIssue=nullptr;
+ uintptr_t content=0;
+ uint32_t parentFlags=0;
+ std::shared_ptr<BridgeUnknown>contextPin;
+ const char*editIssue=nullptr;
+};
+struct Graph {std::vector<Opaque>opaque;bool audioProfilesChecked=false;bool midiBoundary=false;std::vector<PeerAudio>audioPeers;double captureMilliseconds=0,audioMilliseconds=0,midiMilliseconds=0;bool lite=false;unsigned liteSkippedAudio=0;
  // Deploy 23: where one Audio event read spends its time (sum over the capture), VirtualQuery count/time, and reuse.
  double phaseMs[6]{};unsigned long long virtualQueries=0,virtualQueryHits=0;double virtualQueryMs=0;unsigned audioReused=0,midiReused=0;unsigned toleratedChildren=0;std::vector<Node>nodes;std::unordered_set<uintptr_t>seen;/*build 44: O(1) duplicate/cycle check*/std::vector<Audio>audio;std::vector<Midi>midi;bool complete=false;const char*error=nullptr;};
 static bool independentEffectiveDurationQualified(const TimeRawDescriptor&duration,const audio_context_probe::Frame&context){
@@ -73,6 +125,7 @@ struct CaptureCache{
  // all pins already. Borrow only within one side of Submit. No raw pointers
  // into growing vectors and no reuse after invalidation or outside the call.
  std::shared_ptr<const Graph> propertySource;
+ std::vector<Opaque> notCompared;
  bool enabled=false;uintptr_t fresh[2]{};std::unordered_set<uintptr_t> freshCopies;std::vector<CachedAudio>audio;std::vector<CachedMidi>midi;std::vector<Graph>steps;std::unordered_map<uintptr_t,size_t>audioAt,midiAt;/*build 45 (R39): id -> row, was a linear scan per node*/};
 static CaptureCache captureCache;
 static void invalidateCaptureCache(){captureCache.propertySource.reset();captureCache.audio.clear();captureCache.midi.clear();captureCache.audioAt.clear();captureCache.midiAt.clear();clearNativeRegionCache();}
@@ -119,7 +172,13 @@ static Audio audio(BridgeUnknown*g,BridgeUnknown*parent,BridgeUnknown*own,const 
  if(!midiCensusCallable(image,(BridgeUnknown*)a.payload.sourceClip,1,nullptr)||!midiCensusCallable(image,(BridgeUnknown*)a.payload.sourceClip,2,nullptr)){a.error="source_reference_ownership_methods_unavailable";return a;}
  a.eventPin=pin(g);a.sourcePin=pin((BridgeUnknown*)a.payload.sourceClip);
  if(a.payload.auxiliaryModel){if(!midiCensusCallable(image,(BridgeUnknown*)a.payload.auxiliaryModel,1,nullptr)||!midiCensusCallable(image,(BridgeUnknown*)a.payload.auxiliaryModel,2,nullptr)){a.error="auxiliary_model_reference_methods_unavailable";return a;}a.auxPin=pin((BridgeUnknown*)a.payload.auxiliaryModel);}
- clock.advance(5);auto last=audio_event_payload::capture(read,nullptr,a.id,(uintptr_t)h);if(!audio_event_payload::same(a.payload,last)){a.error="Audio_payload_changed_during_source_and_context_read";return a;}a.complete=true;return a;
+ clock.advance(5);auto last=audio_event_payload::capture(read,nullptr,a.id,(uintptr_t)h);if(!audio_event_payload::same(a.payload,last)){a.error="Audio_payload_changed_during_source_and_context_read";return a;}
+ // Reuse the 15 GetSelected class/slot check. A different getter or unstable
+ // selection leaves the entire flag word significant to the frame comparison.
+ const auto selection=project_track_tree::readSelection(g);
+ a.payload.selectionFlagKnown=selection.known&&selection.primary==a.payload.primary&&selection.vt==a.payload.vt&&
+                              selection.selected==bool(a.payload.flags&1u);
+ a.complete=true;return a;
 }
 static audio_source_unit_domain::Kind sourceDomain(const Audio&a){
  return audio_source_unit_domain::qualify(a.durationDescriptor,a.context.parent.legacy.descriptor58,a.context.parent.origin.descriptor88,a.context.own.legacy.descriptor58,a.context.own.origin.descriptor88,a.sampleRate);
@@ -137,6 +196,175 @@ static bool musicTrackClass(const unsigned char*h,uintptr_t id,uintptr_t vt){
  auto type=project_track_type::inspect((uintptr_t)h,id,vt,nativeWindowContextRead);if(!type.verified||!type.type)return false;const char*k=type.type->kind;
  return !strcmp(k,"native_midi_track_event")||!strcmp(k,"native_instrument_track_event")||!strncmp(k,"native_audio_track_event",24)||!strcmp(k,"native_folder_track");
 }
+// Consume the same formal generic getters as audio_domain under captureGraph's
+// guarded read window. An incomplete class or an unqualified extent never passes.
+static bool keepPeer(BridgeUnknown*g,BridgeUnknown*parent,const unsigned char*h,Graph&out,
+                     const Node&node,const char*kind,const char*why){
+ if(!g||!node.parent||!parent||!kind||!why||bridge_edit::fault().any)return false;
+ const auto type=project_track_type::inspect((uintptr_t)h,node.id,node.vt,nativeWindowContextRead);
+ if(!type.verified||!type.type||strcmp(type.type->kind,kind))return false;
+ auto image=midiCensusImage();
+ if(!midiCensusCallable(image,g,20,nullptr)||!midiCensusCallable(image,g,22,nullptr))return false;
+ using Get=double(*)(void*,void*);
+ const double start=slot<Get>(g,20)(g,parent),length=slot<Get>(g,22)(g,parent);
+ if(!std::isfinite(start)||!std::isfinite(length)||length<0||!std::isfinite(start+length))return false;
+ const bool seconds=!strcmp(kind,"audio_part")&&audio_context_probe::secondsDestination(h)&&audio_context_probe::secondsContext(parent,h);
+ auto lease=pin(g);
+ if(!lease)return false;
+ out.opaque.push_back({node.id,node.parent,node.vt,node.name,kind,why,start,length,seconds,lease});
+ return true;
+}
+// B53. A Part child has its own MAudioEvent but is never a direct timeline event.
+// Qualify the owning MAudioPart through its typed MEditContext, without assuming
+// that a Part event stores its content at the Audio track's +0x58 offset.
+static const char* partOwner(BridgeUnknown*g,BridgeUnknown*parent,BridgeUnknown*own,
+                             const unsigned char*h,Opaque&part,uintptr_t&ctx){
+ const uintptr_t image=(uintptr_t)h;
+ const auto type=project_track_type::inspect(image,part.id,part.vt,nativeWindowContextRead);
+ if(!type.verified||!type.type||strcmp(type.type->kind,"audio_part")||
+    !p0_audio_event_owner::profile(image))return "part_class_or_owner_profile_unverified";
+ const auto track=probeMidiTimeContext(parent,h),container=probeMidiTimeContext(own,h);
+ if(track.error||container.error||!container.owner_id)return "part_context_owner_unavailable";
+ ctx=container.primary_id;
+ part.content=container.owner_id;
+ part.contextPin=pin(own);
+ uintptr_t trackSubject=0,partSubject=0,trackCtx=0,vt=0;
+ if(!nativeWindowContextRead(track.primary_id+0x28,&trackSubject,8)||!trackSubject||trackSubject+0x20!=part.parent||
+    !nativeWindowContextRead(ctx+0x28,&partSubject,8)||partSubject!=type.primary||
+    !nativeWindowContextRead(ctx+0xf0,&trackCtx,8)||trackCtx!=track.primary_id)
+  return "part_track_context_join_unverified";
+ if(!nativeWindowContextRead(part.content,&vt,8)||vt!=image+part_layer::kContainerVts[0]||
+    !layer_native::knownContainer(h,vt))return "part_content_not_verified_MAudioPart";
+ const auto selection=project_track_tree::readSelection(g);
+ if(!selection.known||selection.primary!=type.primary||
+    !nativeWindowContextRead(type.primary+0x30,&part.parentFlags,sizeof(part.parentFlags))||
+    bool(part.parentFlags&1u)!=selection.selected)return "part_event_flags_unverified";
+ if(part.parentFlags&0x4000)return "part_event_lock_flag";
+ // Call no unrecognized parent lock getter. The standard MAudioEvent getter is
+ // already used by resolve(); require the SAME function before using it here.
+ uintptr_t partLock=0,eventLock=0;
+ if(!nativeWindowContextRead(selection.vt+90*8,&partLock,8)||
+    !nativeWindowContextRead(image+0x5f968e8+90*8,&eventLock,8)||partLock!=eventLock||
+    !midiCensusCallable(midiCensusImage(),(BridgeUnknown*)type.primary,90,nullptr))
+  return "part_event_lock_method_unverified";
+ if(slot<bool(*)(void*)>((BridgeUnknown*)type.primary,90)((void*)type.primary))return "part_event_locked";
+ return nullptr;
+}
+static const char* childOwner(BridgeUnknown*own,BridgeUnknown*raw,BridgeUnknown*child,
+                              const unsigned char*h,const Opaque&part,uintptr_t ctx,PartChild&row){
+ if(!row.detail)return "part_child_payload_unverified";
+ auto&p=row.detail->payload;
+ if(!std::isfinite(row.start)||!ctx||!part.content||!p.complete||!p.sourceClip||
+    !midiCensusCallable(midiCensusImage(),own,3,nullptr))return "part_child_context_factory_unverified";
+ using Child=BridgeUnknown*(*)(void*,void*);
+ MidiDynamicRef childContext(slot<Child>(own,3)(own,raw));
+ const auto role=probeMidiTimeContext(childContext.value,h);
+ if(role.error||!role.owner_id)return "part_child_context_unavailable";
+ p0_audio_event_owner::Join binding;
+ binding.trackEvent=part.id-0x20;binding.trackContent=part.content;
+ binding.parentContext=ctx;binding.graphParentContent=part.content;
+ binding.audioEvent=p.primary;binding.audioClip=p.sourceClip;binding.graphChildContent=role.owner_id;
+ if(!nativeWindowContextRead(ctx+0x28,&binding.parentEvent,8)||
+    !nativeWindowContextRead(ctx+0x30,&binding.parentContent,8)||
+    !nativeWindowContextRead(role.primary_id+0x28,&binding.childEvent,8)||
+    !nativeWindowContextRead(role.primary_id+0x30,&binding.childContent,8)||
+    !nativeWindowContextRead(role.primary_id+0xf0,&binding.childParentContext,8)||
+    !p0_audio_event_owner::matches(binding))return "part_child_clip_or_parent_join_unverified";
+ MidiDynamicRef event(normalLeftPrimary(child,h));
+ if(!event.value||(uintptr_t)event.value!=p.primary||
+    !midiCensusCallable(midiCensusImage(),event.value,90,nullptr))return "part_child_lock_method_unverified";
+ if((p.flags&0x4000)||slot<bool(*)(void*)>(event.value,90)(event.value))return "part_child_event_locked";
+ return nullptr;
+}
+// Child timing stays in Part context. Never promote a child to Audio, or add
+// the project origin to these coordinates. A failed edit join still permits reads.
+static bool readPartContents(BridgeUnknown*g,BridgeUnknown*own,BridgeUnknown*parent,const unsigned char*h,Opaque&part){
+ auto image=midiCensusImage();
+ part.childrenIssue="part_context_or_iterator_unavailable";
+ if(!own||!midiCensusCallable(image,g,28,nullptr))return false;
+ using Iter=BridgeUnknown*(*)(void*);using Get=double(*)(void*,void*);
+ using End=bool(*)(void*);
+ MidiDynamicRef it(slot<Iter>(g,28)(g));
+ if(!it.value||!midiCensusCallable(image,it.value,3,nullptr)||!midiCensusCallable(image,it.value,4,nullptr))return false;
+ std::unordered_set<uintptr_t>seen;
+ std::vector<PartChild>rows;
+ uintptr_t ctx=0;
+ part.editIssue=partOwner(g,parent,own,h,part,ctx);
+ if(bridge_edit::fault().any)return false;
+ while(!slot<End>(it.value,4)(it.value)){
+  part.childrenIssue="part_child_limit";
+  if(rows.size()>=bridge_ceiling::kChildrenPerNode)return false;
+  auto raw=slot<Iter>(it.value,3)(it.value);
+  BridgeUnknown*child=nullptr;
+  const bool generic=raw&&raw->query(genericEventID,(void**)&child)==OK&&child;
+  MidiDynamicRef lease(child);
+  part.childrenIssue="part_child_identity_or_type_unavailable";
+  if(!generic||!audio_context_probe::eventRole(child,h)||!seen.insert((uintptr_t)child).second||
+     !midiCensusCallable(image,child,20,nullptr)||!midiCensusCallable(image,child,22,nullptr))return false;
+  Node row;
+  if(!copiedEventName(child,row.name))return false;
+  part.childrenIssue="part_child_position_unavailable";
+  const double start=slot<Get>(child,20)(child,own),length=slot<Get>(child,22)(child,own);
+  if(!std::isfinite(start)||!std::isfinite(length)||length<0||!std::isfinite(start+length))return false;
+  rows.push_back({(uintptr_t)child,row.name,pin(child),start,length});
+  auto detail=std::make_shared<PeerAudio>();
+  if(readPeerAudio(child,part.id,h,*detail))rows.back().detail=std::move(detail);
+  if(!part.editIssue&&!bridge_edit::fault().any)rows.back().editIssue=childOwner(own,raw,child,h,part,ctx,rows.back());
+  if(bridge_edit::fault().any)return false;
+ }
+ if(!part.editIssue&&std::any_of(rows.begin(),rows.end(),[](const PartChild&x){return !x.detail;}))
+  part.editIssue="part_sibling_payload_unverified";
+ part.childrenIssue=nullptr;
+ part.children=std::move(rows);
+ return true;
+}
+// A linked (shared) Part or a child visible as another event must not be
+// presented as an independently editable single item. Never use name or index.
+static void qualifyPartChildren(Graph&graph){
+ std::unordered_map<uintptr_t,size_t>owners,instances;
+ for(const auto&part:graph.opaque){
+  if(part.content)++owners[part.content];
+  for(const auto&row:part.children)++instances[row.id];
+ }
+ for(auto&part:graph.opaque){
+  if(!part.childrenKnown||part.editIssue)continue;
+  if(!part.content||owners[part.content]!=1){part.editIssue="shared_or_unknown_part_container";continue;}
+  for(auto&row:part.children){
+   if(instances[row.id]!=1||graph.seen.count(row.id))row.editIssue="part_child_has_multiple_owners";
+  }
+ }
+}
+static bool opaqueSame(const Graph&a,const Graph&b){
+ if(a.opaque.size()!=b.opaque.size())return false;
+ if(a.opaque.empty())return true;
+ std::unordered_map<uintptr_t,const Opaque*>index;
+ for(auto&x:b.opaque)if(!index.emplace(x.id,&x).second)return false;
+ for(auto&x:a.opaque){
+  auto it=index.find(x.id);if(it==index.end())return false;
+  const auto&y=*it->second;
+  if(bool(x.childrenIssue)!=bool(y.childrenIssue)||(x.childrenIssue&&strcmp(x.childrenIssue,y.childrenIssue)))return false;
+  if(x.content!=y.content||x.parentFlags!=y.parentFlags||
+     bool(x.editIssue)!=bool(y.editIssue)||(x.editIssue&&strcmp(x.editIssue,y.editIssue)))return false;
+  if(x.parent!=y.parent||x.vt!=y.vt||x.name!=y.name||x.childrenKnown!=y.childrenKnown||x.children!=y.children||strcmp(x.kind,y.kind)||strcmp(x.why,y.why)||x.seconds!=y.seconds||
+     !audio_event_payload::bitsEqual(x.start,y.start)||!audio_event_payload::bitsEqual(x.length,y.length))return false;
+ }
+ return true;
+}
+static void emitNotCompared(FILE*f,const std::vector<Opaque>&rows){
+ if(rows.empty())return;
+ fputs(",\"not_compared\":[",f);
+ bool comma=false;
+ for(const auto&x:rows){
+  if(x.childrenKnown&&!x.editIssue)continue;
+  fprintf(f,"%s{\"event_ref\":\"%llx\",\"parent_event_ref\":\"%llx\",\"kind\":",comma?",":"",
+          (unsigned long long)x.id,(unsigned long long)x.parent);
+  jsonString(f,x.kind);fputs(",\"why\":",f);jsonString(f,x.why);
+  fprintf(f,",\"native_start\":%.17g,\"native_duration\":%.17g,\"unit\":\"%s\"}",x.start,x.length,
+          x.seconds?"project_seconds":"parent_context");
+  comma=true;
+ }
+ fputc(']',f);
+}
 static bool walk(BridgeUnknown*p,BridgeUnknown*g,BridgeUnknown*own,BridgeUnknown*parent,uintptr_t parentId,std::vector<int>&path,Graph&out,const unsigned char*h,bool tolerant=false,audio_bound_page::Span scope={}){
  // build 44 (R25): no project-size cap; only named memory/stack-safety ceilings far above any real project.
  if(out.nodes.size()>=bridge_ceiling::kProjectNodes){out.error="project_graph_exceeds_memory_safety_ceiling_" BRIDGE_CEILING_NODES_TEXT "_nodes";return false;}
@@ -151,7 +379,26 @@ static bool walk(BridgeUnknown*p,BridgeUnknown*g,BridgeUnknown*own,BridgeUnknown
    out.error="Audio_page_event_or_parent_changed";return false;
   }
  }
- if(node.audio&&captureMode.onlyAudio&&node.id!=captureMode.onlyAudio){if(!parent){out.error="Audio_event_parent_role";return false;}out.liteSkippedAudio++;return true;}
+ if(!scope&&!path.empty()&&!node.audio&&!node.midi&&!node.track){
+  const auto type=project_track_type::inspect((uintptr_t)h,node.id,node.vt,nativeWindowContextRead);
+  if(type.verified&&type.type&&!strcmp(type.type->kind,"audio_part")){
+   if(keepPeer(g,parent,h,out,node,"audio_part","audio_part_contents_not_compared")){
+    if(captureMode.partContents){
+     auto&part=out.opaque.back();part.childrenKnown=readPartContents(g,own,parent,h,part);
+     if(bridge_edit::fault().any){out.error="audio_part_child_read_fault";return false;}
+    }
+    return true;
+   }
+   out.error="audio_part_generic_extent_unavailable";return false;
+  }
+ }
+ if(!own){
+  if(!scope&&!out.midiBoundary&&(captureCache.enabled||checkingAudioReceipt||out.lite)&&
+     (node.audio||node.midi)&&keepPeer(g,parent,h,out,node,node.audio?"audio_event":"midi_part","child_context_unavailable"))
+   return true;
+  out.error="uncontextualized_project_child_not_audio_part";return false;
+ }
+ if(node.audio&&captureMode.skipsAudio(node.id)){if(!parent){out.error="Audio_event_parent_role";return false;}out.liteSkippedAudio++;return true;}
  if(node.audio&&out.midiBoundary){
   out.audioPeers.emplace_back();
   if(!parent||!readPeerAudio(g,parentId,h,out.audioPeers.back())){out.error="existing_audio_event_payload_changed_or_incomplete";return false;}
@@ -187,9 +434,22 @@ static bool walk(BridgeUnknown*p,BridgeUnknown*g,BridgeUnknown*own,BridgeUnknown
    }
   }
   out.audioMilliseconds+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-audioStarted).count();
-  if(!out.audio.back().complete){out.error=out.audio.back().error;return false;}return true;
+  if(!out.audio.back().complete){
+   const char*reason=out.audio.back().error;
+   // Unstable reads do not qualify as opaque. Only ordinary audio workflows
+   // may reduce coverage of an unrelated clip, never a scoped target or a track delete.
+   if(!scope&&(captureCache.enabled||checkingAudioReceipt||out.lite)&&reason&&!strstr(reason,"changed")&&
+      !strstr(reason,"fault")&&keepPeer(g,parent,h,out,node,"audio_event",reason)){
+    out.audio.pop_back();return true;
+   }
+   out.error=reason;return false;
+  }
+  return true;
  }
- if(node.midi){Midi m;m.id=node.id;if(!captureMode.midiContent){out.midi.push_back(m);return true;}const auto midiStarted=std::chrono::steady_clock::now();bool midiReused=false;if(cacheUsable(node.id)){auto at=captureCache.midiAt.find(node.id);if(at!=captureCache.midiAt.end()&&at->second<captureCache.midi.size()){auto&c=captureCache.midi[at->second];if(c.id==node.id&&c.parent==parentId){m.frame=c.frame;midiReused=true;out.midiReused++;}}}bool midiOk=true;if(!midiReused){m.frame=std::make_shared<DynamicNormalLeftFrame>();midiOk=captureNormalLeftFrameResolved(g,parent,own,h,*m.frame);if(midiOk&&cacheUsable(node.id)){captureCache.midiAt[node.id]=captureCache.midi.size();captureCache.midi.push_back({node.id,parentId,m.frame});}}out.midiMilliseconds+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-midiStarted).count();if(!midiOk){out.error="complete_unrelated_MIDI_Part_frame_unavailable";return false;}out.midi.push_back(m);return true;}
+ if(node.midi){Midi m;m.id=node.id;if(!captureMode.midiContent){out.midi.push_back(m);return true;}const auto midiStarted=std::chrono::steady_clock::now();bool midiReused=false;if(cacheUsable(node.id)){auto at=captureCache.midiAt.find(node.id);if(at!=captureCache.midiAt.end()&&at->second<captureCache.midi.size()){auto&c=captureCache.midi[at->second];if(c.id==node.id&&c.parent==parentId){m.frame=c.frame;midiReused=true;out.midiReused++;}}}bool midiOk=true;if(!midiReused){m.frame=std::make_shared<DynamicNormalLeftFrame>();midiOk=captureNormalLeftFrameResolved(g,parent,own,h,*m.frame);if(midiOk&&cacheUsable(node.id)){captureCache.midiAt[node.id]=captureCache.midi.size();captureCache.midi.push_back({node.id,parentId,m.frame});}}out.midiMilliseconds+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-midiStarted).count();if(!midiOk){
+  if(!scope&&(captureCache.enabled||checkingAudioReceipt)&&!out.midiBoundary&&keepPeer(g,parent,h,out,node,"midi_part","MIDI_Part_content_unavailable"))return true;
+  out.error="complete_unrelated_MIDI_Part_frame_unavailable";return false;
+ }out.midi.push_back(m);return true;}
  if(!path.empty()&&!node.track){if(tolerant){out.toleratedChildren++;return true;}out.error="project_object_outside_known_track_AudioEvent_MIDI_Part_scope";return false;}
  using Iter=BridgeUnknown*(*)(void*);using End=bool(*)(void*);using Next=BridgeUnknown*(*)(void*);using Context=BridgeUnknown*(*)(void*,void*);
  // Stage E r3: a Marker Track (generic vt 0x60a2bb0, child iterator slot 28 = 0x31a9890, the same pins the
@@ -224,7 +484,7 @@ static bool walk(BridgeUnknown*p,BridgeUnknown*g,BridgeUnknown*own,BridgeUnknown
    // Do not ask Cubase to materialize an unused time context for those leaves.
    // Unknown/tolerant track classes and every write retain their old path.
    if(!scope&&!childTolerant&&captureMode.onlyAudio&&!captureMode.midiContent&&
-      (uintptr_t)cg!=captureMode.onlyAudio&&audio_context_probe::eventRole(cg,h)){
+      captureMode.skipsAudio((uintptr_t)cg)&&audio_context_probe::eventRole(cg,h)){
     MidiDynamicRef audioLease(cg);
     if(out.nodes.size()>=bridge_ceiling::kProjectNodes){out.error="project_graph_exceeds_memory_safety_ceiling_" BRIDGE_CEILING_NODES_TEXT "_nodes";return false;}
     if(path.size()+1>bridge_ceiling::kNestingDepth){out.error="project_nesting_exceeds_stack_safety_ceiling_" BRIDGE_CEILING_DEPTH_TEXT "_levels";return false;}
@@ -242,7 +502,21 @@ static bool walk(BridgeUnknown*p,BridgeUnknown*g,BridgeUnknown*own,BridgeUnknown
    }
    cc=slot<Context>(own,3)(own,cg);
   }
-  MidiDynamicRef childLease(cg),contextLease(cc);if(!child||!cg||!cc){if(!scope&&childTolerant&&child){++index;out.toleratedChildren++;continue;}out.error="non_generic_or_uncontextualized_project_child";ok=false;break;}
+  MidiDynamicRef childLease(cg),contextLease(cc);
+  if(child&&cg&&!cc&&!scope){
+   void*childVT=nullptr;
+   if(nativePointerAt(cg,0,&childVT)){
+    auto type=project_track_type::inspect((uintptr_t)h,(uintptr_t)cg,(uintptr_t)childVT,nativeWindowContextRead);
+    if(type.verified&&type.type&&(!strcmp(type.type->kind,"audio_part")||
+       (!out.midiBoundary&&(captureCache.enabled||checkingAudioReceipt||out.lite)&&
+        (!strcmp(type.type->kind,"audio_event")||!strcmp(type.type->kind,"midi_part"))))){
+     path.push_back((int)index++);ok=walk(p,cg,nullptr,own,node.id,path,out,h,false,{});path.pop_back();
+     if(!ok)break;
+     continue;
+    }
+   }
+  }
+  if(!child||!cg||!cc){if(!scope&&childTolerant&&child){++index;out.toleratedChildren++;continue;}out.error="non_generic_or_uncontextualized_project_child";ok=false;break;}
   path.push_back((int)index++);ok=walk(p,cg,cc,own,node.id,path,out,h,childTolerant,selected);path.pop_back();if(!ok)break;
  }
  if(ok&&scope&&!scope.done()){out.error="Audio_page_path_no_longer_present";return false;}
@@ -273,11 +547,17 @@ static bool captureGraphUnguarded(BridgeUnknown*p,const unsigned char*h,Graph&ou
     (!audio_context_probe::secondsDestination(h)||!audioEffectiveDurationBinary(h))){
   out.complete=false;out.error="Audio_time_profile_changed_during_capture";
  }
+ if(out.complete&&captureMode.partContents)qualifyPartChildren(out);
+ if(out.complete&&captureCache.enabled&&captureCache.notCompared.empty()&&!out.opaque.empty()){
+  for(const auto&peer:out.opaque)if(!peer.childrenKnown||peer.editIssue)captureCache.notCompared.push_back(peer);
+ }
  out.captureMilliseconds=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();return out.complete;
 }catch(const std::bad_alloc&){out.complete=false;out.error="complete_project_graph_allocation_failed";return false;}
  catch(const std::length_error&){out.complete=false;out.error="complete_project_graph_size_unrepresentable";return false;}
 // Read-only callers only. Restores the full mode on every exit, so a write can never inherit a lite capture.
-static bool captureGraphLite(BridgeUnknown*p,const unsigned char*h,Graph&out,uintptr_t onlyAudio,const Graph*capacity=nullptr){
+static bool captureGraphLite(BridgeUnknown*p,const unsigned char*h,Graph&out,uintptr_t onlyAudio,const Graph*capacity=nullptr,
+ const std::unordered_map<uintptr_t,size_t>* audioTargets=nullptr){
+ captureMode.audioTargets=audioTargets;
  struct Restore{~Restore(){captureMode=CaptureMode{};}} restore;captureMode.midiContent=false;captureMode.onlyAudio=onlyAudio;
  return captureGraph(p,h,out,{},false,capacity);
 }
@@ -288,17 +568,18 @@ static void emitGraphTiming(FILE*f,const Graph&g){
 static void emitCaptureDiagnostics(FILE*f,const Graph&a,const Graph&b){
  fprintf(f,"\"capture_diagnostics\":{\"lite\":%s,\"graph_capture_ms\":[%.3f,%.3f],\"audio_read_ms\":[%.3f,%.3f],\"midi_content_ms\":[%.3f,%.3f],\"nodes\":%zu,\"audio_events_read\":%zu,\"audio_events_identity_only\":%u,\"midi_parts\":%zu,\"first\":",
   a.lite&&b.lite?"true":"false",a.captureMilliseconds,b.captureMilliseconds,a.audioMilliseconds,b.audioMilliseconds,a.midiMilliseconds,b.midiMilliseconds,b.nodes.size(),b.audio.size(),b.liteSkippedAudio,b.midi.size());
- emitGraphTiming(f,a);fputc('}',f);
+ emitGraphTiming(f,a);fputc('}',f);emitNotCompared(f,b.opaque);
 }
 // Deploy 23: write handlers report every capture they made (in order) so the cost per step is visible.
 static void emitCaptureSteps(FILE*f){
+ emitNotCompared(f,captureCache.notCompared);
  fputs(",\"capture_steps\":[",f);bool first=true;for(auto&g:captureCache.steps){if(!first)fputc(',',f);first=false;emitGraphTiming(f,g);}fputc(']',f);
 }
 static const Audio*find(const Graph&g,uintptr_t id){for(auto&a:g.audio)if(a.id==id)return &a;return nullptr;}
 // D103. Most protected inventories keep the exact same order. Compare in
 // place. On the first displaced id use the original unordered matching path.
 
-static bool nodesSame(const Graph&a,const Graph&b){if(a.midiBoundary||b.midiBoundary||a.lite!=b.lite||!a.complete||!b.complete||a.nodes.size()!=b.nodes.size()||a.audio.size()!=b.audio.size()||a.midi.size()!=b.midi.size())return false;bool aligned=true;
+static bool nodesSame(const Graph&a,const Graph&b){if(!opaqueSame(a,b)||a.midiBoundary||b.midiBoundary||a.lite!=b.lite||!a.complete||!b.complete||a.nodes.size()!=b.nodes.size()||a.audio.size()!=b.audio.size()||a.midi.size()!=b.midi.size())return false;bool aligned=true;
  for(size_t i=0;i<a.nodes.size();++i){const auto&x=a.nodes[i];const auto&y=b.nodes[i];if(x.id!=y.id){aligned=false;break;}
  if(x.parent!=y.parent||x.vt!=y.vt||x.track!=y.track||x.audio!=y.audio||x.midi!=y.midi||wcscmp(x.name,y.name))return false;}
  if(aligned)return true;
@@ -308,6 +589,7 @@ static bool nodesSame(const Graph&a,const Graph&b){if(a.midiBoundary||b.midiBoun
 static bool metadataSame(const Audio&a,const Audio&b){return a.complete&&b.complete&&a.id==b.id&&!wcscmp(a.name,b.name)&&audio_event_payload::payloadSame(a.payload,b.payload)&&a.sampleRate==b.sampleRate&&a.rateFn==b.rateFn&&a.sourceVtable==b.sourceVtable&&a.independentRate==b.independentRate&&audio_context_probe::dsame(a.durationDescriptor,b.durationDescriptor)&&a.context.parentOwner==b.context.parentOwner&&a.context.ownOwner==b.context.ownOwner&&audio_context_probe::csame(a.context.parent,b.context.parent)&&audio_context_probe::dsame(a.context.own.legacy.descriptor58,b.context.own.legacy.descriptor58)&&audio_context_probe::dsame(a.context.own.origin.descriptor88,b.context.own.origin.descriptor88);}
 static bool audioSame(const Audio&a,const Audio&b){return metadataSame(a,b)&&audio_event_payload::same(a.payload,b.payload)&&audio_context_probe::same(a.context,b.context)&&audio_event_payload::bitsEqual(a.formalEnd,b.formalEnd);}
 static bool sameAudioInventory(const Graph&a,const Graph&b){
+ if(!opaqueSame(a,b))return false;
  if(a.midiBoundary||b.midiBoundary){
   if(!a.midiBoundary||!b.midiBoundary||!a.complete||!b.complete||
      !a.audio.empty()||!b.audio.empty()||a.audioPeers.size()!=b.audioPeers.size())return false;

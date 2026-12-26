@@ -67,6 +67,10 @@ def _load_one(studio, session, project, row, preview, stamp, timeout, checkpoint
         return
     if not os.path.samefile(chosen["path"], path):
         raise BridgeError("MediaBay selection does not identify the requested file.")
+    if chosen.get("activations"):
+        row["browser_activations"] = chosen["activations"]
+    if chosen.get("project_view"):
+        row["project_view_preserved_at_selection"] = True
     before = snapshot(studio, session, project)
     _guard(session, project)
     if _stamp(path) != stamp:

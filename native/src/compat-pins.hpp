@@ -1609,7 +1609,7 @@ struct TokenLayout {
     char k1582[49];
     char k1583[65];
     char k1584[6];
-    char k1585[29];
+    char k1585[145];
     char k1586[81];
     char k1587[24];
     char k1588[114];
@@ -2605,8 +2605,8 @@ inline constexpr Certificate certificates[] = {
     {offsetof(TokenLayout, k786), 19, "3ae9a785cdc19bd94aff83c5b8659864d28c875da0e1d28227807634837ada3b"},
     {offsetof(TokenLayout, k787), 19, "ee59dc27dbe2dc1af34e2f7622be7050180decbac72aa64d71bd1576476d9e6a"},
     {offsetof(TokenLayout, k788), 56, "9da892631ddc01d4cd186e8defc5a24e238fd13697aeef15139a03e3c211cca4"},
-    {offsetof(TokenLayout, k789), 19, "f577b166cb62d8917bf155c319acb6d7bb94e4ae6c1e823f422c2f05b057c66d"},
-    {offsetof(TokenLayout, k790), 19, "a48f4c14ff6200ff1f5979032439fa09fce48b1aee4085ad463ce0318e1b93c4"},
+    {offsetof(TokenLayout, k789), 19, "fa44463857543d559a0dc8a613ae1b1a43538176f3aacd67a7a49fb5f4bb0d6f"},
+    {offsetof(TokenLayout, k790), 19, "6d367b29d4f9cf340178c9ebd5ff3575152a817753bdc9ffc816934437d45ba4"},
     {offsetof(TokenLayout, k791), 121, "ebcbebfb35c391e606400b80474d737a1f0b723d99b487fa688d81e1ab90c5e7"},
     {offsetof(TokenLayout, k792), 222, "846f22a932e5e0fdcad8c96532d2c0bf23e0644ea5898fc93ec9a1c7cd222e23"},
     {offsetof(TokenLayout, k793), 124, "8a4e0609347eb2c91ce8658cd04737fbccd219f571a29f6ad5379f635159de5a"},
@@ -3401,7 +3401,7 @@ inline constexpr Certificate certificates[] = {
     {offsetof(TokenLayout, k1582), 48, "d093792173674472f0d564d2b77a5b500dde5f66a0b8d5be6294853d3fe2b39f"},
     {offsetof(TokenLayout, k1583), 64, "8e4c6c8ff2e3d22e79aa540796ca5418342227e9515acc234f9e30cd3e1715ac"},
     {offsetof(TokenLayout, k1584), 5, "14b7b2e4deaabbd588ce1b15fdd70fdf68690188bea0622031c4348f2f100611"},
-    {offsetof(TokenLayout, k1585), 28, "57edd69c1b12a37dca5180c958a1bb5daa8f6b4f56c818d7116367fb5921b5b2"},
+    {offsetof(TokenLayout, k1585), 144, "22d1a7f7a19f3dfbf1508046b96cfa06b184a4c6976542914f1908ce54d98aaf"},
     {offsetof(TokenLayout, k1586), 80, "064a0abb4f666ccde2dda12f05625fa5552a2f353335030a79db68b90d0c68ad"},
     {offsetof(TokenLayout, k1587), 23, "0b3f30f4422dfdc4179517bb5f96ee81a0201b91b218b30270b74885c1976c43"},
     {offsetof(TokenLayout, k1588), 113, "570d50ea3c5ba51ba5138fb6006a00cce8d611254f863213b4ead9f497f83c97"},

@@ -302,18 +302,37 @@ class InteractionTests(unittest.TestCase):
             self.assertEqual(setter.call_args.args[3][0].parameter_id, 420)
             self.assertEqual(len(f.operations), 6)
 
-    def test_inconsistent_pages_cannot_form_a_parameter_listing(self):
+    def test_count_changed_cannot_form_a_parameter_listing(self):
         f = self.frame
         f.total = 1024
-        for fault, reason in (("count_changed", "count changed"), ("repeated_id", "repeated parameter ID")):
-            with self.subTest(fault=fault):
-                f.fault = fault
-                self.assertIsNone(P._published_parameters(f, PROJECT, PLUGIN, None))
-                with self.assertRaisesRegex(BridgeError, reason):
-                    P.search_plugin_parameters(f, PROJECT, PLUGIN, query="p1")
-                with patch.object(F, "set_plugin_parameters") as setter, self.assertRaises(ValueError):
-                    f.st.plugin_parameters_set(PLUGIN, [F.AgentPluginParamInput(parameter_id="p1", normalized=.5)])
-                setter.assert_not_called()
+        f.fault = "count_changed"
+        self.assertIsNone(P._published_parameters(f, PROJECT, PLUGIN, None))
+        with self.assertRaisesRegex(BridgeError, "count changed"):
+            P.search_plugin_parameters(f, PROJECT, PLUGIN, query="p1")
+        with patch.object(F, "set_plugin_parameters") as setter, self.assertRaises(ValueError):
+            f.st.plugin_parameters_set(PLUGIN, [F.AgentPluginParamInput(parameter_id="p1", normalized=.5)])
+        setter.assert_not_called()
+
+    def test_duplicate_id_does_not_poison_distinct_ids_or_hide_ambiguity(self):
+        f = self.frame
+        f.total = 1024
+        f.fault = "repeated_id"
+        listing = P._published_parameters(f, PROJECT, PLUGIN, None)
+        self.assertEqual(listing.duplicates, {5000})
+        self.assertIsNone(P.parameter_ids_error([5001], listing))
+        self.assertIn("duplicate_parameter_id_in_controller", P.parameter_ids_error([5000], listing))
+        page = P.search_plugin_parameters(f, PROJECT, PLUGIN, query="p1")
+        self.assertEqual(page["name_match"]["parameter_id"], 5001)
+        self.assertEqual(page["duplicate_parameter_ids"], [5000])
+        with patch.object(F, "set_plugin_parameters", return_value={
+                "status": "no_change", "changes": [], "unchanged_parameter_ids": []}) as setter:
+            for title in ("S1 Program Change", "p511"):
+                with self.subTest(name=title), self.assertRaisesRegex(ValueError, "duplicate_parameter_id"):
+                    f.st.plugin_parameters_set(PLUGIN, [F.AgentPluginParamInput(parameter_id=title, normalized=.5)])
+            setter.assert_not_called()
+            f.st.plugin_parameters_set(PLUGIN, [F.AgentPluginParamInput(parameter_id="p1", normalized=.5)])
+            self.assertEqual(setter.call_count, 1)
+            self.assertEqual(setter.call_args.args[3][0].parameter_id, 5001)
 
     def test_whole_names_only_requests_needed_pages(self):
         f = self.frame

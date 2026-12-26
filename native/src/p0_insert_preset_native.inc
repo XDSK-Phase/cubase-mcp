@@ -252,17 +252,17 @@ struct Ops : SdkStateCalls {
     }
 
     int setComponent(const Bytes& bytes) {
-        if (session.foreground != GetForegroundWindow() || !current()) return -1;
+        if (!current()) return -1;
         ++componentCalls;
         return SdkStateCalls::setComponent(bytes, &componentRaw);
     }
     int setControllerComponent(const Bytes& bytes) {
-        if (session.foreground != GetForegroundWindow() || !current()) return -1;
+        if (!current()) return -1;
         ++controllerComponentCalls;
         return SdkStateCalls::setControllerComponent(bytes, &controllerComponentRaw);
     }
     int setController(const Bytes& bytes) {
-        if (componentOnly || session.foreground != GetForegroundWindow() || !current()) return -1;
+        if (componentOnly || !current()) return -1;
         ++controllerCalls;
         return SdkStateCalls::setController(bytes, &controllerRaw);
     }
@@ -527,7 +527,7 @@ static void run(FILE* f, void* channels, unsigned long long id, const char* oper
 
     const auto beforeCore = record.core.phase;
     instrument_preset_dirty::Lease dirtyLease;
-    auto current = [&] { return session.foreground == GetForegroundWindow() && ops.current(); };
+    auto current = [&] { return ops.current(); };
     auto dirty = instrument_preset_dirty::acquire((BridgeUnknown*)record.binding.roles.device, current, dirtyLease);
     if (!dirty.qualified || !recordDirty(record, "qualified_before_state", dirty) || !current()) {
         refuse(dirty.error.empty() ? "stable_effect_dirty_provider_and_write_ahead_required" : dirty.error.c_str());
@@ -577,10 +577,6 @@ static void run(FILE* f, void* channels, unsigned long long id, const char* oper
 
     const auto finalFocus = GetForegroundWindow();
     const bool focusSame = finalFocus == session.foreground;
-    if (!focusSame) {
-        z.ok = false;
-        if (z.error.empty()) z.error = "foreground_window_changed_during_effect_preset_state_call";
-    }
     if (action == Action::ApplyDirty && z.ok && record.core.expectedKnown &&
         record.core.expected.state == record.core.original.state &&
         (preset.comp != record.core.original.state.comp ||

@@ -41,7 +41,65 @@ inline bool effect(const Catalog&a,const Catalog&b,const std::vector<uintptr_t>&
  for(auto&p:a.destinations){auto q=std::find_if(b.destinations.begin(),b.destinations.end(),[&](const Port&x){return x.self.id==p.self.id;});if(q==b.destinations.end()||!sameHeader(p.self,q->self)){why="destination_header_or_identity_changed";return false;}auto v=ids(p);v.erase(std::remove(v.begin(),v.end(),a.route.output.self.id),v.end());if(std::find(wanted.begin(),wanted.end(),p.self.id)!=wanted.end())v.push_back(a.route.output.self.id);std::sort(v.begin(),v.end());if(v!=ids(*q)){why="unrelated_destination_connections_changed";return false;}for(auto&peer:p.connections)if(peer.id!=a.route.output.self.id){auto z=std::find_if(q->connections.begin(),q->connections.end(),[&](const Peer&x){return x.id==peer.id;});if(z==q->connections.end()||!(peer==*z)){why="unrelated_connected_peer_payload_changed";return false;}}}
  return true;
 }
-struct Execution {bool attempted=false,clearCalled=false,clearOK=false,knownAfter=false,verified=false;unsigned connectCalls=0;std::vector<bool>connectResults;Catalog after;std::string error;};
-template<class Ops>Execution replace(Ops&ops,const Catalog&before,const std::vector<uintptr_t>&targets){Execution r;if(!before.complete){r.error="complete_snapshot_required";return r;}   /* Deploy 38: no target cap -- every target must be a unique member of the fresh catalog below */std::vector<uintptr_t>seen;for(auto id:targets){bool member=false;for(auto&p:before.destinations)member|=p.self.id==id;if(!member||std::find(seen.begin(),seen.end(),id)!=seen.end()){r.error="fresh_unique_catalog_destinations_required";return r;}seen.push_back(id);}if(!ops.preflight()){r.error="expected_current_snapshot_or_protected_frame_changed";return r;}if(ids(before.route.output)==([&](){auto v=targets;std::sort(v.begin(),v.end());return v;})()){r.knownAfter=r.verified=true;r.after=before;return r;}r.attempted=r.clearCalled=true;r.clearOK=ops.clear(before.route.output.self.id);if(r.clearOK)for(auto id:targets){++r.connectCalls;bool ok=ops.connect(before.route.output.self.id,id);r.connectResults.push_back(ok);if(!ok)break;}r.after=ops.capture();r.knownAfter=r.after.complete;r.verified=r.clearOK&&r.connectCalls==targets.size()&&std::find(r.connectResults.begin(),r.connectResults.end(),false)==r.connectResults.end()&&effect(before,r.after,targets,r.error)&&ops.protectedAfter();if(!r.verified&&r.error.empty())r.error="native_replacement_not_fully_verified_no_automatic_retry";return r;}
+struct Execution {
+    bool attempted=false,clearCalled=false,clearOK=false,knownAfter=false,verified=false;
+    bool restoreCalled=false,restored=false;
+    unsigned connectCalls=0;
+    std::vector<bool>connectResults;
+    Catalog after;std::string error;
+};
+// Both MME and VST destinations use the same connect/clear workers. The worker
+// only has clear-ALL, so preserve the graph on additions. On a failed replacement
+// restore only if this is still our exact partial graph and every original peer
+// is still present in the same session. Never replay a failed connect.
+template<class Ops>Execution replace(Ops&ops,const Catalog&before,const std::vector<uintptr_t>&targets){
+    Execution r;
+    if(!before.complete){r.error="complete_snapshot_required";return r;}
+    auto wanted=targets;
+    std::sort(wanted.begin(),wanted.end());
+    auto member=[](const Catalog&c,uintptr_t id)->const Peer* {
+        for(const auto&d:c.destinations)if(d.self.id==id)return &d.self;
+        return nullptr;
+    };
+    if(std::adjacent_find(wanted.begin(),wanted.end())!=wanted.end() ||
+       std::any_of(wanted.begin(),wanted.end(),[&](uintptr_t id){return !member(before,id);})){
+        r.error="fresh_unique_catalog_destinations_required";return r;
+    }
+    if(!ops.preflight()){r.error="expected_current_snapshot_or_protected_frame_changed";return r;}
+    auto original=ids(before.route.output);
+    if(original==wanted){r.knownAfter=r.verified=true;r.after=before;return r;}
+    const uintptr_t source=before.route.output.self.id;
+    const bool additive=std::includes(wanted.begin(),wanted.end(),original.begin(),original.end());
+    std::vector<uintptr_t> partial=additive?original:std::vector<uintptr_t>{};
+    r.attempted=true;
+    if(!additive){r.clearCalled=true;r.clearOK=ops.clear(source);}
+    if(additive||r.clearOK)for(auto id:targets){
+        if(additive&&std::binary_search(original.begin(),original.end(),id))continue;
+        ++r.connectCalls;
+        const bool ok=ops.connect(source,id);r.connectResults.push_back(ok);
+        if(!ok)break;
+        partial.push_back(id);
+    }
+    r.after=ops.capture();r.knownAfter=r.after.complete;
+    if(!r.knownAfter||!ops.protectedAfter()){
+        r.error="routing_context_changed_after_attempt_no_restore";return r;
+    }
+    if(effect(before,r.after,targets,r.error)){r.verified=true;return r;}
+    if(same(before,r.after)){r.restored=true;return r;}
+    // An unrelated edit, an unknown side effect or a different owner is not ours to roll back.
+    std::string ignored;
+    if(!effect(before,r.after,partial,ignored))return r;
+    for(const auto&peer:before.route.output.connections){
+        const auto* now=member(r.after,peer.id);
+        if(now? !(*now==peer) : !ops.formerPeerCurrent(peer))return r;
+    }
+    r.restoreCalled=true;
+    if(partial.empty()||ops.clear(source)){
+        for(const auto&peer:before.route.output.connections)if(!ops.connect(source,peer.id))break;
+    }
+    r.after=ops.capture();r.knownAfter=r.after.complete;
+    r.restored=r.knownAfter&&ops.protectedAfter()&&same(before,r.after);
+    if(!r.restored)r.error="requested_route_failed_original_route_not_fully_restored";
+    return r;
 }
-
+}

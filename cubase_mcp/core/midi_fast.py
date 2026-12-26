@@ -33,7 +33,8 @@ def _short(event_id: str) -> str:
 def _shape(result: dict, key: str, rows: list, legacy_status_key: str = "status") -> dict:
     out = {"part_id": result["part_id"], key: rows, "operation_count": len(result["requests"]),
            "batches": result["requests"], legacy_status_key: result["status"], "native_path": result["native_path"]}
-    for k in ("error", "request_id", "failed_batch_outcome"):
+    for k in ("error", "request_id", "failed_batch_outcome", "recording_note", "undo_steps", "stored_ticks_exact",
+              "child_time_kind", "native_time_unit", "verification_domain", "projected_ticks_exact", "tick_tolerance", "result_unknown"):
         if k in result:
             out[k] = result[k]
     return out
@@ -43,6 +44,10 @@ def _refused_untouched(res: dict) -> bool:
     """Live d52 (build 52.1): 2,000 CC insert rows in a Part with 2,000 notes were refused before any write
     (detached_event_readback_failed, submitted:false, project_touched:false, 13.1 s). An insert the engine refused
     before writing anything goes the legacy way instead (it took 2,000 CC in one call on d50)."""
+    if (res.get("child_time_kind") == 1 or str(res.get("error")).startswith("linear_")
+            or res.get("error") in ("unsupported_midi_part_time_descriptor", "midi_context_origin_descriptor_mismatch",
+                                     "midi_part_tempo_mapper_profile_mismatch")):
+        return False
     return (res.get("status") == "refused" and res.get("failed_batch_outcome") == "not_submitted"
             and not res.get("requests") and not res.get("new_event_ids"))
 
@@ -58,9 +63,10 @@ def add_notes(session: MailboxSession, part: "Part", edits: Sequence[tuple[Any, 
         if s is None or e is None or e <= s:
             return None   # a sub-tick position: the legacy path (exact seconds mapping) handles it
         rows.append(mpe.Row("ins_note", position=f"t:{s}", length=f"t:{e - s}", a=note.pitch, b=note.velocity,
-                            channel0=note.channel - 1))
+                            channel0=note.channel - 1, release=getattr(note,"release_velocity",None)))
         echo.append({"pitch": note.pitch, "velocity": note.velocity, "channel": note.channel,
-                     "start": {"project_tick": s}, "duration_ticks": e - s})
+                     "start": {"project_tick": s}, "duration_ticks": e - s,
+                     **({"release_velocity":note.release_velocity} if getattr(note,"release_velocity",None) is not None else {})})
     res = mpe.edit_part_events(session, part, rows, checkpoint)
     if _refused_untouched(res):
         return None
@@ -286,8 +292,10 @@ def control_moves_checked(session: MailboxSession, part: "Part", moves: Sequence
         if e is None or t is None:
             return None
         targets.append((event_id, e, t))
-    from .midi_read_fast import unshared_rows
-    read = unshared_rows(session, part, ["cc"])
+    from .midi_read_fast import unshared_rows, affected
+    read = unshared_rows(session,part,["cc"],allow_shared=True)
+    if read is None:
+        return None
     by_id = read["by_id"]
     for event_id, expected, _ in targets:
         row = by_id.get(_short(event_id))
@@ -300,6 +308,9 @@ def control_moves_checked(session: MailboxSession, part: "Part", moves: Sequence
         return {"part_id": part.id, "moved": [], "unchanged_ids": unchanged, "operation_count": 0, "batches": [],
                 "status": "no_change", "native_path": mpe.EDIT_OP}
     out = control_moves(session, part, moving, checkpoint)
+    if out is None:
+        return None
+    out.update(affected(part, read))
     out["unchanged_ids"] = unchanged
     return out
 
@@ -316,16 +327,18 @@ def note_snapshot(session: MailboxSession, part: "Part") -> dict | None:
     return snap
 
 
-def planned_note_ticks(session: MailboxSession, part: "Part", plans: Sequence[tuple[str, Any, Any, Any, Any]],
+def planned_note_ticks(session: MailboxSession, part: "Part", plans: Sequence[tuple[str, Any, Any, Any, Any, Any] | tuple[str, Any, Any, Any, Any, Any, int]],
                        checkpoint: Callable[[], None] | None = None) -> dict | None:
-    """plans: (event id, pitch|None, velocity|None, new start tick|None, new end tick|None, current start tick) in
+    """plans: (event id, pitch|None, velocity|None, new start tick|None, new end tick|None, current start tick[, release velocity]) in
     project ticks, no seconds mapping (no coordinate queries). ONE edit_midi_part_events request. None when a tick is
     not whole (the legacy planner runs)."""
     if not midi_caps.engine52(part.project):
         return None
     rows = []
-    for event_id, pitch, velocity, start, end, current in plans:
+    for event_id, pitch, velocity, start, end, current, *extra in plans:
         eid = _short(event_id)
+        if extra and extra[0] is not None:
+            rows.append(mpe.Row("rel",event_id=eid,a=extra[0]))
         if pitch is not None:
             rows.append(mpe.Row("num", event_id=eid, a=pitch))
         if velocity is not None:
@@ -346,7 +359,29 @@ def planned_note_ticks(session: MailboxSession, part: "Part", plans: Sequence[tu
     if not rows:
         return None
     res = mpe.edit_part_events(session, part, rows, checkpoint)
-    return _shape(res, "changed", [{"id": p[0]} for p in plans] if res["status"] == "applied" else [])
+    changed = []
+    if res["status"] == "applied":
+        # The native editor verified these rows against the resulting Part in project ticks.
+        # Report only the verified fields. No unrelated values or second Part walk.
+        for event_id, pitch, velocity, start, end, current, *extra in plans:
+            row = {"id": event_id}
+            if pitch is not None:
+                row["pitch"] = pitch
+            if velocity is not None:
+                row["velocity"] = velocity
+            if extra and extra[0] is not None:
+                row["release_velocity"] = extra[0]
+            if start is not None:
+                row["start_tick"] = _tick(start)
+            if end is not None:
+                row["end_tick"] = _tick(end)
+                row["duration_ticks"] = _tick(end) - _tick(start if start is not None else current)
+            if len(row) > 1:
+                changed.append(row)
+    out = _shape(res, "changed", changed)
+    if changed:
+        out["values_source"] = "native_verified_edit_rows"
+    return out
 
 
 def family_values(session: MailboxSession, part: "Part", edits: Sequence[tuple[str, int]],
@@ -383,4 +418,3 @@ def event_fields(session: MailboxSession, part: "Part", edits: Sequence[tuple[st
     if _refused_untouched(res):
         return None
     return _shape(res, "updated_ids", [e[0] for e in edits] if res["status"] == "applied" else [])
-

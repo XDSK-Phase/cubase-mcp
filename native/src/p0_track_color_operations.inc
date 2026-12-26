@@ -2,6 +2,8 @@
 #include "unified-track-color.hpp"
 #include "p0_track_move_profile.hpp"
 
+static void emitProjectHistoryBlocker(FILE*, const NativeActivationPending&);
+
 namespace p0_track_color {
 using p0_track_rename::Control;
 using p0_track_rename::Entry;
@@ -226,9 +228,13 @@ static void setColor(FILE* f, unsigned long long id, const char* wire) {
         refuseBeforeSubmit(f, "explicit_pid_root_track_and_palette_index_required"); return;
     }
     snprintf(canonical, sizeof(canonical), "track_ref=%llx:palette_index=%u", target, index);
-    if (strcmp(wire, canonical) || GetCurrentThreadId() != bridgeThread || !liveBroker ||
-            collectNativeOrdinaryEditPending().any()) {
+    if (strcmp(wire, canonical) || GetCurrentThreadId() != bridgeThread || !liveBroker) {
         refuseBeforeSubmit(f, "canonical_track_color_request_and_idle_host_required"); return;
+    }
+    const auto colorBlockers = collectNativeOrdinaryEditPending();
+    if (colorBlockers.any()) {
+        emitProjectHistoryBlocker(f, colorBlockers);
+        refuseBeforeSubmit(f, "pending_mutation_before_track_color"); return;
     }
     const auto image = (const unsigned char*)GetModuleHandleW(nullptr);
     Ref project(currentProjectOwned());

@@ -34,20 +34,22 @@ static bool copyablePayload(const AudioPayload& payload) {
 using VolumeScope = p0_audio_volume_model::Scope;
 using VolumePhase = p0_audio_volume_model::Phase;
 
-static bool emptyModel(const AudioPayload& payload, const VolumeScope& scope, VolumePhase phase,
-                       const char** failure = nullptr) {
+static bool matchingModel(const AudioPayload& payload, const VolumeScope& scope, VolumePhase phase,
+                          const char** failure = nullptr,uintptr_t* observedHead=nullptr) {
     auto reader = nativeWindowContextRead;
-    return p0_audio_volume_model::empty(reader, scope, payload.primary, payload.sourceClip,
-                                       payload.auxiliaryModel, phase, failure);
+    return p0_audio_volume_model::unchangedOrCopy(reader, scope, payload.primary, payload.sourceClip,
+                                       payload.auxiliaryModel, phase, failure,observedHead);
 }
 
 // Why the last sourceModel() refused, for an actionable reply (bridge thread only).
 static const char* sourceModelFailure = nullptr;
 static uint32_t sourceModelFlags = 0;
+static p0_audio_volume_model::Observation sourceModelList;
 
 static bool sourceModel(const Audio& source, uintptr_t image, uintptr_t projectObject, VolumeScope& volume) {
     sourceModelFailure = nullptr;
     sourceModelFlags = 0;
+    sourceModelList = {};
     if (!source.payload.auxiliaryModel) return true;
     volume = {image, projectObject, source.durationDescriptor.payload8};
     auto reader = nativeWindowContextRead;
@@ -56,13 +58,16 @@ static bool sourceModel(const Audio& source, uintptr_t image, uintptr_t projectO
         return false;
     }
     return p0_audio_volume_model::qualifiedSource(reader, volume, source.payload.primary, source.payload.sourceClip,
-                                                  source.payload.auxiliaryModel, &sourceModelFailure, &sourceModelFlags);
+                                                  source.payload.auxiliaryModel, &sourceModelFailure, &sourceModelFlags, &sourceModelList);
 }
 
 static void emitSourceModelRefusal(FILE* f) {
     fputs("\"volume_model_check\":", f);
     jsonString(f, sourceModelFailure ? sourceModelFailure : "unknown");
-    fprintf(f, ",\"volume_model_flags\":\"%x\",", sourceModelFlags);
+    if(sourceModelList.flagsKnown)fprintf(f, ",\"volume_model_flags\":\"%x\"", sourceModelFlags);
+    if(sourceModelList.listKnown)fprintf(f, ",\"volume_model_point_count\":%u", sourceModelList.count);
+    else if(sourceModelList.headerRead)fputs(",\"volume_model_list_issue\":\"point_header_inconsistent\"",f);
+    fputc(',',f);
 }
 
 static bool freshModel(const Graph& baseline, uintptr_t model) {
@@ -79,7 +84,8 @@ static bool claimVolumeModel(std::unordered_set<uintptr_t>& existingModels, uint
 }
 
 static bool clonePayloadMatches(const AudioPayload& source, const AudioPayload& copy, double nativeStart,
-                                const VolumeScope& volume, VolumePhase phase) {
+                                const VolumeScope& volume, VolumePhase phase,
+                                p0_audio_volume_model::Detail* splitOutput=nullptr) {
     if (!copyablePayload(source) || !copyablePayload(copy) || source.primary == copy.primary) return false;
     auto expected = source;
     // Carried state is reported (emitCarried), not predicted: fades, attributes and the snap point come from the copy.
@@ -88,13 +94,23 @@ static bool clonePayloadMatches(const AudioPayload& source, const AudioPayload& 
     expected.attributeFrame = copy.attributeFrame;
     expected.snap = copy.snap;
     if (source.auxiliaryModel) {
-        if (source.auxiliaryModel == copy.auxiliaryModel || !emptyModel(copy, volume, phase)) return false;
+        if (source.auxiliaryModel == copy.auxiliaryModel) return false;
+        if (splitOutput && !volume.expected.rows.empty()) {
+            // The caller checks the pair together, including the shared seam.
+            auto reader=nativeWindowContextRead;
+            if (phase!=VolumePhase::ProjectBoundClone ||
+                !p0_audio_volume_model::inspectModel(reader,volume,copy.primary,copy.sourceClip,
+                                                     copy.auxiliaryModel,phase,nullptr,nullptr,splitOutput))
+                return false;
+        } else if (!matchingModel(copy, volume, phase)) return false;
         expected.auxiliaryModel = copy.auxiliaryModel;
     }
     constexpr uint32_t flagsPreservedByCopy = 0xfffffbfa;
     expected.primary = copy.primary;
     expected.nativeStart = nativeStart;
     expected.flags &= flagsPreservedByCopy;
+    // Detached clones are not selection-probed, so keep strict copy semantics here.
+    expected.selectionFlagKnown = copy.selectionFlagKnown;
     expected.flags = (expected.flags & ~lockOrGroupFlags) | (copy.flags & lockOrGroupFlags);   // reported, not predicted
     return audio_event_payload::same(expected, copy);
 }
@@ -212,11 +228,11 @@ static bool duplicateEffect(const Graph& before, const Graph& after, const Audio
         check(newAudio->context.parentOwner == source.context.parentOwner, "audio_parent_owner") &&
         check(newAudio->context.ownOwner == clone.sourceClip, "audio_source_owner") &&
         check(!wcscmp(newAudio->name, source.name), "audio_name") &&
-        check(payloadMatches(), "detached_payload") &&
+        check(payloadMatches(), volume.expected.rows.empty()?"detached_payload":"detached_payload_with_volume_points") &&
         (!source.payload.auxiliaryModel ||
-         (check(emptyModel(source.payload, volume, volume.source, &diagnostic.modelField),
+         (check(matchingModel(source.payload, volume, volume.source, &diagnostic.modelField),
                 "source_volume_model") &&
-          check(emptyModel(newAudio->payload, volume, VolumePhase::ProjectBoundClone, &diagnostic.modelField),
+          check(matchingModel(newAudio->payload, volume, VolumePhase::ProjectBoundClone, &diagnostic.modelField),
                 "duplicate_volume_model"))) &&
         check(audio_event_geometry::sourceDomain(*newAudio) == audio_source_unit_domain::Kind::Sample,
               "sample_domain") &&
@@ -283,8 +299,11 @@ static void emitFade(FILE* f, const audio_event_payload::Fade& fade) {
     fprintf(f, "{\"present\":true,\"object\":\"%llx\",\"raw\":\"%llx\",\"curves\":[%s,%s]}", static_cast<unsigned long long>(fade.id),
             static_cast<unsigned long long>(fade.raw), fade.curve[0] ? "true" : "false", fade.curve[1] ? "true" : "false");
 }
-static void emitCarried(FILE* f, const char* name, const AudioPayload& source, const AudioPayload& result) {
-    fprintf(f, "\"%s\":{\"fade_in\":", name); emitFade(f, result.fades[0]);
+static void emitCarried(FILE* f, const char* name, const AudioPayload& source, const AudioPayload& result,
+                        size_t preservedPoints = 0) {
+    fprintf(f, "\"%s\":{", name);
+    if(preservedPoints)fprintf(f,"\"volume_curve\":{\"source_points_preserved\":%zu,\"independent_list\":true},",preservedPoints);
+    fputs("\"fade_in\":",f); emitFade(f, result.fades[0]);
     fputs(",\"fade_out\":", f); emitFade(f, result.fades[1]);
     fprintf(f, ",\"fade_in_same_content_as_source\":%s,\"fade_out_same_content_as_source\":%s,\"fade_objects_shared_with_source\":%s,"
                "\"flags\":\"%x\",\"source_flags\":\"%x\",\"lock_or_group_bits\":\"%x\",\"source_lock_or_group_bits\":\"%x\","
@@ -422,6 +441,10 @@ static void duplicate(FILE* f, unsigned long long requestId, const char* wire) {
         return;
     }
 
+    if (!volume.expected.rows.empty() && audio_event_geometry::token(*source,&volume.expected)!=request.stateToken) {
+        fail("stale_audio_duplicate_source_volume_curve");
+        return;
+    }
     MidiDynamicRef original(normalLeftPrimary(target.event, host));
     using Clone = BridgeUnknown* (*)(void*, int);
     if (!original.value || !pointer(reinterpret_cast<uintptr_t>(original.value), runtime.image + 0x5f968e8) ||
@@ -499,12 +522,18 @@ static void duplicate(FILE* f, unsigned long long requestId, const char* wire) {
     }
     bool queuedSame = multiAdd(edit.value, runtime.image, primaries, sourceRole.owner) &&
         captureGraph(project.value, host, check) && audio_event_geometry::same(*before, check);
+    // The models are already distinct. Before submission, also exclude a
+    // linked point list shared across any two detached copies in this batch.
+    std::unordered_set<uintptr_t> queuedHeads;
     for (auto& c : copies) {
+        uintptr_t head=0;
         queuedSame = queuedSame && audio_event_payload::same(c.positioned,
             audio_event_payload::capture(audio_event_geometry::read, nullptr, c.identity, runtime.image)) &&
-            (!source->payload.auxiliaryModel || emptyModel(c.positioned, volume, VolumePhase::DetachedClone));
+            (!source->payload.auxiliaryModel ||
+             (matchingModel(c.positioned,volume,VolumePhase::DetachedClone,nullptr,&head)&&
+              (!head||queuedHeads.insert(head).second)));
     }
-    if (!queuedSame || (source->payload.auxiliaryModel && !emptyModel(source->payload, volume, volume.source)) || !stable()) {
+    if (!queuedSame || (source->payload.auxiliaryModel && !matchingModel(source->payload, volume, volume.source)) || !stable()) {
         fail("queued_audio_add_identity_or_full_graph_changed_no_submit");
         return;
     }
@@ -607,7 +636,8 @@ static void duplicate(FILE* f, unsigned long long requestId, const char* wire) {
         const auto* a = effect ? copies[i].observed.frame : nullptr;
         if (i) fputc(',', f);
         fputc('{', f);
-        emitCarried(f, "copy", source->payload, a ? a->payload : copies[i].positioned);
+        emitCarried(f, "copy", source->payload, a ? a->payload : copies[i].positioned,
+                    a ? volume.expected.rows.size() : 0);
         fputc('}', f);
     }
     fputs("]", f);

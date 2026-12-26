@@ -15,7 +15,7 @@ How it works
   (as they would have been sent one by one); items that reference a failed item get a not-run reply.
 - Ops that must go alone: undo/redo/history (refused inside a shared transaction), recorded (journaled) writes,
   project open/close/switch, nested transactions. A non-deferrable call flushes the queue first (order is kept).
-- Fallback: a bridge without `transaction` (build 33 and older) never defers - every call is one exchange as before.
+- Fallback for writes requires a proven pre-dispatch rejection. Missing results never authorize replay.
 - One transaction carries <= 256 ops and <= 1 MiB of hex; a full queue flushes itself.
 """
 from __future__ import annotations
@@ -181,7 +181,17 @@ class DeferralScope:
     entries: list[str] = field(default_factory=list)
     unfoldable: str | None = None
     separate_steps: int = 0
+    separate_steps_known: bool = True
+    in_take: bool = False
     can_fold: bool = False
+    removal_folds: dict[str, int | None] = field(default_factory=dict)
+    history_warning: str | None = None
+    fold_entry_note: str | None = None
+    redo_steps_left_by_rollback: int = 0
+    saved_between_edits: bool = False
+    # Exact pair of already-registered project edit and its automatic channel
+    # Read toggle. The toggle stays a boundary, never join edits across it.
+    before_auto_read: tuple[str, str] | None = None
     entry_txns: dict[str, list[str]] = field(default_factory=dict)  # History entry -> transaction request ids in it
 
 
@@ -202,11 +212,28 @@ def menu_only(command: str, reply: dict) -> bool:
     """A verified native UI preparation adds no project edit. Unknown outcomes still count."""
     return (command.partition(":")[0] in ("prepare_mixer_routing_destinations", "prepare_plugin_sidechain_sender")
             and reply.get("ok") is True and reply.get("UI_cache_preparation_requested") is True
-            and reply.get("menu_preparation_called") is True and reply.get("routing_setter_called") is False
+            and (reply.get("menu_preparation_called") is True
+                 or reply.get("guarded_send_menu_v1") is True and bool(reply.get("refresh_deferred"))
+                 and reply.get("menu_preparation_called") is False
+                 and (reply.get("send_witness_called") is False or reply.get("send_witness_stable") is True))
+            and reply.get("routing_setter_called") is False
             and type(reply.get("project_writes")) is int and reply["project_writes"] == 0
             and reply.get("same_project_and_history_verified") is True
             and reply.get("controlled_project_state_unchanged") is True
-            and reply.get("known_MIDI_payload_snapshot_unchanged") is True)
+            and (reply.get("known_MIDI_payload_snapshot_unchanged") is True
+                 or reply.get("midi_census_performed") is False and reply.get("same_route_owner_verified") is True
+                 and reply.get("owner_history_unchanged") is True))
+
+
+def _no_history_change(reply: dict) -> bool:
+    """Top-level evidence only. A nested no-op must not hide the surrounding edit."""
+    if any(reply.get(k) is True for k in ("changed", "submitted", "project_content_changed", "project_touched",
+                                         "history_ownership", "native_history_owned", "mutation_submitted")):
+        return False
+    if any(reply.get(k) is False for k in ("no_op", "no_change")):
+        return False
+    return (any(reply.get(k) is True for k in ("no_op", "no_change", "zero_effect"))
+            or any(reply.get(k) is False for k in ("changed", "project_content_changed", "submitted")))
 
 
 def note_history(command: str, writes: bool, reply: dict, capabilities: Any = ()) -> None:
@@ -218,10 +245,46 @@ def note_history(command: str, writes: bool, reply: dict, capabilities: Any = ()
     if "fold_history_entries" in set(capabilities or ()):
         scope.can_fold = True
     op = command.partition(":")[0]
+    if (op in ("set_project_midi_part_selection", "set_project_clip_selection")
+            and reply.get("ok") is True and reply.get("effect_verified") is True
+            and reply.get("history_unchanged") is True and reply.get("native_Submit_called") is False
+            and reply.get("native_Undo_called") is False and not outcome_unknown(reply)):
+        return
     if op.startswith(_NO_ENTRY_PREFIXES) or menu_only(command, reply):
         return
+    scope.before_auto_read = None
+    if (op == "set_mixer_field_raw" and ":field=readEnable:" in command and scope.entries
+            and reply.get("id") and reply.get("ok") is True and reply.get("effect_verified") is True
+            and reply.get("native_compare_and_set") is True and reply.get("same_parameter_and_project_verified") is True
+            and reply.get("before_raw") == 0 and reply.get("after_raw") == 1
+            and reply.get("result_unknown") is False):
+        owned = scope.entry_txns.get(scope.entries[-1]) or ()
+        if owned:
+            scope.before_auto_read = str(owned[-1]), str(reply["id"])
+    if take_applied(reply) or (op == "transaction" and reply.get("state") in _TAKE_STATES
+                               and reply.get("host_fault") is None):
+        # The open group does not predict the actual number of steps after recording.
+        scope.in_take = True
+        _split(scope, "recording take", 0)
+        return
+    if op in ("save_native_project", "save_project_copy") and reply.get("ok") is True:
+        if scope.entries or scope.separate_steps:
+            scope.saved_between_edits = True
+        _split(scope, op, 0)  # preserve the saved state in the native history
+        return
     if op == "transaction":
+        if transaction_preflight_refused(reply):
+            return
+        if (expected := command_item_count(command)) is not None:
+            if (reply.get("transaction") is not True or transaction_envelope_issue(reply, expected)
+                    or reply.get("host_fault") is not None):
+                _split(scope, "unconfirmed transaction", None)
+                return
         state, n = reply.get("state"), reply.get("undo_entries")
+        redo = reply.get("rollback_undone_entries")
+        if type(redo) is int and redo > 0:
+            # A new committed edit clears the old Redo stack. Report each rollback at the time it happened.
+            scope.redo_steps_left_by_rollback += redo
         entry = reply.get("history_entry")
         if state == "committed" and n == 1 and isinstance(entry, str) and _HEX_ENTRY.fullmatch(entry):
             if entry not in scope.entries:
@@ -232,7 +295,7 @@ def note_history(command: str, writes: bool, reply: dict, capabilities: Any = ()
         elif state == "rolled_back" or (state == "committed" and n == 0):
             pass                                  # nothing of it is left in the History
         else:
-            _split(scope, f"transaction state={state!r} undo_entries={n!r}", n if type(n) is int and n > 0 else 1)
+            _split(scope, f"transaction state={state!r} undo_entries={n!r}", n if type(n) is int and n > 0 else None)
         return
     if reply.get("ok") is not True and reply.get("write_attempted") is False:
         return                                    # refused before writing
@@ -247,12 +310,25 @@ def note_history(command: str, writes: bool, reply: dict, capabilities: Any = ()
             TXN_ENTRY[str(reply["id"])] = entry
             scope.entry_txns.setdefault(entry, []).append(str(reply["id"]))
         return
-    _split(scope, op, 1)
+    if isinstance(reply.get("fold_entry_note"), str):
+        scope.fold_entry_note = reply["fold_entry_note"]
+    n = reply.get("history_entries", reply.get("undo_entries"))
+    if type(n) is int and n > 0:
+        _split(scope, op, n)
+    elif _no_history_change(reply):
+        return
+    elif reply.get("native_history_owned") is True or reply.get("history_ownership") is True:
+        _split(scope, op, 1)
+    else:
+        # A menu command, unsupported edit or unknown outcome is a boundary, not proof of one more step.
+        _split(scope, op, 0 if type(n) is int and n == 0 else None)
 
 
-def _split(scope: DeferralScope, why: str, steps: int) -> None:
+def _split(scope: DeferralScope, why: str, steps: int | None) -> None:
     """A write whose History entry the bridge cannot list: what came before it can no longer join what comes after."""
-    scope.separate_steps += len(scope.entries) + steps
+    scope.separate_steps += len(scope.entries) + (steps or 0)
+    if steps is None:
+        scope.separate_steps_known = False
     scope.entries = []
     scope.entry_txns = {}
     scope.unfoldable = why
@@ -268,8 +344,10 @@ def fold_label(label: str | None) -> str:
 
 def handoff() -> None:
     scope = current()
-    if scope is not None and scope.entries:
-        _split(scope, "manual_handoff", 0)
+    if scope is not None:
+        scope.before_auto_read = None
+        if scope.entries:
+            _split(scope, "manual_handoff", 0)
 
 
 def fold_wire(entries: list[str], label: str | None) -> str:
@@ -291,27 +369,72 @@ def fold_plan(scope: DeferralScope | None) -> dict[str, Any] | None:
     return {"entries": list(scope.entries)}
 
 
-def fold_result(scope: DeferralScope, reply: dict) -> dict[str, Any]:
+def fold_result(scope: DeferralScope, reply: dict, history_index=None) -> dict[str, Any]:
     """Read the fold reply; on success the scope keeps only the resulting entry. Nothing is assumed."""
     keys = ("ok", "folded", "entries_listed", "entries_before", "entries_after", "resulting_entry", "label", "error",
             "blocking_position_from_top")
     out = {k: reply.get(k) for k in keys if reply.get(k) is not None}
-    if reply.get("ok") is True and reply.get("folded") is True and isinstance(reply.get("resulting_entry"), str):
+    if (reply.get("ok") is True and reply.get("folded") is True and isinstance(reply.get("resulting_entry"), str)
+            and _HEX_ENTRY.fullmatch(reply["resulting_entry"]) and int(reply["resulting_entry"], 16)):
         new = reply["resulting_entry"]
         ids = [t for ts in scope.entry_txns.values() for t in ts]
+        if history_index is not None:
+            history_index.fold(ids, reply, scope)
         for t in ids:
             TXN_ENTRY[t] = new
         scope.entries = [new]
         scope.entry_txns = {new: ids}
         # Undo steps this scope left in the History: the folded entry plus writes the bridge cannot fold
-        out["undo_steps"] = 1 + scope.separate_steps
-        if scope.unfoldable:
+        out["undo_steps"] = 1 + scope.separate_steps if scope.separate_steps_known else None
+        if not scope.separate_steps_known:
+            out["not_folded"] = "The final group is one step. Earlier history changes have no verified step count."
+        elif scope.unfoldable and scope.separate_steps:
             out["not_folded"] = f"{scope.separate_steps} earlier step(s) up to and including {scope.unfoldable}"
     return out
 
 
 def current() -> DeferralScope | None:
     return _SCOPE.get()
+
+
+def history_report(out: dict, fold: dict | None, scope: DeferralScope, *, batch=False) -> dict:
+    """A child call's commit count is not the number of Undo commands to issue after a shared fold."""
+    if scope.history_warning:
+        out = {**out, "history_warning": scope.history_warning}
+    if scope.saved_between_edits and scope.entries:
+        out = {**out, "history_save_boundary": "Saved during this batch. Later edits stay separate from the saved step."}
+    if scope.redo_steps_left_by_rollback:
+        out = {**out, "redo_steps_left_by_rollback": scope.redo_steps_left_by_rollback,
+               "rollback_note": "Rollback used native Undo. Redo can reapply those steps until another edit clears Redo."}
+    if scope.in_take:
+        out = {**out, "recording_undo": TAKE_NOTE}
+        if (not scope.entries and not scope.separate_steps and scope.separate_steps_known
+                and (batch or "undo_steps" in out)):
+            out["undo_steps"] = 0
+    if fold is None:
+        if scope.fold_entry_note and (batch or (out.get("undo_steps") or 0) > 1):
+            out = {**out, "history_fold": {"skipped": scope.fold_entry_note}}
+        return out
+    from .track_delete import folded_removal_result
+    out = folded_removal_result({**out, "history_fold": fold}, scope)
+    if not (fold.get("ok") is True and fold.get("folded") is True and "undo_steps" in fold
+            and (type(fold["undo_steps"]) is int or fold["undo_steps"] is None)):
+        return out
+    if "undo_steps" in out:
+        out["pre_fold_undo_steps"] = out["undo_steps"]
+    if batch or "undo_steps" in out:
+        out["undo_steps"] = fold["undo_steps"]
+    if batch:
+        # Limit this to MCP step receipts. Do not walk arbitrary script output, music data or user dictionaries.
+        for step in out.get("steps") or ():
+            for item in (step.get("items") or [step]) if isinstance(step, dict) else ():
+                result = item.get("result") if isinstance(item, dict) else None
+                if isinstance(result, dict):
+                    item["result"] = result = folded_removal_result(result, scope)
+                if isinstance(result, dict) and "undo_steps" in result:
+                    result = item["result"] = dict(result)
+                    result["pre_fold_undo_steps"] = result.pop("undo_steps")
+    return out
 
 
 @contextmanager
@@ -427,33 +550,41 @@ def ref(reply: Any, name: str) -> str:
 
 
 def first_field(reply: dict, name: str) -> str | None:
-    """The bridge's rule: the first `"name":` member of the reply text, strings without quotes, scalars verbatim."""
-    text = json.dumps(reply, ensure_ascii=False, separators=(",", ":"))
-    key = f'"{name}":'
-    at = text.find(key)
-    if at < 0:
+    """Mirror native fieldRaw. A top-level null deliberately shadows nested values."""
+    name, delimiter, index = name.partition(".")
+    if name in reply:
+        match = reply[name]
+    else:
+        stack = list(reply.values())
+        raw = None
+        while stack:
+            item = stack.pop()
+            if isinstance(item, dict):
+                if name in item:
+                    current = json.dumps(item[name], ensure_ascii=False, separators=(",", ":"))
+                    if raw is not None and raw != current:
+                        return None
+                    raw, match = current, item[name]
+                stack.extend(v for k, v in item.items() if k != name and isinstance(v, (dict, list)))
+            elif isinstance(item, list):
+                stack.extend(item)
+        if raw is None:
+            return None
+    if delimiter:
+        # Native references use one-based ${item.array.k}, including nested legacy arrays.
+        if not re.fullmatch("[0-9]{1,7}", index) or not isinstance(match, list) or not 1 <= int(index) <= len(match):
+            return None
+        match = match[int(index) - 1]
+    if match is None or isinstance(match, (dict, list)):
         return None
-    rest = text[at + len(key):]
-    if rest.startswith('"'):
-        end, i = None, 1
-        while i < len(rest):
-            if rest[i] == "\\":
-                i += 2
-                continue
-            if rest[i] == '"':
-                end = i
-                break
-            i += 1
-        return None if end is None else rest[1:end]
-    m = re.match(r"[^,}\]]+", rest)
-    value = m.group(0) if m else ""
-    return None if not value or value == "null" else value
+    text = json.dumps(match, ensure_ascii=False, separators=(",", ":"))
+    return (text[1:-1] or None) if isinstance(match, str) else text
 
 
 # ---- wire --------------------------------------------------------------------------------------------------------
 
 def encode_transaction(ops: list[str], *, undo: str | None = "single", label: str | None = None,
-                       on_error: str | None = "keep") -> str:
+                       on_error: str | None = "keep", budget_ms: int | None = None) -> str:
     if not 1 <= len(ops) <= MAX_ITEMS:
         raise ValueError(f"A transaction carries 1..{MAX_ITEMS} ops.")
     items = ",".join(op.encode("ascii").hex() for op in ops)
@@ -464,6 +595,10 @@ def encode_transaction(ops: list[str], *, undo: str | None = "single", label: st
         tail += ":label=" + label.encode("utf-8").hex()
     if on_error:
         tail += f":on_error={on_error}"
+    if budget_ms is not None:
+        if type(budget_ms) is not int or not 0 <= budget_ms <= 99_999_999:
+            raise ValueError("budget_ms is an integer in the native range 0..99999999.")
+        tail += f":budget_ms={budget_ms}"
     return f"transaction:items={items}{tail}"
 
 
@@ -479,6 +614,85 @@ def encode_apply_to_set(targets: list[str], template: str, *, undo: str | None =
 
 
 _OLD_BRIDGE_OPTION_ERRORS = ("transaction_unknown_or_repeated_trailing_field", "transaction_unknown_trailing_field")
+_COMPAT_REFUSALS = _OLD_BRIDGE_OPTION_ERRORS + (
+    "unsupported_operation", "unknown_operation", "transaction_items_hex_list_required",
+    "transaction_item_hex_invalid", "transaction_empty_trailing_item",
+    "transaction_label_hex_utf8_1_to_200_printable_chars", "transaction_budget_ms_0_to_99999999",
+)
+
+
+def command_item_count(command: str) -> int | None:
+    """Number of operations that left the client, independent of what the response claims."""
+    if command.startswith(("transaction:items=", "apply_to_set:targets=")):
+        return command.split(":", 2)[1].count(",") + 1
+    return None
+
+
+def transaction_preflight_refused(reply: Any) -> bool:
+    """Evidence that the WHOLE request was refused before dispatch. No inference from a short result."""
+    if (not isinstance(reply, dict) or reply.get("ok") is not False or reply.get("zero_effect") is False
+            or reply.get("host_fault") is not None or reply.get("items") not in (None, [])
+            or reply.get("state") not in (None, "refused", "not_submitted", "not_run")
+            or any(reply.get(k) for k in ("run", "failed_at", "ok_count", "history_entry", "undo_entries",
+                                          "receipts", "rolled_back", "executed", "submitted", "write_attempted",
+                                          "result_unknown", "changed", "mutation_submitted", "transaction_receipt"))):
+        return False
+    # Older parsers use controlError without a submitted flag. Never infer a parser
+    # rejection from the same error inside a transaction that may have executed.
+    parser = (reply.get("transaction") is not True and reply.get("apply_to_set") is not True
+              and reply.get("error") in _COMPAT_REFUSALS)
+    return (parser or any(reply.get(k) is False for k in ("write_attempted", "submitted", "executed"))
+            or reply.get("refusal_stage") == "not_submitted" or reply.get("zero_effect") is True)
+
+
+def transaction_envelope_issue(reply: Any, expected_count: int | None = None) -> str | None:
+    """Check result coverage, separately from commit, rollback, take and host-fault semantics.
+
+    The bridge prints run = replies.size(). An internal exception can leave the
+    next write without a reply, so run alone never proves that the suffix is safe.
+    Live callers pass their actual command count. Legacy archives may omit counts.
+    """
+    if transaction_preflight_refused(reply):
+        return None
+    if not isinstance(reply, dict) or not (reply.get("transaction") is True or reply.get("apply_to_set") is True):
+        return "missing_transaction_marker"
+    rows = reply.get("items")
+    count = reply.get("count", expected_count)
+    if (expected_count is None and not any(k in reply for k in ("items", "count", "run", "failed_at"))
+            and reply.get("ok") is True and reply.get("state") == "committed"
+            and reply.get("history_entry") and reply.get("undo_entries") == 1):
+        return None  # legacy History-only archive, never sufficient to settle a live call
+    if not isinstance(rows, list) or not rows:
+        return "missing_transaction_items"
+    n = len(rows)
+    if (("count" in reply or expected_count is not None)
+            and (type(count) is not int or count < n or expected_count is not None and count != expected_count)):
+        return "transaction_count_mismatch"
+    if "run" in reply and (type(reply["run"]) is not int or reply["run"] != n):
+        return "transaction_run_mismatch"
+    if "ok_count" in reply and (type(reply["ok_count"]) is not int or not 0 <= reply["ok_count"] <= n):
+        return "invalid_transaction_ok_count"
+    if reply.get("state") == "committed" and reply.get("rolled_back") is True:
+        return "conflicting_transaction_state"
+    if (reply.get("items_effect_unknown_while_recording") is not None
+            and not isinstance(reply["items_effect_unknown_while_recording"], list)):
+        return "invalid_recording_item_list"
+    if any(not isinstance(r, dict) or type(r.get("ok")) is not bool for r in rows):
+        return "invalid_transaction_item"
+    if (reply.get("ok") is True and any(not r["ok"] for r in rows)
+            or reply.get("result_unknown") is True or reply.get("executed") == "unknown"):
+        return "conflicting_transaction_result"
+    if any(r.get("reply_truncated") is True or r.get("transaction_outcome_unknown") is True
+           or r.get("executed") == "unknown" or r.get("result_unknown") is True for r in rows):
+        return "unconfirmed_transaction_item"
+    failed = reply.get("failed_at")
+    if failed is not None and (type(failed) is not int or not 1 <= failed <= n):
+        return "invalid_transaction_failure_position"
+    if count is not None and n < count:
+        if (failed != n or reply.get("ok") is True or reply.get("ok_count", n - 1) != n - 1
+                or (rows[-1]["ok"] and reply.get("state") != "rolled_back") or any(not r["ok"] for r in rows[:-1])):
+            return "unconfirmed_transaction_suffix"
+    return None
 
 
 # ---- the queue ---------------------------------------------------------------------------------------------------
@@ -507,6 +721,7 @@ class TransactionQueue:
         self._next = 1
         self._resolved: dict[int, LazyReply] = {}
         self._failed: set[int] = set()
+        self._callback_error: BaseException | None = None
         self._options = True  # cleared when the bridge does not know undo/on_error (build 34)
         # Build 37 direction: one receipt for the whole transaction, items leave none -> per-item retains are skipped.
         # Detected from the advertised op or from a transaction reply (tolerant of both forms).
@@ -556,11 +771,25 @@ class TransactionQueue:
     def flush(self) -> None:
         """Send everything queued (one transaction; or one exchange per op on fallback)."""
         while self.items:
-            batch = self.items[:MAX_ITEMS]
-            self._send_batch(batch)
-            if not any(i.lazy._resolved for i in batch):  # no progress (should not happen): first op alone
-                self._plain(batch[0], self._resolve_tokens(batch[0], {}) or batch[0].command)
-            self.items = [i for i in self.items if not i.lazy._resolved]
+            # A dispatched item must not remain available to a second flush, even
+            # when a local observer fails while distributing the receipt.
+            batch, self.items = self.items[:MAX_ITEMS], self.items[MAX_ITEMS:]
+            try:
+                self._send_batch(batch)
+                if not any(i.lazy._resolved for i in batch):
+                    raise RuntimeError("Transaction returned no item outcomes")
+            except BaseException as exc:
+                for item in batch:
+                    if not item.lazy._resolved:
+                        self._failed_exchange(item, exc)
+                raise
+            if self._callback_error is not None:
+                error, self._callback_error = self._callback_error, None
+                for item in batch:
+                    if not item.lazy._resolved:
+                        self._not_run(item, "not_run_after_bookkeeping_error")
+                raise error
+            self.items[:0] = [i for i in batch if not i.lazy._resolved]
             # items after a failed one that do not depend on it are still queued: they go next, as one by one they
             # would have been sent anyway
 
@@ -584,10 +813,38 @@ class TransactionQueue:
         text = _TOKEN.sub(swap, item.command)
         return None if failed else text
 
-    def _not_run(self, item: _Item, why: str) -> None:
-        item.lazy._fill({"ok": False, "executed": False, "submitted": False, "error": why, "deferred_not_run": True})
+    def _not_run(self, item: _Item, why: str, *, transaction_id: Any = None) -> None:
+        item.lazy._fill({"ok": False, "executed": False, "submitted": False, "error": why, "deferred_not_run": True,
+                         **({"transaction_request_id": transaction_id} if transaction_id is not None else {}),
+                         **({"automatic_retry_allowed": False} if item.retain else {})})
         self._failed.add(item.gid)
         self._resolved[item.gid] = item.lazy
+
+    def _failed_exchange(self, item: _Item, exc: BaseException, *, transaction: bool = False) -> None:
+        submitted = getattr(exc, "outcome", None) != "not_submitted"
+        body = {"ok": False, "executed": "unknown" if submitted else False, "error": str(exc)}
+        if getattr(exc, "request_id", None) is not None:
+            body["id"] = exc.request_id
+            if transaction:
+                body["transaction_request_id"] = exc.request_id
+        if item.writes and submitted:
+            body.update(transaction_outcome_unknown=True, automatic_retry_allowed=False)
+        item.lazy._fill(body, exc)
+        self._failed.add(item.gid)
+        self._resolved[item.gid] = item.lazy
+
+    def _complete(self, item: _Item, op: str, body: dict, *, observe: bool = True) -> None:
+        error = None
+        if observe:
+            try:
+                error = self._after_item(op, item.writes, body)
+            except BaseException as exc:
+                # Finish distributing native IDs and outcomes before propagating.
+                self._callback_error = self._callback_error or exc
+        item.lazy._fill(body, error)
+        self._resolved[item.gid] = item.lazy
+        if error is not None or body.get("ok") is not True:
+            self._failed.add(item.gid)
 
     def _send_batch(self, batch: list[_Item]) -> int:
         if (RETAIN_ON_WRITE and self.retain_on_write and len(batch) == 2 and batch[0].writes and not batch[0].retain
@@ -613,17 +870,23 @@ class TransactionQueue:
         # whose write is in this batch is held (unless a later item needs its reply) and answered from the receipts.
         referenced = {d for it in batch for d in it.deps}
         for k, item in enumerate(batch):
-            if item.retain and self.transaction_receipts:
+            # The paired write may have run alone (old-bridge fallback or a queue
+            # boundary). A take has no releasable receipt, even when its effect is unknown.
+            if item.retain and any(take_reply(dict(dict.items(self._resolved[d])))
+                                   for d in item.deps if d in self._resolved):
+                self._not_run(item, "no_retain_during_take")
+                continue
+            if item.deps & self._failed:
+                self._not_run(item, "not_run_referenced_item_failed")
+                continue
+            if item.retain and self.transaction_receipts and item.deps and item.deps <= self._resolved.keys():
                 item.lazy._fill({"ok": True, "receipt_released": True, "retained_by_transaction": True,
                                  "deferred_not_run": True})
                 self._resolved[item.gid] = item.lazy
                 continue
-            if (item.retain and RETIRE_HOLD and item.deps and item.deps <= position.keys()
-                    and item.gid not in referenced):
+            if (item.retain and item.deps and item.deps <= position.keys()
+                    and (self.transaction_receipts or RETIRE_HOLD and item.gid not in referenced)):
                 held.append(item)
-                continue
-            if item.deps & self._failed:
-                self._not_run(item, "not_run_referenced_item_failed")
                 continue
             text = self._resolve_tokens(item, position)
             if text is None:
@@ -664,39 +927,70 @@ class TransactionQueue:
                 reply = self._send(command, any(m.writes for m in members))
         except BaseException as exc:  # the whole exchange failed: every member gets that error on use
             for m in members:
-                m.lazy._fill({"ok": False, "executed": "unknown", "error": str(exc)}, exc)
-                self._failed.add(m.gid)
-                self._resolved[m.gid] = m.lazy
+                self._failed_exchange(m, exc, transaction=True)
+            for h in held:
+                self._not_run(h, "not_run_referenced_item_failed", transaction_id=getattr(exc, "request_id", None))
             return len(batch)
-        if reply.get("error") in _OLD_BRIDGE_OPTION_ERRORS and self._options and reply.get("transaction") is not True:
+        reply = reply if isinstance(reply, dict) else {}
+        refused = transaction_preflight_refused(reply)
+        if refused and reply.get("error") in _OLD_BRIDGE_OPTION_ERRORS and self._options:
             self._options = False  # build 34: no undo/on_error/label fields; same ops again without them
-            return self._send_batch(batch)
-        if reply.get("transaction") is not True or not isinstance(reply.get("items"), list):
-            # refused as a whole (nothing ran): send these ops one by one, as before
-            for m, op in zip(members, ops):
-                if "${" in op:
-                    op = self._resolve_tokens(m, {}) or op
-                self._plain(m, op)
+            return self._send_batch([m for m in batch if not m.lazy._resolved])
+        issue = transaction_envelope_issue(reply, len(members))
+        if not refused and reply.get("transaction") is not True:
+            issue = "missing_transaction_marker"
+        reads_only = not held and all(not (m.writes or m.retain or m.record is not None) for m in members)
+        if ((refused and reply.get("error") in _COMPAT_REFUSALS)
+                or (reads_only and issue and reply.get("host_fault") is None)):
+            # Only the dispatcher's preflight rejection proves a write never ran.
+            # Use original references here, not the numbered transaction tokens.
+            if refused:
+                self.transaction_receipts = False
+            for m in members:
+                op = self._resolve_tokens(m, {})
+                if self._callback_error is not None or m.deps & self._failed or op is None:
+                    self._not_run(m, "not_run_referenced_item_failed")
+                else:
+                    self._plain(m, op)
+            return len(batch)
+        if refused:
+            for m in members:
+                self._complete(m, m.command, {**reply, "executed": False, "submitted": False,
+                    "transaction_request_id": reply.get("id"), "deferred_not_run": True,
+                    "automatic_retry_allowed": False}, observe=False)
+            for h in held:
+                self._not_run(h, "not_run_referenced_item_failed")
             return len(batch)
         if scope is not None:
             scope.transactions += 1
             scope.items += len(members)
             scope.history.append({k: reply.get(k) for k in ("count", "run", "ok_count", "failed_at", "items_us",
                                                             "undo_mode", "one_host_undo_bracket", "undo_entries")})
-        if reply.get("transaction_receipt") or reply.get("receipt_mode") == "transaction":
+        if not issue and (reply.get("transaction_receipt") or reply.get("receipt_mode") == "transaction"):
             self.transaction_receipts = True
-        replies = reply["items"]
+        replies = reply.get("items") if isinstance(reply.get("items"), list) else []
         state = reply.get("state")  # build 37: committed | rolled_back | anything else = outcome not proven
-        rolled_back = reply.get("rolled_back") is True or state == "rolled_back"
+        rolled_back = not issue and (reply.get("rolled_back") is True or state == "rolled_back")
         # Live d49/d50 (owner: recording never blocks): during a take the bridge cannot bracket History. A transaction
         # whose items all ran is "applied_unbracketed_while_recording" (reply ok:true; each item verified by read-back);
         # one whose later item failed is "partially_applied_unbracketed_while_recording" (nothing is rolled back; the
         # bridge lists what stays applied and what has an unknown effect, 1-based). Neither is an unknown outcome as a
         # whole; only items_effect_unknown_while_recording are.
-        take = state in _TAKE_STATES and reply.get("host_fault") is None
+        # R11 cannot roll back an open take. When no item changed anything it
+        # reports the bracket failure instead of the partial-take state. Preserve
+        # explicit unchanged replies, without clearing any reported host fault.
+        unchanged_take = (state == "rollback_unavailable_history_not_bracketable"
+                          and reply.get("undo_bracket") == "unavailable_while_recording"
+                          and any(m.writes for m in members[:len(replies)])
+                          and all(isinstance(r, dict) and (
+                              r.get("cubase_did_not_apply_while_recording") is True
+                              or r.get("error") == "cubase_did_not_apply_the_rename_while_recording"
+                              or _no_factory_during_take(reply, m.command, r))
+                                  for m, r in zip(members, replies) if m.writes))
+        take = not issue and (state in _TAKE_STATES or unchanged_take) and reply.get("host_fault") is None
         take_unknown = {str(k) for k in (reply.get("items_effect_unknown_while_recording") or [])} if take else set()
-        unknown = (reply.get("host_fault") is not None) or (
-            isinstance(state, str) and state not in ("committed", "rolled_back") and not take)
+        unknown = bool(issue) or reply.get("host_fault") is not None or (
+            state not in (None, "committed", "rolled_back") and not take)
         base = {k: reply.get(k) for k in ("id", "pid", "thread", "protocol") if k in reply}
         meta = {"transaction_request_id": reply.get("id"), "transaction_undo_mode": reply.get("undo_mode")}
         if state is not None:
@@ -707,7 +1001,15 @@ class TransactionQueue:
             # a named protection: the write result is truly unknown (fault, drift, incomplete rollback). Nothing is
             # undone on top of it; the reply says what Cubase reported.
             meta.update(transaction_outcome_unknown=True, transaction_host_fault=reply.get("host_fault"),
+                        automatic_retry_allowed=False,
                         transaction_undo_available=reply.get("undo_available"))
+            if issue:
+                meta.update(transaction_envelope_issue=issue, transaction_error=reply.get("error"))
+                # A missing item never proves non-execution. Preserve request
+                # identities, without lending it any other item's proof.
+                replies = [({"id": r["id"]} if isinstance(r, dict) and "id" in r else {})
+                           for r in replies[:len(members)]]
+                replies.extend({} for _ in range(len(members) - len(replies)))
         if take:
             meta.update(transaction_recording=True, undo_bracket="unavailable_while_recording",
                         items_left_applied_while_recording=reply.get("items_left_applied_while_recording"))
@@ -717,31 +1019,30 @@ class TransactionQueue:
             body = item_reply if isinstance(item_reply, dict) else {"ok": False, "error": "invalid_item_reply"}
             body = {**base, **body, **meta}
             if str(index) in take_unknown and m.writes:
-                body.update(ok=False, executed="unknown", error="take_effect_unknown_while_recording")
-            if unknown and m.writes:
+                body.update(ok=False, executed="unknown", error="take_effect_unknown_while_recording",
+                            take_effect_unknown=True, automatic_retry_allowed=False)
+            if issue or unknown and m.writes:
                 body.update(ok=False, executed="unknown",
-                            error=f"transaction_outcome_unknown:{state or 'host_fault'}")
-            error = None if rolled_back else self._after_item(m.command, m.writes, body)
-            m.lazy._fill(body, error)
-            self._resolved[m.gid] = m.lazy
-            if body.get("ok") is not True:
-                self._failed.add(m.gid)
+                            error=f"transaction_outcome_unknown:{issue or state or 'host_fault'}")
+            self._complete(m, m.command, body, observe=not rolled_back)
         # members not run (stopped at failed_at): those depending on a failed item are not run, the rest stay queued
         for m in members[len(replies):]:
             if rolled_back:
                 self._not_run(m, "not_run_transaction_rolled_back")  # one logical edit: nothing of it is resent
+            elif unknown:
+                self._not_run(m, "not_run_after_unconfirmed_transaction", transaction_id=reply.get("id"))
             elif m.deps & self._failed:
                 self._not_run(m, "not_run_referenced_item_failed")
         if rolled_back:
             for m in members[:len(replies)]:
                 self._failed.add(m.gid)
         # a take keeps no receipts (take_applied: receipt_kept false): the held retains have nothing to release
-        take_clean = take and all(take_applied(r) for m, r in zip(members, replies)
-                                  if m.writes and isinstance(r, dict) and r.get("ok") is True)
-        settled = not unknown and not rolled_back and (receipts_settled(reply) or take_clean)
+        applied = [r for m, r in zip(members, replies) if take and m.writes and r.get("ok") is True]
+        take_clean = bool(applied) and all(take_applied(r) for r in applied)
+        settled = not unknown and not rolled_back and (self.transaction_receipts or receipts_settled(reply) or take_clean)
         for h in held:
-            if h.deps & self._failed:
-                self._not_run(h, "not_run_referenced_item_failed")
+            if unknown or h.deps & self._failed:
+                self._not_run(h, "not_run_referenced_item_failed", transaction_id=reply.get("id"))
             elif settled and all(d in self._resolved for d in h.deps):
                 # the transaction retired its items' receipts: the per-item retain would find nothing to release
                 # d40 live: callers read the retain reply's id (retain_request_id; it is the transaction's) and
@@ -767,6 +1068,10 @@ class TransactionQueue:
         entry = reply.get("fold_entry")
         if reply.get("fold_entry_registered") is True and isinstance(entry, str) and reply.get("id") is not None:
             WRITE_ENTRY[str(reply["id"])] = entry
+        if take_reply(reply):
+            # :retain=1 retired nothing. Do not flush the queued retain separately.
+            self._not_run(retain, "no_retain_during_take")
+            return
         retained = reply.get("retained")
         if (reply.get("ok") is True and reply.get("retain_requested") is True and isinstance(retained, list) and retained
                 and not reply.get("retain_kept")):
@@ -785,9 +1090,7 @@ class TransactionQueue:
             reply = self._send(encode_read_batch(ops), False)
         except BaseException as exc:  # the whole exchange failed: every member gets that error on use
             for m in members:
-                m.lazy._fill({"ok": False, "executed": "unknown", "error": str(exc)}, exc)
-                self._failed.add(m.gid)
-                self._resolved[m.gid] = m.lazy
+                self._failed_exchange(m, exc)
             return True
         replies = reply.get("items")
         if reply.get("read_batch") is not True or not isinstance(replies, list):
@@ -800,10 +1103,7 @@ class TransactionQueue:
         for m, item_reply in zip(members, replies):
             body = item_reply if isinstance(item_reply, dict) else {"ok": False, "error": "invalid_item_reply"}
             body = {**base, **body, **meta}
-            m.lazy._fill(body, self._after_item(m.command, False, body))
-            self._resolved[m.gid] = m.lazy
-            if body.get("ok") is not True:
-                self._failed.add(m.gid)
+            self._complete(m, m.command, body)
         for m in members[len(replies):]:  # after a host fault the bridge runs nothing further
             self._not_run(m, "not_run_read_batch_stopped_after_host_fault" if reply.get("host_fault") is True
                           else "not_run_read_batch_incomplete")
@@ -815,15 +1115,12 @@ class TransactionQueue:
         try:
             reply = self._send(op, item.writes, item.record) if item.record is not None else self._send(op, item.writes)
         except BaseException as exc:
-            item.lazy._fill({"ok": False, "executed": "unknown", "error": str(exc)}, exc)
-            self._failed.add(item.gid)
-            self._resolved[item.gid] = item.lazy
+            self._failed_exchange(item, exc)
             return
-        error = self._after_item(op, item.writes, reply)
-        item.lazy._fill(reply, error)
-        self._resolved[item.gid] = item.lazy
-        if reply.get("ok") is not True:
-            self._failed.add(item.gid)
+        if item.writes and (reply.get("executed") == "unknown" or reply.get("result_unknown") is True
+                            or outcome_unknown(reply)):
+            reply = dict(reply, ok=False, transaction_outcome_unknown=True, automatic_retry_allowed=False)
+        self._complete(item, op, reply)
 
 
 def bundle_reads(session: Any, commands: list[str]) -> list[dict]:
@@ -849,6 +1146,7 @@ def outcome_unknown(reply: Any) -> bool:
 
 def unknown_text(reply: dict) -> str:
     return (f"Cubase reported transaction state {reply.get('transaction_state')!r}"
+            + (f" ({reply['transaction_envelope_issue']})" if reply.get("transaction_envelope_issue") else "")
             + (f" (host fault {reply.get('transaction_host_fault')!r})" if reply.get("transaction_host_fault") else "")
             + "; whether this edit stayed is not proven, so nothing was undone on top of it. Check with a read, "
               "or ask the user to look at Edit > History.")
@@ -861,8 +1159,7 @@ def pre_retain(session: Any, reply: Any, build: Callable[[Callable[[str], str]],
     if not isinstance(reply, LazyReply) or not reply.pending:
         return None
     queue = reply._queue
-    if queue.transaction_receipts:  # one receipt per transaction: the item leaves none to retain
-        return {"ok": True, "receipt_released": True, "retained_by_transaction": True, "id": None}  # type: ignore[return-value]
+    # Even a shared receipt is not confirmed until its write has a known outcome.
     command = build(lambda name: ref(reply, name))
     return queue.add(command, True, retain=True, after=reply._gid)  # never runs without its write
 
@@ -870,20 +1167,80 @@ def pre_retain(session: Any, reply: Any, build: Callable[[Callable[[str], str]],
 _TAKE_STATES = ("applied_unbracketed_while_recording", "partially_applied_unbracketed_while_recording")
 
 
+def _no_factory_during_take(outer: dict, command: str, item: dict) -> bool:
+    """An open take has no rollback bracket. A rejected Add never reached the factory."""
+    return (outer.get("transaction") is True and outer.get("recording") is True
+            and outer.get("undo_bracket") == "unavailable_while_recording"
+            and outer.get("state") == "rollback_unavailable_history_not_bracketable"
+            and outer.get("host_fault") is None and outer.get("ok") is False
+            and outer.get("count") == outer.get("run") == outer.get("failed_at") == 1
+            and len(outer.get("items") or []) == 1 and outer.get("ok_count") == 0
+            and outer.get("items_effect_unknown_while_recording") == []
+            and outer.get("items_left_applied_while_recording") == []
+            and outer.get("final_submit_called") is False and not outer.get("undo_entries")
+            and not outer.get("rolled_back") and not outer.get("ambient_edits_left_applied_without_entry")
+            and command.partition(":")[0] == "create_midi_part"
+            and item.get("ok") is False and item.get("recording") is True
+            and not any(item.get(k) for k in ("new_Part_ref", "receipt_id", "receipt", "take_effect_unknown",
+                                              "effect_unknown_no_receipt", "effect_verified", "one_original_Add",
+                                              "submitted", "submit_count", "native_history_owned", "result_unknown"))
+            and not outcome_unknown(item)
+            and all(item.get(k) is False for k in ("factory_called", "Submit_called", "write_attempted",
+                                                  "mutation_submitted", "receipt_preserved")))
+
+
+def take_reply(reply: Any) -> bool:
+    """A take result has its own settlement. Recording alone can also accompany an owned write."""
+    return isinstance(reply, dict) and (
+        reply.get("undo_bracket") == "unavailable_while_recording"
+        or reply.get("take_effect_unknown") is True or reply.get("effect_unknown_no_receipt") is True
+        or reply.get("cubase_did_not_apply_while_recording") is True
+        or reply.get("error") == "cubase_did_not_apply_the_rename_while_recording")
+
+
 def take_applied(reply: Any) -> bool:
     """Live d49 take (build 46+ take paths): a write made while Cubase records answers ok:true with
     undo_bracket "unavailable_while_recording", verified_by "content_read_back" and receipt_kept:false. The edit is
-    applied and verified by content; it has no receipt to retain and no bridge undo (it is inside the take's History
-    group: Cubase Edit > Undo after the take reverts it together with the take). Never undo such an edit."""
+    applied and verified by content. There is no individual MCP receipt. Cubase determines how many
+    steps will appear after recording stops. Never undo a later step on behalf of this request."""
     return (isinstance(reply, dict) and reply.get("ok") is True and reply.get("recording") is True
             and reply.get("undo_bracket") == "unavailable_while_recording"
             and reply.get("verified_by") == "content_read_back" and reply.get("receipt_kept") is False
             and reply.get("take_effect_unknown") is not True and reply.get("effect_unknown_no_receipt") is not True
-            and reply.get("cubase_did_not_apply_while_recording") is not True)
+            and reply.get("cubase_did_not_apply_while_recording") is not True
+            and reply.get("effect_verified") is not False and reply.get("result_unknown") is not True
+            and not rolled_back(reply) and not outcome_unknown(reply))
 
 
-TAKE_NOTE = ("Applied during a recording take: Cubase verified it by reading the content back. It has no separate "
-             "undo while the take runs; after the take, Cubase Edit > Undo reverts it together with the take.")
+TAKE_NOTE = ("During a recording take, check each item's result. No separate MCP undo for this step. "
+             "After recording, check Cubase's native history for the actual grouping.")
+
+
+def settle_take(reply: dict, result: dict, *, submitted: str = "submitted",
+                matches: bool = True, defer_success: bool = False) -> str | None:
+    """Classify only unbracketed writes. The caller still checks its native target and content."""
+    if not take_reply(reply):
+        return None
+    if (matches and take_applied(reply) and reply.get(submitted) is True
+            and reply.get("effect_verified") is True):
+        if not defer_success:
+            result.update(status="applied", outcome="applied", recording_note=TAKE_NOTE)
+            result.setdefault("undo_steps", 0)
+        return "applied"
+
+    # R11 rename predates takeReplyFields: its unchanged case has only this error code.
+    unchanged = (reply.get("cubase_did_not_apply_while_recording") is True
+                 or reply.get("error") == "cubase_did_not_apply_the_rename_while_recording")
+    unknown = (not unchanged or reply.get("take_effect_unknown") is True
+               or reply.get("effect_unknown_no_receipt") is True or outcome_unknown(reply))
+    outcome = "unknown" if unknown else "not_applied"
+    result.update(status="incomplete", outcome=outcome, result_unknown=unknown,
+                  error=reply.get("error") or ("Recording edit outcome unknown. Read the target before retrying."
+                                               if unknown else "Cubase did not apply the edit while recording."))
+    result.setdefault("undo_steps", 0)
+    if "receipt_kept" in reply:
+        result["receipt_kept"] = reply["receipt_kept"]
+    return outcome
 
 
 def retained(kept: Any) -> bool:
@@ -931,7 +1288,8 @@ def queued_write(session: Any, command: str, checkpoint: Callable[[], None] | No
 
 
 def _usable(pre: Any) -> bool:
-    return isinstance(pre, dict) and (pre.get("deferred_not_run") is not True or retained(pre))
+    return isinstance(pre, dict) and (pre.get("deferred_not_run") is not True or retained(pre)
+                                     or pre.get("automatic_retry_allowed") is False)
 
 
 def write_with_retain(session: Any, command: str, build: Callable[[Callable[[str], str]], str],
@@ -951,6 +1309,7 @@ def retain_now(session: Any, pre: Any, command: str) -> Any:
 def undo_unless(session: Any, reply: Any, pre: Any, command: str) -> Any:
     """Undo an unverified write - unless its transaction was rolled back (nothing stayed) or its receipt was already
     retained in the same transaction (an undo would then step another history entry)."""
-    if rolled_back(reply) or retained(pre) or (isinstance(reply, dict) and reply.get("transaction_outcome_unknown")):
+    if (rolled_back(reply) or outcome_unknown(reply) or take_reply(reply) or outcome_unknown(pre) or retained(pre)
+            or isinstance(reply, dict) and reply.get("deferred_not_run") is True):
         return {}
     return session.call(command, writes=True)

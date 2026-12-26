@@ -1,21 +1,25 @@
 #pragma once
 #include "bridge-edit-ambient.hpp"
 #include "plugin-point-binding.hpp"
-static uint64_t ppxStateToken(const ApxFrame&frame,const PluginPointBinding&scope){uint64_t h=ppxFrameToken(frame,(uintptr_t)scope.descriptor);auto add=[&](const void*p,size_t n){auto b=(const unsigned char*)p;while(n--){h^=*b++;h*=1099511628211ull;}};add(&scope.request.parameterID,sizeof(scope.request.parameterID));add(&scope.codec.minimum,sizeof(scope.codec.minimum));add(&scope.codec.maximum,sizeof(scope.codec.maximum));add(&scope.codec.nativeCurrent,sizeof(scope.codec.nativeCurrent));add(&scope.codec.normalizedCurrent,sizeof(scope.codec.normalizedCurrent));for(auto&r:scope.parameters.rows){add(&r.info.id,sizeof(r.info.id));add(r.info.title,sizeof(r.info.title));add(r.info.shortTitle,sizeof(r.info.shortTitle));add(r.info.units,sizeof(r.info.units));add(&r.info.stepCount,sizeof(r.info.stepCount));add(&r.info.unitId,sizeof(r.info.unitId));add(&r.info.flags,sizeof(r.info.flags));add(&r.info.defaultNormalizedValue,sizeof(r.info.defaultNormalizedValue));add(&r.value,sizeof(r.value));}return h?h:1;}
+static uint64_t ppxStateToken(const ApxFrame&frame,const PluginPointBinding&scope){uint64_t h=ppxFrameToken(frame,(uintptr_t)scope.descriptor);auto add=[&](const void*p,size_t n){auto b=(const unsigned char*)p;while(n--){h^=*b++;h*=1099511628211ull;}};add(&scope.request.parameterID,sizeof(scope.request.parameterID));add(&scope.codec.minimum,sizeof(scope.codec.minimum));add(&scope.codec.maximum,sizeof(scope.codec.maximum));for(auto&r:scope.parameters.rows){if(r.info.id!=scope.request.parameterID)continue;add(&r.info.id,sizeof(r.info.id));add(r.info.title,sizeof(r.info.title));add(r.info.shortTitle,sizeof(r.info.shortTitle));add(r.info.units,sizeof(r.info.units));add(&r.info.stepCount,sizeof(r.info.stepCount));add(&r.info.unitId,sizeof(r.info.unitId));add(&r.info.flags,sizeof(r.info.flags));add(&r.info.defaultNormalizedValue,sizeof(r.info.defaultNormalizedValue));return h?h:1;}return 0;}
 struct PluginPointBackend:ApxBackend {
  std::shared_ptr<PluginPointBinding>scope;PpxRequest pluginRequest;std::function<bool(BridgeUnknown*,BridgeUnknown*,uintptr_t,ApxFrame&)>preparedCapture;
  PluginPointBackend(uint64_t id,std::shared_ptr<PluginPointBinding>s):ApxBackend(id,s->owner),scope(std::move(s)){}
  const char*open(const PpxRequest&r){
   if(apxReceipt.valid)return "pending_automation_point_receipt_requires_resolution";if(r.expectedPid!=GetCurrentProcessId()||r.expectedRoot!=scope->rootIdentity)return "plugin_point_fresh_process_project_required";if(apxSerial==UINT64_MAX)return "automation_receipt_serial_exhausted";pluginRequest=r;project=currentProjectOwned();if(!project||project!=scope->project||!scope->stableProject())return "plugin_point_active_project_changed";
   history=checkedProjectHistory(project,&readError);if(!history||!epiHistoryProfile(history)||bridge_edit::groupedBlocks(bridge_edit::historyBusy(slot<Flag>(history,14)(history))))return "plugin_point_known_idle_history_required";takeRec=bridge_edit::recordingWrite()&&bridge_edit::historyBusy(slot<Flag>(history,14)(history));auto old=bridge_edit::top<Entry>(history);if(old){prior=epiRetainHistoryEntry(old);if(!prior)return "plugin_point_prior_history_reference_unavailable";}
-  if(!scope->capture(before,&beforeHeld))return scope->error;if(before.lane!=r.expectedLane||(uintptr_t)scope->descriptor!=r.expectedDescriptor||ppxStateToken(before,*scope)!=r.expectedFrame)return "plugin_point_before_frame_changed_no_queue";for(auto&p:before.rows)if(p.propertyStore)return "plugin_point_properties_need_complete_typed_writer";
-  for(auto&e:r.edits)if(e.action!=1&&beforeIndex.find(before,e.id)<0)return "plugin_point_target_not_in_exact_lane";   /* build 53 (B7): hashed */
+  if(!scope->capture(before,&beforeHeld))return scope->error;if(before.lane!=r.expectedLane||(uintptr_t)scope->descriptor!=r.expectedDescriptor||ppxStateToken(before,*scope)!=r.expectedFrame)return "plugin_point_before_frame_changed_no_queue";
+  for(auto&e:r.edits)if(e.action!=1){
+   int at=beforeIndex.find(before,e.id);
+   if(at<0)return "plugin_point_target_not_in_exact_lane";
+   if(before.rows[at].propertyStore)return "plugin_target_point_has_untyped_properties";
+  }   /* build 53 (B7): hashed */
   context.canonical=scope->owner;context.canonical->addRef();context.collection=scope->collection;context.collection->addRef();context.lane=scope->lane;context.lane->addRef();context.rootContext=scope->rootContext;context.rootContext->addRef();context.context=scope->context;context.context->addRef();context.key=(int)scope->fields.key;
   if(slot<Lookup>(liveBroker,3)(liveBroker,editAggregateID,(void**)&edit)!=OK||!edit)return "automation_edit_aggregate_unavailable";if(!automationMethodRvaV2(edit,5,base,automation1530::aggregateAdd)||!automationMethodRvaV2(edit,6,base,automation1530::aggregateRemove)||slot<Result(*)(void*,int)>(edit,3)(edit,0)!=OK||!midiNoteTimeEditModeZero(edit,(const unsigned char*)base))return "automation_mode_zero_aggregate_profile_required";
   try{auto held=scope;preparedCapture=[held](BridgeUnknown*p,BridgeUnknown*o,uintptr_t b,ApxFrame&out){return p==held->project&&o==held->owner&&b==held->base&&held->capture(out,nullptr,false);};}catch(const std::bad_alloc&){return "plugin_point_receipt_resource_exhausted";}
-  sizeFor(r.edits.size());swprintf_s(label,L"Codex plugin point edit %lu %llu %llu",GetCurrentProcessId(),request,(unsigned long long)++apxSerial);return nullptr;
+  sizeFor(r.edits.size());swprintf_s(label,L"Plugin automation: %zu points [MCP %llu %llu]",r.edits.size(),request,(unsigned long long)++apxSerial);return nullptr;
  }
- const char*stage(int index,const PpxSpec&s){if(!slotOk(index))return "automation_point_slot_out_of_request_range";/* R91 */auto&out=canonical[index];if(s.action!=1){const int at=beforeIndex.find(before,s.id);if(at<0)return "plugin_point_target_not_in_exact_lane";out=before.rows[at];}if(s.action==1||s.action==3||s.action==4){if(auto error=makeDetached(index,s.time))return error;}if(s.action==1||s.action==2||s.action==4){if(auto e=encodeValue(s,out.value))return e;}return queueCanonical(index,s.action,s.id,s.time);}
+ const char*stage(int index,const PpxSpec&s){if(!slotOk(index))return "automation_point_slot_out_of_request_range";/* R91 */auto&out=canonical[index];if(s.action!=1){const int at=beforeIndex.find(before,s.id);if(at<0)return "plugin_point_target_not_in_exact_lane";out=before.rows[at];}if(s.action==1||s.action==3||s.action==4){if(auto error=makeDetached(index,s.time))return error;}if(s.action==1||s.action==2||s.action==4){if(auto e=encodeValue(s,out.value))return e;}if(auto e=queueCanonical(index,s.action,s.id,s.time))return e;return addCurve(index, s.inlineCurve, s.id, s.action);}
  // Build 53 (stepped parameters): one value path for all parameter kinds. Continuous (step count 0): the SDK normalized
  // value as before. Stepped (step count N > 0): the step index k (given directly, found by option name among the
  // plug-in's own display strings for k/N, or derived from a normalized value by the VST 3 rule) is written as the
@@ -54,6 +58,11 @@ struct PluginPointBackend:ApxBackend {
  }
  const char*encodeValue(const PpxSpec&s,float&native){
   const auto&c=scope->codec;const int32_t steps=c.stepCount;
+  if(pluginRequest.valueUnit==PpxPlayNormalized){
+   if(steps!=0||c.minimum!=0||c.maximum!=32767||!std::isfinite(s.normalized)||s.normalized<0||s.normalized>1)
+    return "plugin_play_normalized_requires_continuous_point_storage";
+   native=static_cast<float>(s.normalized);return nullptr;
+  }
   if(pluginRequest.valueUnit==PpxNormalized&&steps<=0){float roundtrip=0;if(!pluginLaneContinuousEncode(c.minimum,c.maximum,s.normalized,native,roundtrip))return "plugin_point_continuous_normalized_codec_rejected";return nullptr;}
   if(steps<=0)return "plugin_point_step_index_or_option_text_needs_a_stepped_parameter";
   int k=-1;if(pluginRequest.valueUnit==PpxStepIndex)k=s.stepIndex;else if(pluginRequest.valueUnit==PpxOptionText){if(auto e=optionIndex(s.option,k))return e;}else k=pluginLaneStepOfNormalized(s.normalized,steps);
@@ -61,7 +70,7 @@ struct PluginPointBackend:ApxBackend {
   if(!pluginLaneStepEncode(c.minimum,c.maximum,steps,k,native,normalized))return "plugin_point_stepped_codec_rejected";int back=-1;if(!pluginLaneStepDecode(c.minimum,c.maximum,steps,native,back)||back!=k)return "plugin_point_stepped_value_does_not_read_back_as_its_step";
   return nullptr;
  }
- bool precommit(){return same()&&scope->stableProject()&&!bridge_edit::groupedBlocks(bridge_edit::historyBusy(slot<Flag>(history,14)(history)))&&bridge_edit::top<Entry>(history)==prior&&midiNoteTimeEditModeZero(edit,(const unsigned char*)base)&&scope->capture(queued)&&apxFrameEqual(before,queued)&&ppxStateToken(queued,*scope)==pluginRequest.expectedFrame&&apxBuildExpected(before,pluginRequest,canonical,expected);}
+ bool precommit(){return same()&&curveScopeCurrent()&&scope->stableProject()&&!bridge_edit::groupedBlocks(bridge_edit::historyBusy(slot<Flag>(history,14)(history)))&&bridge_edit::top<Entry>(history)==prior&&midiNoteTimeEditModeZero(edit,(const unsigned char*)base)&&scope->capture(queued)&&apxFrameEqual(before,queued)&&ppxStateToken(queued,*scope)==pluginRequest.expectedFrame&&apxBuildExpected(before,pluginRequest,canonical,expected);}
  bool noop(){return apxFrameEqual(before,expected);}
  bool readAfter(){return same()&&scope->capture(after,&afterHeld,false);}
  // Unknown partial effects must remain inspectable. Never auto-Undo a frame

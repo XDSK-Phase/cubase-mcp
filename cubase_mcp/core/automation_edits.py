@@ -18,6 +18,24 @@ class AutomationValueEdit(BaseModel):
     linear_gain: float | None = Field(default=None, ge=0)
     normalized: float | None = Field(default=None, ge=0, le=1)
     option: str | None = None
+    position: str | int | float | dict | None = None
+    project_tick: int | float | None = None
+    project_seconds: float | None = None
+    curve_shape: Literal["linear","ramp","step","hold","bezier"] | None = None
+    bezier_xyw: tuple[float,float,float] | None = None
+
+    def resolved_position(self):
+        if self.project_tick is not None:
+            from .music import ProjectTick
+            return ProjectTick(project_tick=self.project_tick)
+        if self.project_seconds is not None:
+            return self.project_seconds
+        return self.position
+
+    @property
+    def structural(self):
+        return any(v is not None for v in (self.position,self.project_tick,self.project_seconds,
+                                            self.curve_shape,self.bezier_xyw))
 
     @model_validator(mode="after")
     def _resolve_id(self):
@@ -27,6 +45,12 @@ class AutomationValueEdit(BaseModel):
             self.point_id = self.id
         if not self.point_id:
             raise ValueError("Supply point_id or id from automation_read.")
+        if sum(v is not None for v in (self.position, self.project_tick, self.project_seconds)) > 1:
+            raise ValueError("Use only one of position, project_seconds and project_tick.")
+        if self.bezier_xyw is not None and self.curve_shape != "bezier":
+            raise ValueError("bezier_xyw requires curve_shape='bezier'.")
+        if self.curve_shape == "bezier" and self.bezier_xyw is None:
+            raise ValueError("Give bezier_xyw=(x,y,w) for this Bézier segment.")
         return self
 
 

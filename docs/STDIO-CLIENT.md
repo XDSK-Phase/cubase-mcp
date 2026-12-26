@@ -52,7 +52,7 @@ python -B scripts/client.py jobs.json
 
 - Array jobs execute sequentially and halt on tool errors or uncertain writes without re-submitting prior steps.
 - For server-side step referencing (`${step_id.field}`) or dependency handling, use the `cubase_batch` tool instead.
-- Logging is **off by default**. Enable local JSONL logging via `--log`, `Client(log=...)`, or `CUBASE_MCP_LOG`. Entries include `startup_ms` (process startup + MCP handshake) and per-call `elapsed_ms` (round-trip time, not UI stall duration). Keep log files local—they contain full arguments, responses, and file paths.
+- Logging is **off by default**. Enable local JSONL logging via `--log`, `Client(log=...)`, or `CUBASE_MCP_LOG`. Entries include `startup_ms` (process startup + MCP handshake) and per-call `elapsed_ms` (round-trip time, not UI stall duration). Keep log files local. They contain full arguments, responses and file paths. Run `python -B -m cubase_mcp.diagnose_receipt --survey calls.jsonl` to check a saved log for gaps or conflicting results. The separate [metadata trace](RECEIPTS.md) is also opt-in.
 
 ---
 
@@ -89,7 +89,7 @@ lane = client.call("automation_read", channel="Room Dry", send_number=3)
 
 ### Project Saving Modes
 
-- **Default (`save_copy`)**: Saves a copy to a new path without overwriting the active working `.cpr`.
+- **Default (`save_copy`)** writes a separate file. Any pending source edits still belong to the active project. Read `project_history` or `project_overview` for the unsaved state. A project can have a path and unsaved edits at the same time.
 - **In-place save (`mode="save"`)**: Confirm the active project ID via `cubase_status`, then call:
   ```python
   client.call("project_save", mode="save", project_id=project_id)
@@ -134,6 +134,22 @@ client.call("cubase_batch", receipt="ids", steps=[
 - Partial completions, unknown outcomes, pending receipts, or missing/duplicate event IDs automatically fall back to full details so diagnostic information is never lost.
 
 ---
+
+### Automation and insert receipts
+
+`automation_edit` has a separate default, `receipt="changes"`. For an existing lane, read the target point IDs first. Send just the changed fields with each ID. Use `receipt="full"` to include the lane or `"ids"` or `"summary"` for smaller results.
+
+An insert move can return ready-to-use arguments for the opposite move. The channel and both instance lists are included. Pass the entire object back if you choose to restore that order.
+
+```python
+result = client.call("plugin_slot_control", action="move", channel="Keys",
+                     slot_index=0, target_slot_index=2)
+undo_move = result.get("restore_order")
+# Later, if the rack still matches and the move should be reversed
+# client.call("plugin_slot_control", **undo_move)
+```
+
+Project history and MixConsole history can change independently. [Receipt diagnostics](RECEIPTS.md) show how to trace related IDs after an interruption.
 
 ## Pan, FX Return Colors & Parameter Multipliers
 

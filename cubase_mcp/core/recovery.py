@@ -310,7 +310,8 @@ def transaction_item(reply: dict | None, index: int) -> dict | None:
 
 
 def classify_recorded_response(request: OriginalRequest, expected: dict, reply: dict | None, *,
-                               item_index: int | None = None, retain_index: int | None = None) -> Outcome:
+                               item_index: int | None = None, retain_index: int | None = None,
+                               expected_count: int | None = None) -> Outcome:
     effect = None
     if expected.get("kind") == "note_insert":
         effect = lambda observed: inserted_notes_match(expected["events"], observed)
@@ -319,7 +320,19 @@ def classify_recorded_response(request: OriginalRequest, expected: dict, reply: 
     # Pass 4: the write ran as item `item_index` of a transaction keyed by the transaction's request id.
     if not reply:
         return classify_archived_result(request, reply)
-    if reply.get("transaction") is not True or reply.get("id") != request.request_id:
+    from .transaction import transaction_envelope_issue, transaction_preflight_refused
+    identity = {"id": request.request_id, "pid": request.pid, "thread": request.thread, "protocol": 1}
+    if (not isinstance(reply, dict) or request.publication not in ("published", "uncertain")
+            or any(type(reply.get(k)) is not int or reply[k] != value for k, value in identity.items())
+            or any(reply.get(k, request.project_root) != request.project_root
+                   for k in ("project_root_token", "expected_root", "active_root"))):
+        return "unknown"
+    if transaction_preflight_refused(reply):
+        return "refused"
+    if reply.get("transaction") is not True or transaction_envelope_issue(reply, expected_count):
+        return "unknown"
+    count = reply.get("count")
+    if count is not None and (type(count) is not int or count < max(item_index, retain_index or 0)):
         return "unknown"
     state = reply.get("state")
     if reply.get("host_fault") is not None or (isinstance(state, str) and state not in ("committed", "rolled_back")):
@@ -328,8 +341,11 @@ def classify_recorded_response(request: OriginalRequest, expected: dict, reply: 
         return "refused"  # nothing of the transaction stayed
     item = transaction_item(reply, item_index)
     if item is None:
-        run = reply.get("run")
-        return "refused" if type(run) is int and run < item_index and reply.get("rolled_back") is False else "unknown"
+        failed = reply.get("failed_at")
+        if (count is not None and type(failed) is int and failed < item_index
+                and failed == len(reply.get("items", [])) and reply.get("rolled_back") is False):
+            return "refused"
+        return "unknown"
     outcome = classify_archived_result(request, item, effect_matches=effect, expected_plan=expected)
     if outcome != "applied":
         return outcome

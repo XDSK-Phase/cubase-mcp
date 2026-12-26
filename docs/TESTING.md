@@ -9,7 +9,7 @@ Cubase MCP includes a fast offline test suite that requires **no Cubase installa
 Run from the repository root inside your installed virtual environment:
 
 ```powershell
-# Main Python test suite (347 tests)
+# Main Python test suite (580 tests in the 2.0.0 source checkout)
 python -B -m unittest discover -s tests -v
 
 # Optional Cubase Listen extension suite (37 tests — synthetic audio & mock mailbox)
@@ -20,6 +20,8 @@ python scripts/catalog.py --profile full
 python scripts/midi_roundtrip.py
 python scripts/synth_roundtrip.py
 ```
+
+Run the suite from the matching source tree. It checks the source module identity and uses local scripts, native inputs and the tool index. To check a built wheel in isolation, run the catalog, MIDI and synth scripts with the installed interpreter and `-I`. See [inventory checks](CONTRACTS.md) and [receipt diagnostics](RECEIPTS.md).
 
 These tests verify MCP registration (`core` / `full`), schema contracts, musical time math, MIDI/SMF pipelines, synth preset codecs, and error recovery without starting Cubase or loading plugins.
 
@@ -32,6 +34,11 @@ These tests verify MCP registration (`core` / `full`), schema contracts, musical
 | `test_tool_contracts.py`, `test_stdio_client.py`, `test_reports155.py` | Profile visibility, `cubase_batch` step references, compact `receipt` modes, stale routing menus |
 | `test_mediabay.py` | Transient MediaBay busy states, stale result lists, multilingual paths, concurrent user dialogs |
 | `test_d92_audio_batch.py`, `test_d99_audio_bounds.py`, `test_d99_facade_tree.py` | Large-arrangement readback, audio import, batch duplication, cross-project guards |
+| `test_contract_inventory.py` | Profile, schema, access hints, native registrations and documented tool rows |
+| `test_receipt_survey.py`, `test_transaction_envelope.py` | Contradictory folded counts, missing IDs, unknown outcomes and no duplicate sends |
+| `test_partial_audio_delete.py`, `test_direct_audio_groups.py` | Multi-page deletion with partial failures, and grouped event property writes |
+| `test_collaboration_transport.py`, `test_export_handoff.py` | Handing back playback, automation at Stop, edits after Stop and missing playback replies |
+| `test_rack_recovery.py`, `test_session_receipts.py` | Rack reorders, partial stem jobs, peak and silence reporting |
 | `test_d93_channels.py` | Multi-channel stem mixdown, deduplication, selection semantics, job interrupts |
 | `test_d94_interaction.py`, `test_arrangement_detail.py`, `test_instrument_slots.py` | Duplicate track names, dynamic parameter renames, 1,200-event pagination, slot toggles |
 | `test_manual_capture.py`, `test_transport_handover.py` | User menu handover, manual transport relocation, partial batch completion |
@@ -84,6 +91,8 @@ Call `midi_read_notes` and `midi_read_controls` on both `<part>` and the duplica
 - **Automation Lane Visibility**: Create two tracks with volume automation and test `track_organize` (`show_used_automation` and `collapse_automation`) across `scope` values `selection`, `tracks`, and `all`. Musical automation data should remain unchanged.
 - **Duplicate Multi-Track Preset Loading**: Load two identical multi-track presets with `track_preset`, then inspect each returned `track_ids` / `channel_ids` set independently to confirm internal routing, inserts, and solo isolation.
 - **Native Undo Verification**: Perform edits in a disposable project and step through Cubase's Undo/Redo history to verify how many host history steps are created and which objects revert.
+- **Save and import regressions**. On a disposable project change a fader and save a copy. The original should still report uncommitted edits. Separately import a second WAV, undo that import, move the first event and save. Reopen the disposable project and verify the remaining event. This is a regression scenario, not a required step of ordinary saves.
+- **Manual playback handoff**. Take over playback during a batch that includes a read, a CC edit and a pending transport action. Confirm that the edited value survives and that a stale Stop does not end the new pass. A repeat of a known edit can start from a fresh request.
 - **v1.3 Feature Checks**: See [Release Notes & Upgrade Guide](UPGRADE-1.3.md) for compact `receipt`, FX return colors, Serum 2 envelope units, Kontakt 8 rack inspection, and [Multi-Channel Mixdown](INTERACTION.md) for stem export & large-project checks.
 
 ---
@@ -95,5 +104,5 @@ File one issue per problem using the [Bug Report Template](https://github.com/XD
 **Before posting, strip all sensitive or restricted data**: user paths, credentials, raw mailbox/SQLite logs, crash dumps, `.cpr` projects, commercial presets, and copyrighted audio. Include:
 - Repository commit / version and native bridge `build_id`
 - Windows version, exact `Cubase15.exe` version, Python version, MCP client, and `--profile`
-- Minimal sanitized tool calls, `request_id`, expected vs. actual response, and actual Cubase state
+- Minimal sanitized calls, consistent placeholders for related IDs, expected and observed results, and actual Cubase state
 - For latency reports: project scale, playback state, elapsed time, and longest UI stall (marking estimates clearly)

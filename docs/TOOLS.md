@@ -28,7 +28,7 @@ All three profiles draw from the same underlying server; each tier is a strict s
   python scripts/catalog.py --profile full --json tools.local.json
   ```
 
-> **Note on `Read-Only` column**: Reflects MCP `ToolAnnotations.readOnlyHint`. It communicates intent to MCP clients and does not substitute for operational permission boundaries. Tools marked `—` perform writes or support mixed actions.
+> **Note on `Read-Only` column**: Reflects MCP `ToolAnnotations.readOnlyHint`. It communicates intent to MCP clients and does not substitute for operational permission boundaries. A dash means there is no read-only hint. Check options that start playback, refresh a menu, capture a window or render a file.
 
 ---
 
@@ -41,14 +41,14 @@ All three profiles draw from the same underlying server; each tier is a strict s
 | `cubase_status` | `core` | Yes | Check bridge connection, PID, loaded `build_id`, capabilities, active project, and pending receipts |
 | `cubase_launch` | `core` | — | Launch Cubase 15 or attach to an already running process |
 | `project_create` | `core` | — | Create a project from a local blank template or idle Hub and configure initial BPM/tracks |
-| `project_overview` | `core` | Yes | Summarize active project metadata, tracks, mixer channels, selection, and parts |
+| `project_overview` | `core` | Yes | Read metadata, tracks, mixer, selection and parts, or use `brief` or `identity_only` |
 | `arrangement_read` | `core` | Yes | Paginated read of MIDI parts and audio events (distinguishes event mute from track mute) |
-| `project_history` | `core` | Yes | Inspect Cubase undo state or look up durable write receipts by `request_id` |
+| `project_history` | `core` | Yes | Inspect the project and MixConsole histories or look up an edit by [request ID](RECEIPTS.md) |
 | `project_save` | `core` | — | Save copy (default), save in-place (`mode="save"`), or create background Auto Save snapshots |
 | `project_switch` | `core` | — | Open a `.cpr` project or switch focus between open projects |
 | `project_close` | `full` | — | Close a target project with explicit handling of unsaved changes |
 | `project_view_range` | `full` | — | Set visible timeline range and Lower Zone visibility |
-| `undo_edit` | `core` | — | Undo supported edits in the active project |
+| `undo_edit` | `core` | — | Undo a supported edit by ID, or step through project or mixer Undo and Redo |
 
 ### Transport, Tempo & Markers (5)
 
@@ -58,7 +58,7 @@ All three profiles draw from the same underlying server; each tier is a strict s
 | `transport_control` | `core` | — | Start, stop, locate playhead, and configure cycle loop |
 | `tempo_edit` | `core` | — | Read or edit tempo track events and curves |
 | `time_signature_edit` | `core` | — | Read or edit time signature events |
-| `markers_edit` | `core` | — | Create, update, or delete project markers |
+| `markers_edit` | `core` | — | Read, create, update or delete position and cycle markers on a marker track |
 
 ### Tracks, Folders, Parts & Audio Events (16)
 
@@ -66,29 +66,29 @@ All three profiles draw from the same underlying server; each tier is a strict s
 | --- | --- | :---: | --- |
 | `tracks_create` | `core` | — | Batch-create MIDI, Instrument, Audio, Group, FX, or Folder tracks |
 | `track_rename` | `core` | — | Rename a track by ID or unique name |
-| `project_select` | `full` | — | Select tracks or arrangement objects |
+| `project_select` | `full` | — | Select mixed track types, MIDI parts, audio events and audio parts |
 | `tracks_delete` | `core` | — | Delete specified tracks |
 | `tracks_group_to_folder` | `core` | — | Create a new folder track and move specified tracks into it |
 | `track_organize` | `core` | — | Reorder tracks, set/read palette colors (including FX returns), manage folders and automation lane visibility |
 | `track_preset` | `full` | — | Search, load, and verify multi-track presets and track creation jobs |
-| `part_create` | `core` | — | Create a new MIDI part on a track |
-| `part_edit` | `core` | — | Modify MIDI part bounds, name, mute, or properties |
+| `part_create` | `core` | — | Create a MIDI part, allowing overlaps unless `allow_overlap=false` |
+| `part_edit` | `core` | — | Move, resize, slip, stretch or split a MIDI part |
 | `parts_batch_move` | `full` | — | Batch-move multiple MIDI parts |
 | `part_duplicate` | `full` | — | Duplicate a MIDI part with optional sub-tick controller preservation |
 | `parts_glue` | `core` | — | Glue adjacent or selected MIDI parts |
 | `parts_delete` | `core` | — | Delete specified MIDI parts |
 | `audio_event_read` | `full` | Yes | Read detailed geometry, fades, and properties for audio events |
-| `audio_event_edit` | `core` | — | Edit audio event bounds, gain, mute, fades, or batch-duplicate events |
-| `audio_events_delete` | `full` | — | Delete audio events by event ID |
+| `audio_event_edit` | `core` | — | Edit bounds, gain, mute and fades, split or duplicate events, and edit gain or mute on eligible Audio Part children |
+| `audio_events_delete` | `full` | — | Delete explicit event IDs and distinguish deleted, failed and unsent groups |
 
 ### MIDI Notes, Expression & Controllers (18)
 
 | Tool | Starting Profile | Read-Only | Description |
 | --- | --- | :---: | --- |
-| `midi_read_notes` | `core` | Yes | Read notes from a MIDI part or active Key Editor selection |
+| `midi_read_notes` | `core` | Yes | Read notes from a part or Key Editor selection, optionally paging with `include_mute` |
 | `midi_add_notes` | `core` | — | Batch-insert MIDI notes (supports `receipt="full" \| "ids" \| "summary"`) |
 | `midi_compose` | `core` | — | Compose structured musical patterns, chords, and voice-led progressions |
-| `midi_edit_notes` | `core` | — | Edit pitch, velocity, start, or duration of individual notes |
+| `midi_edit_notes` | `core` | — | Edit pitch, velocity, release velocity, mute, start or duration by note ID |
 | `midi_transform_notes` | `core` | — | Apply group transformations (transpose, velocity scale, quantize, etc.) |
 | `note_expression_read` | `full` | Yes | Read per-note Note Expression curves |
 | `note_expression_edit` | `full` | — | Write or edit per-note Note Expression data |
@@ -99,7 +99,7 @@ All three profiles draw from the same underlying server; each tier is a strict s
 | `midi_edit_controls` | `full` | — | Modify existing MIDI CC events |
 | `midi_read_lanes` | `full` | Yes | Read pitch bend, aftertouch, and other non-CC MIDI lanes |
 | `midi_add_lane_points` | `full` | — | Add points to non-CC MIDI lanes |
-| `midi_edit_lane_points` | `full` | — | Edit values and timing of non-CC MIDI lane events |
+| `midi_edit_lane_points` | `full` | — | Edit values, time, channel, key and supported curves on non-CC lanes |
 | `expression_map` | `full` | — | Inspect or edit Expression Map attack compensation / pre-delay, or open setup |
 | `midi_file_io` | `full` | — | Import/export MIDI files between disk and the active Cubase project |
 | `smf_file_exchange` | `full` | — | Inspect, split, and merge Standard MIDI Files completely offline |
@@ -109,11 +109,11 @@ All three profiles draw from the same underlying server; each tier is a strict s
 | Tool | Starting Profile | Read-Only | Description |
 | --- | --- | :---: | --- |
 | `mixer_read` | `core` | Yes | Read mixer channel faders, `pan`, mute, solo, and status |
-| `mixer_meters_read` | `core` | Yes | Sample live channel peaks and master LUFS / True Peak loudness |
+| `mixer_meters_read` | `core` | — | Read meter pages, audition, or measure an offline range. Use `offline_fallback=false` to skip fallback renders |
 | `mixer_edit` | `core` | — | Adjust volume, `pan`, mute, solo, and temporary audition states |
-| `routing_read` | `core` | Yes | Inspect audio input, output, and send routing choices |
-| `routing_set` | `core` | — | Assign audio input/output routing |
-| `mixer_send_edit` | `full` | — | Configure FX send destinations, levels, pre/post fader, and enablement |
+| `routing_read` | `core` | — | Refresh and inspect routing choices. Use `prepare_choices=false` for the existing menu |
+| `routing_set` | `core` | — | Assign audio inputs, outputs and send destinations |
+| `mixer_send_edit` | `full` | — | Edit send levels, pan, pre/post and enablement. Set destinations with `routing_set` |
 | `midi_routing_read` | `full` | Yes | Inspect MIDI input/output ports and channels across one or more tracks |
 | `midi_routing_set` | `full` | — | Assign MIDI routing ports and channels |
 | `sidechain_read` | `full` | Yes | Inspect sidechain inputs on supported plugins |
@@ -121,7 +121,7 @@ All three profiles draw from the same underlying server; each tier is a strict s
 | `channel_strip_read` | `core` | Yes | Read built-in Cubase Channel Strip slots (`0..5`) and parameters |
 | `channel_strip_edit` | `full` | — | Edit Channel Strip modules and parameters |
 | `automation_read` | `core` | Yes | Read channel, send (`send_number=1..8`), or plugin parameter automation curves |
-| `automation_edit` | `core` | — | Create, clear, add, or modify automation points and curves |
+| `automation_edit` | `core` | — | Create lanes, edit values, times and shapes by ID, move or replace ranges and choose a receipt format |
 
 ### Plugins, Synth Patching & Kontakt 8 (10)
 
@@ -131,7 +131,7 @@ All three profiles draw from the same underlying server; each tier is a strict s
 | `plugins_read_slots` | `core` | Yes | Inspect instrument and insert slots along with live instance IDs |
 | `plugin_load` | `core` | — | Load a VST instrument or insert effect |
 | `plugin_remove` | `full` | — | Remove a plugin with optional `expected_plugin_id` target guard |
-| `plugin_slot_control` | `core` | — | Bypass, reorder, or manage plugin slots and slot presets |
+| `plugin_slot_control` | `core` | — | Inspect slots, switch bypass or power, apply presets, reorder inserts or use a returned `restore_order` |
 | `plugin_parameters_read` | `core` | Yes | Read plugin parameters with native display text and normalized values |
 | `plugin_parameters_set` | `core` | — | Set one or multiple plugin parameters by display string, multiplier, or normalized value |
 | `instrument_preset_load` | `full` | — | Load supported instrument presets onto a track |
@@ -147,7 +147,7 @@ All three profiles draw from the same underlying server; each tier is a strict s
 | `media_preview` | `full` | — | Audition media files |
 | `wav_export_verify` | `core` | Yes | Capture baselines and verify exported WAV RIFF/sample-rate/SHA integrity |
 | `audio_import` | `core` | — | Import audio files onto project tracks |
-| `audio_export_render` | `core` | — | Run single-bus or multi-channel mixdowns, poll jobs, or Render in Place ([Export Guide](INTERACTION.md)) |
+| `audio_export_render` | `core` | — | Render one bus, page stems with `channel_limit`, poll a job or Render in Place ([Export Guide](INTERACTION.md)) |
 | `cubase_batch` | `core` | — | Execute sequential multi-tool workflows with step references (`${step.field}`) and compact receipts |
 
 ### Maintenance Tools (`maintenance` Profile Only — 3)
@@ -155,7 +155,7 @@ All three profiles draw from the same underlying server; each tier is a strict s
 | Tool | Starting Profile | Read-Only | Description |
 | --- | --- | :---: | --- |
 | `cubase_ui` | `maintenance` | — | Manage Cubase windows or perform explicit UI fallback actions |
-| `cubase_window_capture` | `maintenance` | Yes | Capture a Cubase window screenshot for visual diagnostics |
+| `cubase_window_capture` | `maintenance` | — | Capture a Cubase window screenshot for visual diagnostics |
 | `cubase_command` | `maintenance` | — | Invoke supported Cubase menu/key commands |
 
 ---

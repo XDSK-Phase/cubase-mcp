@@ -40,11 +40,12 @@ static bool parse(const char* wire, Request& request) {
 
 struct Parameter {
     int count = 0;
+    unsigned skipped=0, matches=0;
     ControllerParameterInfo info{};
     double value = NAN;
 };
 
-struct ParameterIndex { int count; int index; };
+struct ParameterIndex { int count; int index; unsigned skipped=0; };
 
 static bool observe(void* controller, uint32_t id, Parameter& out, const ParameterIndex* hint = nullptr) {
     out = {};
@@ -52,15 +53,14 @@ static bool observe(void* controller, uint32_t id, Parameter& out, const Paramet
     if (out.count < 1 || out.count > 65536) return false;
     using Info = Result(*)(void*, int32_t, ControllerParameterInfo*);
     const auto getInfo = slot<Info>(controller, 9);
-    unsigned matches = 0;
+    auto& matches=out.matches;
     if (hint && hint->count == out.count && hint->index >= 0 && hint->index < out.count &&
         getInfo(controller, hint->index, &out.info) == OK && out.info.id == id) {
-        matches = 1;
+        matches = 1; out.skipped=hint->skipped;
     }
     if (!matches) for (int index = 0; index < out.count; ++index) {
         ControllerParameterInfo info{};
-        if (getInfo(controller, index, &info) != OK)
-            return false;
+        if (getInfo(controller, index, &info) != OK) { ++out.skipped; continue; }
         if (info.id == id) {
             out.info = info;
             ++matches;
@@ -178,8 +178,12 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* w
     }
 
     Parameter before;
-    if (!observe(target.controller, request.parameter, before, hint)) {
-        refuse(file, "instrument_parameter_identity_or_value_unverified");
+    bool observedBefore=observe(target.controller, request.parameter, before, hint);
+    if(before.skipped)fprintf(file,"\"skipped_rows\":%u,",before.skipped);
+    if (!observedBefore) {
+        refuse(file, before.matches>1 ? "duplicate_parameter_id_in_controller" :
+                     !before.matches && before.skipped ? "parameter_not_identifiable_in_partial_controller_table" :
+                     "instrument_parameter_identity_or_value_unverified");
         return;
     }
     if (before.info.flags & (2 | 16 | (1 << 15))) {

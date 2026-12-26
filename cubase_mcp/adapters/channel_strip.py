@@ -2,11 +2,8 @@
 from __future__ import annotations
 
 from collections import Counter
-import base64
-import os
 from pathlib import Path
 import re
-import subprocess
 from tempfile import TemporaryDirectory
 
 from ..core.mailbox import BridgeError
@@ -28,36 +25,19 @@ def _hash(image, box):
 def _ocr(directory, chinese, count):
     # Keep one OCR engine for the entire observed set of strips. One crop per result,
     # never align OCR output by counting non-empty lines (one missing word shifts every track).
-    from .win_ocr import _SCRIPT
-    body = _SCRIPT[_SCRIPT.index('$ErrorActionPreference'): _SCRIPT.index('$file = Await')]
-    read = _SCRIPT[_SCRIPT.index('$file = Await'): _SCRIPT.index('[Console]::OutputEncoding')]
-    ps = r"""
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$Lang = $env:CUBASE_OCR_LANG
-$Region = ''
-""" + body + r"""
-for ($i=0; $i -lt [int]$env:CUBASE_OCR_COUNT; $i++) {
-    $Path = Join-Path $env:CUBASE_OCR_ROOT "$i.png"
-""" + read + r"""
-    $v = $result.Text -replace '[\r\n]', ' '
-    Write-Output "$i $v"
-    $bitmap.Dispose()
-    $stream.Dispose()
-}
-"""
+    from .win_ocr import recognize
+    from time import monotonic
     lang = "zh-Hans-CN" if chinese else "en-US"
-    env = dict(os.environ, CUBASE_OCR_LANG=lang, CUBASE_OCR_COUNT=str(count), CUBASE_OCR_ROOT=str(directory))
-    run = subprocess.run([str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
-                          "-NoProfile", "-NonInteractive", "-EncodedCommand",
-                          base64.b64encode(ps.encode("utf-16-le")).decode("ascii")],
-                         capture_output=True, timeout=30, env=env, creationflags=subprocess.CREATE_NO_WINDOW)
-    if run.returncode:
-        raise BridgeError("Windows OCR did not identify the MixConsole strip names.")
     result = {}
-    for line in run.stdout.decode("utf-8-sig").splitlines():
-        i, _, label = line.partition(" ")
-        if i.isdecimal():
-            result[int(i)] = label.strip()
+    deadline = monotonic() + 30
+    for i in range(count):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise BridgeError("Windows OCR timed out reading strip names.")
+        doc = recognize(Path(directory) / f"{i}.png", lang, timeout=remaining)
+        if doc is None:
+            raise BridgeError("Windows OCR did not identify the MixConsole strip names.")
+        result[i] = re.sub(r"[\r\n]", " ", doc["text"]).strip()
     return result
 
 

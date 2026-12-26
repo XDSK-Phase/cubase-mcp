@@ -28,7 +28,7 @@ EXPORT_REPLY_BUDGET_SECONDS = 15.0
 if TYPE_CHECKING:
     from ..core.host import Project
 
-ExportBitDepth = Literal["16", "24", "32", "32f", "64f"]  # build 33: 32 = 32-bit integer PCM, 64f = 64-bit float
+ExportBitDepth = Literal["16", "24", "32", "32f", "64f"] | Literal[16, 24, 32]  # build 33: 32 = 32-bit integer PCM, 64f = 64-bit float
 RenderInPlaceType = Literal["dry", "channel_settings", "complete_signal_path", "complete_signal_path_master_fx"]
 
 _HEX_REF = re.compile(r"[1-9a-f][0-9a-f]{0,15}")
@@ -150,6 +150,8 @@ def start_audio_export_headless(
         raise ValueError(f"Invalid file_stem: {file_stem!r}.")
     if type(sample_rate) is not int or not 8000 <= sample_rate <= 768000:
         raise ValueError("sample_rate must be an integer 8000..768000.")
+    if type(bit_depth) is int and bit_depth in (16, 24, 32):
+        bit_depth = str(bit_depth)
     if bit_depth not in ("16", "24", "32", "32f", "64f"):
         raise ValueError("bit_depth must be '16', '24', '32' (integer), '32f' or '64f' (float).")
     if type(channel_serial) is not int or channel_serial <= 0:
@@ -233,6 +235,8 @@ def _start_result(reply: dict) -> dict[str, Any]:
         "target_path": reply.get("target_path"),
         "audio_export_was_canceled": reply.get("audio_export_was_canceled") is True,
         "native_result": reply.get("native_result"),
+        **{k: reply[k] for k in ("stock_cancel_flag_with_complete_file", "frame_delta_at_finish")
+           if k in reply},
         "render_cancel_observed": reply.get("render_cancel_observed") is True,
         "execution": reply.get("execution"),
         "running_state_observable": reply.get("running_state_observable") is True,
@@ -360,6 +364,8 @@ def poll_audio_export_headless(session: MailboxSession, project: Project, job_id
         **_export_diagnosis(reply, state, failure),
         **({"failure": reply["failure"]} if reply.get("failure") else {}),
         "native_result": reply.get("native_result"),
+        **{k: reply[k] for k in ("stock_cancel_flag_with_complete_file", "frame_delta_at_finish")
+           if k in reply},
         "audio_export_was_canceled": reply.get("audio_export_was_canceled") is True,
         "render_cancel_observed": reply.get("render_cancel_observed") is True,
         "target_path": reply.get("target_path"),
@@ -379,18 +385,31 @@ def cancel_audio_export_headless(session: MailboxSession, project: Project, job_
     if type(job_id) is not int or job_id <= 0:
         raise ValueError("job_id must be a positive integer.")
     reply = session.call(f"cancel_headless_audio_export:expected_pid={project.pid}:job_id={job_id}")
+    if (reply.get("job_id") != job_id or type(reply.get("job_id")) is not int
+            or reply.get("project_root") != project.root):
+        return {"ok": False, "job_id": job_id, "project_id": project.id, "cancel_applied": False,
+                "status": "unknown", "observation_only": True, "in_flight_cancel_supported": False,
+                "error": (reply.get("error") if "job_id" not in reply else None) or "mixdown_job_or_project_mismatch",
+                "request_id": str(reply["id"])}
     state, failure = _mixdown_terminal(reply)
     canceled = reply.get("render_cancel_observed") is True
     return {
-        "ok": reply.get("ok") is True and canceled,
+        "ok": reply.get("ok") is True and canceled and reply.get("cancel_applied") is True,
+        "project_id": project.id,
+        "observation_only": True,
+        **{k: reply[k] for k in ("target_path", "product_at_finish", "product_now", "terminal", "execution",
+                                  "product_unchanged_since_finish", "expected_frames", "frame_delta_vs_expected")
+           if k in reply},
         "job_id": reply.get("job_id", job_id),
-        "cancel_applied": reply.get("cancel_applied") is True and canceled,
+        "cancel_applied": reply.get("ok") is True and reply.get("cancel_applied") is True and canceled,
         "in_flight_cancel_supported": bool(reply.get("in_flight_cancel_supported")),
         "stock_cancel_observed": canceled,
         "stock_cancel_flag_reported": reply.get("stock_cancel_flag_reported") is True
         or reply.get("audio_export_was_canceled") is True,
         "native_result": reply.get("native_result"),
-        "leftover_file_present": bool(reply.get("leftover_file_present")),
+        **{k: reply[k] for k in ("stock_cancel_flag_with_complete_file", "frame_delta_at_finish")
+           if k in reply},
+        "leftover_file_present": reply.get("leftover_file_present"),
         "cleanup_performed": bool(reply.get("cleanup_performed")),
         "state": state,
         **_export_diagnosis(reply, state, failure),

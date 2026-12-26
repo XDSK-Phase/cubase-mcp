@@ -93,7 +93,7 @@ def main():
         end = reader.index("#endif", start)
         (tree / "detail-subject.inc").write_text(reader[start:end], encoding="utf-8")
         for test in ("checks", "audio_copy", "phrase_tap", "archive", "bounds_page_test",
-                     "volume_journal", "plugin_journal", "guard", "audio_detail"):
+                     "volume_journal", "plugin_journal", "guard", "audio_detail", "peer_receipts"):
             run(common + [str(ROOT / "tests" / f"{test}.cpp"), "/I.", f"/Fe:{test}.exe"])
             cmd = [str(tree / f"{test}.exe")]
             if test == "audio_detail":
@@ -110,7 +110,8 @@ def main():
             "dll_sha256": sha(tree / DLL), "manifest_sha256": sha(tree / MANIFEST),
         }
         (tree / "build.json").write_text(json.dumps(record, indent=2) + "\n", encoding="ascii")
-        for name in (DLL, MANIFEST, "build.json"):
+        # Preserve the exact generated dispatch source for offline inventory checks.
+        for name in (DLL, MANIFEST, "build.json", "multi_bridge.inc"):
             shutil.copyfile(tree / name, out / name)
         print(json.dumps(record, indent=2))
         print("Output:", out)

@@ -45,14 +45,15 @@ static const char* stageInsert(const Resolved& e, BridgeUnknown* partContext, Br
     ++c.stage; if (slot<Time>(view, 23)(view, partContext, endS - startS, nullptr) != OK) return "detached_note_length_init_rejected"; }
   if (note && e.rel >= 0) { void* gt = nullptr; auto* block = (unsigned char*)view - 0x20; if (!midiNoteReleaseCommandBinary(h) || !nativePointerAt(view, 0, &gt) || gt != h + 0x5f3bcc8 || !readableNative(block, 0xf0)) return "detached_note_release_profile_mismatch";
     const double v = encode7(e.rel); const unsigned char b = (unsigned char)e.rel; memcpy(block + 0xe8, &v, 8); memcpy(block + 0x70, &b, 1); }
-  midi_part_tick::Source probe; probe.h = h; Row got; got.id = (uintptr_t)view;
+  midi_part_tick::Source probe; probe.h = h; probe.attached=false; Row got; got.id = (uintptr_t)view;
   if (!probe.decode(view, got)) return "detached_event_readback_failed";
+  if (!midi_part_tick::projectLinearRow(partContext,h,pt,got)) return "linear_detached_endpoint_unverified";
   if (!tickEq(got.local, e.local) || (note && !tickEq(got.length, e.length))) return "detached_event_stored_ticks_differ_from_request";   // > kTickNoise
   if (got.word != (uint16_t)e.a || !bitsEq(got.norm, encode7(e.b)) || (e.ch >= 0 && got.channel != e.ch) || (note && e.rel >= 0 && got.releaseByte != e.rel)) return "detached_event_payload_differs_from_request";
   if (!midiNoteTimeEditModeZero(edit, h)) return "aggregate_mode_changed_before_add";
   ++c.stage; if (slot<Add>(edit, 5)(edit, partContext, typed) != OK) return "existing_part_add_rejected";
   typed = nullptr;   // the host insert command owns the factory reference now
-  got.id = 0; expected = got; return nullptr;
+  expected = got; return nullptr;
 }
 // Build 53: Program / Aftertouch / Pitch Bend / Poly Pressure inserts on the engine. Construction is the proven legacy
 // family insert (midi-family-existing-insert.inc, live d52 step 6): the class's own registered factory function (pinned
@@ -96,8 +97,9 @@ static const char* stageInsertFamily(const Resolved& e, BridgeUnknown* partConte
   auto toS = [&](double n) { return midi_part_tick::mapSeconds(h, pt.map, n); }; auto toN = [&](double s) { return midi_part_tick::mapTick(h, pt.map, s); };
   if (!position_wire::nearestSeconds(pt.origin + e.local, toS, toN, startS, probes, exact)) return "insert_start_tick_has_no_seconds_value";
   ++c.stage; if (slot<Time>(view, 21)(view, partContext, startS, nullptr) != OK) return "detached_family_start_init_rejected";
-  midi_part_tick::Source probe; probe.h = h; Row got; got.id = (uintptr_t)view;
+  midi_part_tick::Source probe; probe.h = h; probe.attached=false; Row got; got.id = (uintptr_t)view;
   if (!probe.decode(view, got)) return "detached_event_readback_failed";
+  if (!midi_part_tick::projectLinearRow(partContext,h,pt,got)) return "linear_detached_endpoint_unverified";
   if (got.kind != e.kind || !tickEq(got.local, e.local)) return "detached_event_stored_ticks_differ_from_request";
   bool payload = got.channel == channel;
   if (e.kind == Program) payload = payload && got.word == (uint16_t)e.a;
@@ -108,7 +110,7 @@ static const char* stageInsertFamily(const Resolved& e, BridgeUnknown* partConte
   if (!midiNoteTimeEditModeZero(edit, h)) return "aggregate_mode_changed_before_add";
   ++c.stage; if (slot<Add>(edit, 5)(edit, partContext, typed) != OK) return "existing_part_add_rejected";
   typed = nullptr;   // the host insert command owns the typed reference now
-  got.id = 0; expected = got; return nullptr;
+  expected = got; return nullptr;
 }
 static const char* stageExisting(const std::vector<const Resolved*>& rows, const Row& before, BridgeUnknown* partContext, BridgeUnknown* edit, const unsigned char* h, const midi_part_tick::PartTime& pt) {
   auto& c = calls(); BridgeUnknown* ev = nullptr; ++c.query;
@@ -134,6 +136,11 @@ static const char* stageExisting(const std::vector<const Resolved*>& rows, const
       case Op::Number: if (before.kind == Note) { value.pitch = true; value.pitchValue = r->a; anyValue = true; } else if (before.kind == PolyPressure) { phys.word = true; phys.wordValue = r->a; anyPhys = true; } else { ctl.number = true; ctl.numberValue = r->a; anyCtl = true; } break;
       case Op::Channel: if (before.kind != Note && before.kind != CC) { famChannel = r->ch; break; }   // build 52: family channel joins the family stage
         { const char* err = nullptr; ++c.stage; if (!stageMidiEventChannel(ev, partContext, edit, h, r->ch, &err)) return err ? err : "channel_stage_rejected"; break; }
+      case Op::CurveShape: {
+        const char* err=nullptr; ++c.stage;
+        if (!stageCcNativeCurve(ev,partContext,edit,h,r->curve.kind,r->curve.xyw,&err)) return err ? err : "curve_stage_rejected";
+        break;
+      }
       case Op::Release: { const char* err = nullptr; ++c.stage; if (!stageMidiNoteReleaseNormalized(ev, partContext, edit, h, encode7(r->rel), &err)) return err ? err : "release_stage_rejected"; break; }
       default: return "unexpected_row_operation";
     }
@@ -188,10 +195,13 @@ static void edit(FILE* f, unsigned long long requestId, const char* arg) {
   });
   BridgeUnknown *project = nullptr, *editAgg = nullptr, *prior = nullptr; MidiCensusFind find; bool submitted = false;
   auto cleanup = [&] { if (editAgg) editAgg->release(); if (prior) prior->release(); releaseMidiCensusFind(find); if (project) project->release(); };
-  auto fail = [&](const char* why) { fputs("\"ok\":false,\"error\":", f); jsonString(f, why); fprintf(f, ",\"submitted\":%s,\"project_touched\":%s,", submitted ? "true" : "false", submitted ? "true" : "false"); midi_part_tick::emitCalls(f, calls()); fputc(',', f); prof.lap("until_refusal"); prof.emit(f); emitTail(f, submitted, false); fputc('}', f); cleanup(); };
+  midi_part_tick::Read* beforePtr = nullptr;
+  auto fail = [&](const char* why) { fputs("\"ok\":false,\"error\":", f); jsonString(f, why);
+    if (beforePtr && beforePtr->time.linear) fputs(",\"child_time_kind\":1",f);
+    fprintf(f, ",\"submitted\":%s,\"project_touched\":%s,", submitted ? "true" : "false", submitted ? "true" : "false"); midi_part_tick::emitCalls(f, calls()); fputc(',', f); prof.lap("until_refusal"); prof.emit(f); emitTail(f, submitted, false); fputc('}', f); cleanup(); };
   // ---- one read stretch for the binary pins, the before walk, row resolution, staging and the targeted precommit;
   //      it ends before Submit (the region cache is never used across a write) ----
-  midi_part_tick::Read* beforePtr = nullptr; std::vector<Resolved> resolved; Expected expected; void* history = nullptr; void* beforeTop = nullptr;
+  std::vector<Resolved> resolved; Expected expected; void* history = nullptr; void* beforeTop = nullptr;
   std::unordered_map<uintptr_t, size_t> rowOf; std::unordered_map<uintptr_t, std::vector<const Resolved*>> perEvent; bool witnessed = false;
   // build 54 (Round 20 follow-up): the whole cached window runs under SEH (nativeGuardedWindow). A fault in it -- e.g. a
   // read through a stale cached region answer -- is a clean refusal with nothing submitted, never a Cubase crash.
@@ -208,10 +218,14 @@ static void edit(FILE* f, unsigned long long requestId, const char* arg) {
   prof.lap("resolve_part");
   // ---- walk 1 ----
   static midi_part_tick::Read before; beforePtr = &before; if (!midi_part_tick::readPart(find, h, before, &rowOf)) { windowWhy = before.error; return; }
+  if (req.laneStamp && laneRevision(before.frame)!=req.laneStamp) { windowWhy="MIDI_lanes_changed_read_again"; return; }
   witnessed = before.witnessed;
   if (!before.witnessed && timed) { windowWhy = "tick_mapping_witness_failed_refusing_tick_edits"; return; }
   prof.lap("walk_before");
   auto timeline = useTimeline ? positionTimelineRead() : PositionTimeline{};
+  if (before.time.linear && useTimeline && (!timeline.ok || timeline.map!=before.time.map)) {
+    windowWhy="linear_project_timeline_changed"; return;
+  }
   // ---- resolve every row to native ticks ----
   resolved.reserve(req.edits.size());
   // build 52 (d50 item 3): a seconds position resolves to the tick it reads as (within kTickNoise, as Filter::accept);
@@ -224,7 +238,7 @@ static void edit(FILE* f, unsigned long long requestId, const char* arg) {
   std::unordered_map<uintptr_t, double> movedAbs;
   for (const auto& e : req.edits) if (e.op == Op::Move) { double abs = 0; const char* why = nullptr; if (!resolveAbs(e.pos, abs, &why)) { windowWhy = why; return; } movedAbs[e.id] = abs; }
   for (const auto& e : req.edits) {
-    Resolved r; r.op = e.op; r.id = e.id; r.a = e.a; r.b = e.b; r.ch = e.ch; r.rel = e.rel; r.kind = e.kind; const char* why = nullptr;
+    Resolved r; r.op = e.op; r.id = e.id; r.a = e.a; r.b = e.b; r.ch = e.ch; r.rel = e.rel; r.kind = e.kind; r.curve=e.curve; const char* why = nullptr;
     if (isInsert(e.op) || e.op == Op::Move) { double abs = 0; if (e.op == Op::Move) abs = movedAbs[e.id]; else if (!resolveAbs(e.pos, abs, &why)) { windowWhy = why; return; } r.local = abs - before.time.origin; if (r.local < 0) { windowWhy = "position_before_part_origin"; return; } }
     if (e.op == Op::InsertNote || e.op == Op::Length) {
       double len = 0;
@@ -242,6 +256,21 @@ static void edit(FILE* f, unsigned long long requestId, const char* arg) {
   }
   const Frame noExisting; // project only new rows on insert-only requests
   if (!expect(insertsOnly ? noExisting : before.frame, resolved, expected)) { windowWhy = expected.error; return; }
+  if (before.time.linear && !movedAbs.empty()) {
+    // A move without an explicit length preserves native duration in seconds.
+    // Tick length may change at the destination, even with the same tempo map.
+    std::unordered_set<uintptr_t> resized;
+    for (const auto& e:resolved) if (e.op==Op::Length) resized.insert(e.id);
+    for (const auto& mv:movedAbs) {
+      auto it=expected.existing.find(mv.first);
+      if (it==expected.existing.end() || it->second.kind!=Note || resized.count(mv.first)) continue;
+      auto& row=it->second;
+      const double start=midi_part_tick::mapSeconds(h,before.time.map,mv.second);
+      if (!std::isfinite(start) || !std::isfinite(start+row.linearLength)) { windowWhy="linear_move_unrepresentable"; return; }
+      row.length=midi_part_tick::mapTick(h,before.time.map,start+row.linearLength)-mv.second;
+      if (!std::isfinite(row.length) || row.length<0) { windowWhy="linear_move_unrepresentable"; return; }
+    }
+  }
   prof.lap("resolve_rows");
   // build 52: Program / Pressure / Pitch Bend / Poly Pressure / SysEx moves are staged through midi_family_fields::stage
   // (stageExisting); expect() refuses a move only for an unpinned (Other) class.
@@ -258,8 +287,16 @@ static void edit(FILE* f, unsigned long long requestId, const char* arg) {
   for (auto& kv : perEvent) { const Row& b = before.frame.rows[rowOf[kv.first]]; if (const char* e = stageExisting(kv.second, b, find.partContext, editAgg, h, before.time)) { windowWhy = e; return; } }
   prof.lap("stage");
   // ---- targeted precommit (no walk) ----
+  if (before.time.linear) {
+    const auto check=midi_part_tick::partTime(find.partContext,h,true);
+    if (!check.ok || !check.linear || check.map!=before.time.map ||
+        !bitsEq(check.origin,before.time.origin) || !bitsEq(check.linearOrigin,before.time.linearOrigin)) {
+      windowWhy="linear_part_time_changed_before_submit"; return;
+    }
+  }
   { midi_part_tick::Source probe; probe.h = h;
-    for (auto& kv : perEvent) { const Row& b = before.frame.rows[rowOf[kv.first]]; Row now; now.id = b.id; if (!probe.decode((void*)b.id, now) || !sameRow(b, now)) { windowWhy = "staging_changed_a_target_before_submit"; return; } } }
+    for (auto& kv : perEvent) { const Row& b = before.frame.rows[rowOf[kv.first]]; Row now; now.id = b.id; if (!probe.decode((void*)b.id, now) ||
+        !midi_part_tick::projectLinearRow(find.partContext,h,before.time,now) || !sameRow(b, now)) { windowWhy = "staging_changed_a_target_before_submit"; return; } } }
   if (bridge_edit::top<Entry>(history) != beforeTop || !midiNoteTimeEditModeZero(editAgg, h)) { windowWhy = "history_or_aggregate_changed_before_submit"; return; }
   prof.lap("precommit");
   };   // ---- read stretch ends: the region cache is cleared before Submit ----
@@ -268,7 +305,7 @@ static void edit(FILE* f, unsigned long long requestId, const char* arg) {
   if (windowWhy) { fail(windowWhy); return; }
   auto& before = *beforePtr;
   if (serial == ~0ULL) { fail("label_serial_exhausted"); return; }
-  wchar_t label[256] = {}; swprintf_s(label, L"Codex MIDI Part events %lu %llu %llu", GetCurrentProcessId(), requestId, ++serial);
+  wchar_t label[256] = {}; swprintf_s(label, L"MIDI Part: %zu events [MCP %llu %llu]", req.edits.size(), requestId, ++serial);
   // R82 (build 52): inside a shared transaction the Submit joins the ambient aggregate (one transaction entry, rolled back
   // as a whole); the joined child's content verification below is the proof, the transaction owns Undo.
   const bool inTx = bridge_edit::active(); const size_t deferredBefore = bridge_edit::ctx().deferred;
@@ -284,6 +321,26 @@ static void edit(FILE* f, unsigned long long requestId, const char* arg) {
   releaseMidiCensusFind(find); static midi_part_tick::Read after; Verdict v;
   const bool afterRead = midi_part_tick::resolvePart(project, req.partId, req.partPath, find) && midi_part_tick::readPart(find, h, after);
   if (afterRead) v = verify(after.frame, expected, insertsOnly ? &before.frame : nullptr, insertsOnly ? &rowOf : nullptr); else v.error = after.error ? after.error : "after_read_failed";
+  if (v.ok && (before.time.linear || after.time.linear) &&
+      (before.time.linear!=after.time.linear || before.time.map!=after.time.map ||
+       !bitsEq(before.time.linearOrigin,after.time.linearOrigin) || !bitsEq(before.time.origin,after.time.origin))) {
+    v.ok=false; v.error="linear_part_time_changed_after_submit";
+  }
+  if (v.ok && before.time.linear && !perEvent.empty()) {
+    // Do not accept even sub-tick drift in a raw field the caller left alone.
+    for (const auto& row:after.frame.rows) {
+      auto it=perEvent.find(row.id); if (it==perEvent.end()) continue;
+      auto ord=rowOf.find(row.id);
+      if (ord==rowOf.end() || ord->second>=before.frame.rows.size()) { v.ok=false; v.error="linear_target_identity_lost"; break; }
+      const auto& raw=before.frame.rows[ord->second];
+      bool moved=false,resized=false;
+      for (auto e:it->second) { moved|=e->op==Op::Move; resized|=e->op==Op::Length; }
+      if ((!moved && !bitsEq(raw.linearLocal,row.linearLocal)) ||
+          (!resized && !bitsEq(raw.linearLength,row.linearLength))) {
+        v.ok=false; v.error="untargeted_linear_seconds_changed"; break;
+      }
+    }
+  }
   prof.lap("walk_after_verify");
   bool rolledBack = false, restored = false;
   if (!v.ok && ownership) {   // no partial write: undo our own entry at once
@@ -296,21 +353,37 @@ static void edit(FILE* f, unsigned long long requestId, const char* arg) {
   // Preserve the old counts before transferring both full frames to the receipt.
   const size_t beforeCount=before.frame.rows.size(), afterCount=afterRead ? after.frame.rows.size() : 0;
   if (v.ok && ownership) { clear(); receipt.valid = true; receipt.project = (uintptr_t)project; receipt.history = (uintptr_t)history; receipt.entry = (uintptr_t)top; receipt.previous = (uintptr_t)beforeTop; receipt.part = req.partId; wcscpy_s(receipt.label, label); receipt.before = std::move(before.frame); receipt.after = std::move(after.frame); ++receiptSerial; }
-  fprintf(f, "\"ok\":%s,\"submitted\":true,\"history_entries\":%d,\"history_ownership\":%s,\"effect_verified\":%s,\"verification_domain\":\"stored_native_ticks\",\"stored_ticks_exact\":%s,",
-          v.ok && (ownership || joined || (takeRec && !ownership)) ? "true" : "false", ownership ? 1 : (takeRec || joined) ? 0 : -1, ownership ? "true" : "false", v.ok ? "true" : "false", v.ok && v.ticksExact ? "true" : "false");
+  fprintf(f, "\"ok\":%s,\"submitted\":true,\"history_entries\":%d,\"history_ownership\":%s,\"effect_verified\":%s,\"verification_domain\":\"%s\",\"%s\":%s,",
+          v.ok && (ownership || joined || (takeRec && !ownership)) ? "true" : "false", ownership ? 1 : (takeRec || joined) ? 0 : -1, ownership ? "true" : "false", v.ok ? "true" : "false",
+          before.time.linear ? "stored_seconds_projected_by_endpoints" : "stored_native_ticks",
+          before.time.linear ? "projected_ticks_exact" : "stored_ticks_exact", v.ok && v.ticksExact ? "true" : "false");
+  if (before.time.linear) fputs("\"child_time_kind\":1,",f);
   if (joined) fputs("\"joined_transaction\":true,\"undo_owner\":\"transaction\",", f);
   if (replacedReceipt) fprintf(f, "\"previous_receipt_replaced\":true,\"previous_receipt_entry\":\"%llx\",", replacedEntry);
   if (takeRec && !ownership) { fputs("\"recording_take\":true", f); bridge_edit::takeReplyFields(f, v.ok, afterRead && !v.ok && framesEqual(before.frame, after.frame), false, false); fputc(',', f); }
   if (!v.ok) { fputs("\"verification_error\":", f); jsonString(f, v.error ? v.error : "unknown"); fprintf(f, ",\"rolled_back\":%s,\"restored_before_state\":%s,", rolledBack ? "true" : "false", restored ? "true" : "false"); }
   fprintf(f, "\"rows\":%zu,\"inserted\":%d,\"deleted\":%d,\"events_before\":%zu,\"events_after\":%zu,\"new_event_ids\":[", resolved.size(), v.inserted, v.deleted, beforeCount, afterCount);
   for (size_t i = 0; i < v.newIds.size(); ++i) fprintf(f, "%s\"%llx\"", i ? "," : "", (unsigned long long)v.newIds[i]);
+  if (v.ok && v.orderedIds && !v.inputIds.empty()) {
+    fputs("],\"input_order_event_ids\":[",f);
+    for (size_t i=0;i<v.inputIds.size();++i) fprintf(f,"%s\"%llx\"", i?",":"", (unsigned long long)v.inputIds[i]);
+  }
   fprintf(f, "],\"undo_available\":%s,\"precommit_scope\":\"targeted_event_blocks_history_top_mode0\",\"tick_mapping_witnessed\":%s,", receipt.valid && v.ok && ownership ? "true" : "false", witnessed ? "true" : "false");
+  if (v.ok) fprintf(f,"\"lane_revision\":\"%llx\",",(unsigned long long)laneRevision(ownership ? receipt.after : after.frame));
   midi_part_tick::emitCalls(f, calls()); fputc(',', f); prof.emit(f); emitTail(f, true, v.ok && (ownership || joined || (takeRec && !ownership))); fputs(",\"project_touched\":true}", f); cleanup();
 }
 static void undo(FILE* f) {
   calls().reset(); auto h = (const unsigned char*)GetModuleHandleW(nullptr); auto& r = receipt; if (!r.valid) { controlError(f, "no_owned_midi_part_events_receipt"); return; }
   BridgeUnknown* project = currentProjectOwned(); const char* error = nullptr; void* history = project ? checkedProjectHistory(project, &error) : nullptr; void* top = history ? bridge_edit::top<Entry>(history) : nullptr;
-  const bool owned = project && (uintptr_t)project == r.project && (uintptr_t)history == r.history && top && (uintptr_t)top == r.entry && supportedHistoryEntry(top) && ownedHistoryLabel(top, r.label) && !bridge_edit::historyBusy(slot<Flag>(history, 14)(history));
+  if (!project || !history) {
+    if (project) project->release();
+    controlError(f, "midi_history_unavailable_receipt_preserved"); return;
+  }
+  if ((uintptr_t)project == r.project && (uintptr_t)history == r.history
+      && bridge_edit::historyBusy(slot<Flag>(history, 14)(history))) {
+    project->release(); controlError(f, "midi_history_busy_receipt_preserved_retry_later"); return;
+  }
+  const bool owned = project && (uintptr_t)project == r.project && (uintptr_t)history == r.history && top && (uintptr_t)top == r.entry && supportedHistoryEntry(top) && ownedHistoryLabel(top, r.label);
   if (!owned) { clear(); if (project) project->release(); controlError(f, "owned_midi_part_events_entry_is_not_current_top"); return; }
   MidiCensusFind find; static midi_part_tick::Read now;
   if (!midi_part_tick::resolvePart(project, r.part, {}, find) || !midi_part_tick::readPart(find, h, now) || !framesEqual(r.after, now.frame)) { releaseMidiCensusFind(find); clear(); project->release(); controlError(f, "midi_part_events_changed_since_receipt"); return; }

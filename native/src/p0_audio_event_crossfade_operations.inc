@@ -359,3 +359,193 @@ static void acknowledge(FILE* f, const char* wire) {
 }
 
 }  // namespace p0_audio_event_crossfade
+
+// B51. Audio | Remove Fades operates on *all* selected events and both sides.
+// The active Project must already own precisely the explicit, isolated pair.
+// Run on its UI thread once. Never enqueue it for a later (different) selection.
+namespace p0_audio_event_crossfade::unlink_pair {
+constexpr const char* category = "Audio";
+constexpr const char* command = "Remove Fades";
+
+static bool isolated(const Audio& event, const Audio& peer, bool left, uintptr_t image) {
+    const auto& data = event.payload;
+    const auto& inner = data.fades[left ? 1 : 0];
+    const auto& outer = data.fades[left ? 0 : 1];
+    uintptr_t next = 0, prev = 0;
+    return event.complete && data.complete && !(data.flags & 0x4000) &&
+        outer.complete && !outer.id && inner.complete && inner.id && inner.curve[0] &&
+        checkedLink(event, peer, left, image) && linked(event, image, &next, &prev) &&
+        (left ? next == peer.payload.primary && !prev : prev == peer.payload.primary && !next);
+}
+
+static bool noThirdLink(const Graph& graph, const Audio& left, const Audio& right) {
+    for (const auto& a : graph.audio) {
+        if (a.id == left.id || a.id == right.id) continue;
+        for (const auto& item : a.payload.attributeFrame.items) {
+            if ((item.key == nextKey || item.key == previousKey) &&
+                (item.raw == left.payload.primary || item.raw == right.payload.primary)) return false;
+        }
+    }
+    // An unqualified direct peer on this track could conceal another link.
+    const auto* row = p0_audio_event::nodeById(graph, left.id);
+    if (!row) return false;
+    for (const auto& other : graph.opaque)
+        if (other.parent == row->parent && other.kind && !strcmp(other.kind,"audio_event")) return false;
+    return true;
+}
+
+// The stock command can move the old curve from [0] to [1] in the inner
+// wrapper (Pulse1 split after Remove Fades). Only [0] is the active fade.
+// Compare everything else, including both *outer* wrappers and the inventory.
+static bool removed(const Graph& before, const Graph& after, const Audio& left, const Audio& right, uintptr_t image) {
+    auto projected = after;
+    for (const auto* old : {&left, &right}) {
+        auto found = std::find_if(projected.audio.begin(), projected.audio.end(),
+            [old](const Audio& item) { return item.id == old->id; });
+        if (found == projected.audio.end() || found->payload.primary != old->payload.primary ||
+            linked(*found, image)) return false;
+        auto& data = found->payload;
+        const auto& attrs = data.attributeFrame;
+        const auto side = old == &left ? 1u : 0u;
+        auto& fade = data.fades[side];
+        if (!attrs.enumerated || !attrs.valuesComplete || attrs.count || !attrs.items.empty() ||
+            !fade.complete || fade.curve[0] ||
+            (fade.id && fade.raw != p0_audio_event_fades::idleWrapperCoefficient)) return false;
+        fade = old->payload.fades[side];
+        data.attributes = old->payload.attributes;
+        data.attributeFrame = old->payload.attributeFrame;
+    }
+    return audio_event_geometry::same(before, projected);
+}
+
+struct Receiver : project_part_selection_write::Context {
+    ~Receiver() { clear(); }
+
+    bool exact(const Request& req) {
+        if (!active() || !bindWindow()) return false;
+        // A Project row ownership witness alone is selection-only. Require
+        // the formal command route too, as for native Project Glue / Repeat.
+        const auto priority = explicit_project_route::match(recipients.ok, recipients.duplicate,
+            recipients.windows[0], recipients.windows[1], window);
+        if (!priority || (priority == 2 && !explicitProjectSoleRegistry(project))) return false;
+        const auto identity = repeat_receiver::inspect(b, reinterpret_cast<uintptr_t>(service), nativeWindowContextRead);
+        if (!identity.ok || (receiver.receiver && identity.receiver != receiver.receiver)) return false;
+        receiver = identity;
+        std::vector<uintptr_t> selected, other;
+        return project_part_selection_write::captureSet(*this, selected, error, other) && other.empty() &&
+            project_part_selection_write::sameSet(selected, {req.scope.event, req.right});
+    }
+};
+
+static void run(FILE* f, unsigned long long rid, const char* arg) {
+    const auto refuse = [f](const char* why) {
+        fputs("\"ok\":false,\"write_attempted\":false,\"submitted\":false,\"submit_count\":0,"
+              "\"automatic_retry\":false,\"effect_verified\":false,\"error\":", f);
+        jsonString(f,why); fputc('}',f);
+    };
+    std::string_view wire = arg ? arg : "", hwnd;
+    Request req;
+    Receiver route;
+    route.includeAudio = true;
+    if (!rid || !p0_audio_event::take(wire,"hwnd=",hwnd) || !p0_audio_event::number(hwnd,route.hwnd,16) ||
+        !parse(wire,req) || req.scope.pid != GetCurrentProcessId()) {
+        refuse("explicit_Project_HWND_crossfade_pair_and_event_state_tokens_required"); return;
+    }
+    if (!liveBroker || !bridgeThread || GetCurrentThreadId() != bridgeThread || p0_audio_event::deletionInFlight ||
+        pendingDispatchBusy() || commandIsDenied(category,command)) {
+        refuse("Audio_Remove_Fades_command_or_UI_thread_unavailable"); return;
+    }
+    const p0_audio_event::DeleteCall guard;
+    ProjectFrame frame;
+    frame.takeOk = true;
+    const auto image = frame.runtime.image;
+    route.b = image;
+    if (!profile(image) || !audioGeometryBinary(frame.host()) || !nativeWindowContextBinary(image) ||
+        !project_part_selection_write::profile(image) || !project_part_selection::profile(image,nativeWindowContextRead) ||
+        !repeat_receiver::profile(image,nativeWindowContextRead) || !repeat_recipient::profile(image,nativeWindowContextRead) ||
+        !frame.open(req.scope)) {
+        refuse(frame.error ? frame.error : "Audio_Remove_Fades_selection_or_command_profile_not_verified"); return;
+    }
+    route.project = currentProjectOwned();
+    route.ownerPartIds = {req.scope.event, req.right};
+    using Lookup = Result (*)(void*, const unsigned char*, void**);
+    using Action = Result (*)(void*, const char*, const char*);
+    const auto stable = [&](){return !pendingDispatchBusy() && !frame.runtime.pending().any() && frame.unchangedHistory();};
+    if (!route.project || route.project != frame.project.value || !stable() ||
+        slot<Lookup>(liveBroker,3)(liveBroker,commandServiceID,reinterpret_cast<void**>(&route.service)) != OK ||
+        !route.service || !route.exact(req)) {
+        refuse("active_Project_command_window_and_exact_Audio_pair_selection_required"); return;
+    }
+    auto before = std::make_shared<Graph>();
+    {
+        audio_event_geometry::CaptureCacheScope reuse(req.scope.event,req.right);
+        if (!snapshotTwice(frame,*before)) {refuse("fresh_audio_graph_required_before_Remove_Fades");return;}
+    }
+    const auto* left = audio_event_geometry::find(*before,req.scope.event);
+    const auto* right = audio_event_geometry::find(*before,req.right);
+    if (!left || !right || audio_event_geometry::token(*left) != req.leftToken ||
+        audio_event_geometry::token(*right) != req.rightToken) {
+        refuse("crossfade_events_changed_before_Remove_Fades");return;
+    }
+    audio_context_probe::Target lt,rt;
+    p0_audio_event::RemoveCommand lr,rr;
+    const p0_audio_event::Request scope{req.scope.pid,req.scope.root,{}};
+    if (!isolated(*left,*right,true,image) || !isolated(*right,*left,false,image) ||
+        !partialOverlap(left->context.parentStart,left->formalEnd,right->context.parentStart,right->formalEnd) ||
+        !noThirdLink(*before,*left,*right) ||
+        !p0_audio_event::resolve(frame.project.value,*before,*left,scope,frame.host(),lt,lr) ||
+        !p0_audio_event::resolve(frame.project.value,*before,*right,scope,frame.host(),rt,rr) ||
+        lr.owner != rr.owner || !audio_context_probe::csame(left->context.parent,right->context.parent)) {
+        refuse("isolated_reciprocal_crossfade_without_outer_fades_on_same_track_required");return;
+    }
+    // Follow command_dispatch.inc's enabled test, but do not use its deferred
+    // thread. Bind and read the actual selected set again immediately before
+    // slot 7. No worker queue, input pumping, key activation or selection writes.
+    if (!stable() || !route.exact(req) || slot<Action>(route.service,8)(route.service,category,command) != OK) {
+        refuse("Audio_Remove_Fades_not_enabled_for_current_Project_selection");return;
+    }
+    const auto depth = audio_event_geometry::historyDepth(reinterpret_cast<uintptr_t>(frame.history));
+    auto after = std::make_shared<Graph>();
+    {
+        audio_event_geometry::CaptureCacheSubmitPause pause;
+        if (!stable() || !route.exact(req)) {
+            refuse("Project_selection_window_or_history_changed_before_Remove_Fades");return;
+        }
+        const int result = int(slot<Action>(route.service,7)(route.service,category,command));
+        fprintf(f,"\"write_attempted\":true,\"submitted\":true,\"submit_count\":1,\"native_result\":%d,"
+            "\"automatic_retry\":false,\"command\":\"Audio|Remove Fades\",",result);
+    }
+    const bool active = frame.stillActive();
+    void* top = active ? bridge_edit::top<Entry>(frame.history) : nullptr;
+    const auto depthAfter = active ? audio_event_geometry::historyDepth(reinterpret_cast<uintptr_t>(frame.history)) : -1;
+    bool complete = false;
+    if (active) {
+        audio_event_geometry::CaptureCacheScope reuse(req.scope.event,req.right);
+        Graph check;
+        complete = captureGraph(frame.project.value,frame.host(),*after) &&
+            captureGraph(frame.project.value,frame.host(),check) && audio_event_geometry::same(*after,check) &&
+            frame.stillActive() && bridge_edit::top<Entry>(frame.history) == top;
+    }
+    const bool effect = complete && removed(*before,*after,*left,*right,image);
+    const bool selected = complete && route.exact(req);
+    fprintf(f,"\"ok\":%s,\"effect_verified\":%s,\"result_unknown\":%s,\"selection_preserved\":%s,"
+              "\"left_event_ref\":\"%llx\",\"right_event_ref\":\"%llx\",\"history_grouped\":%s,"
+              "\"history_before\":\"%llx\",\"history_after\":",
+              truth(effect && selected),truth(effect),truth(!effect),truth(selected),
+              (unsigned long long)left->id,(unsigned long long)right->id,truth(frame.take),(unsigned long long)frame.top);
+    if (complete) fprintf(f,"\"%llx\"",(unsigned long long)top); else fputs("null",f);
+    if (complete && !frame.take && top && depth >= 0 && depthAfter > depth)
+        fprintf(f,",\"history_entries\":%lld",depthAfter-depth);
+    if (complete) audio_event_geometry::emitNotCompared(f,after->opaque);
+    fputs(",\"after\":",f);
+    if (effect) {
+        fputs("{\"left\":",f);p0_audio_event_fades::emitFades(f,*audio_event_geometry::find(*after,left->id),image);
+        fputs(",\"right\":",f);p0_audio_event_fades::emitFades(f,*audio_event_geometry::find(*after,right->id),image);
+        fputc('}',f);
+    } else fputs("null",f);
+    fputs(",\"error\":",f);
+    jsonString(f,!effect ? "Remove_Fades_sent_result_unverified_inspect_before_further_edits" :
+                 !selected ? "crossfade_removed_selection_changed_no_replay" : nullptr);
+    fputc('}',f);
+}
+} // namespace p0_audio_event_crossfade::unlink_pair

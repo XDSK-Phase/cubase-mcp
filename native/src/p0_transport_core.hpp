@@ -71,6 +71,44 @@ struct Snapshot {
     std::optional<bool> metronomeEnabled;
 };
 
+// An automatic meter Stop can wait in the mailbox after the last sample.
+// The sample and final dispatch use the same native clock. A seek, changed
+// locators or new recording invalidates the pass. Ordinary Stop is untouched.
+struct MeterAnchor {
+    uint64_t tick = 0;
+    double at = 0, left = 0, right = 0;
+    bool cycle = false;
+
+    bool parse(std::string_view text) {
+        auto pop = [&](std::string_view& value) {
+            const auto end = text.find(',');
+            if (!end || end == text.npos) return false;
+            value = text.substr(0, end);
+            text.remove_prefix(end + 1);
+            return true;
+        };
+        std::string_view field;
+        if (!pop(field) || !number(field, tick) || !tick || !pop(field) || !seconds(field, at) ||
+            !pop(field) || (field != "0" && field != "1")) return false;
+        cycle = field == "1";
+        return pop(field) && seconds(field, left) && seconds(text, right);
+    }
+    bool agrees(const Snapshot& state, uint64_t now) const {
+        if (now < tick || !state.playing || state.recording || cycle != state.cycle ||
+            std::abs(state.left-left) > 0.02 || std::abs(state.right-right) > 0.02) return false;
+        const double elapsed = (now-tick) / 1000.0;
+        const double gap = state.position - at;
+        // Allow block-aligned transport updates and small clock drift.
+        const double margin = 0.30 + 0.01 * elapsed;
+        if (std::abs(gap-elapsed) <= margin) return true;
+        if (!cycle || !(right > left) || at > right+margin || at+elapsed+margin < right ||
+            state.position < left-margin || state.position > right+margin) return false;
+        const double span = right-left;
+        const double wraps = std::round((elapsed-gap)/span);
+        return wraps >= 1.0 && std::abs(gap + wraps*span - elapsed) <= margin;
+    }
+};
+
 // Deploy 32: the cursor moves by itself during playback, so position is compared only when both reads are stopped.
 static bool sameSnapshot(const Snapshot& a, const Snapshot& b) {
     return (a.playing || b.playing || a.position == b.position) && a.left == b.left && a.right == b.right &&
@@ -104,7 +142,11 @@ static bool verified(const Snapshot& before, const Snapshot& after, const Reques
     }
     const bool punchesFollowLocators = before.punchLinked && after.punchIn == after.left
         && after.punchOut == after.right;
-    return (before.playing || after.playing || before.position == after.position) && (punchesSame || punchesFollowLocators);
+    // R9-P15: with the real punch values a linked move must carry the punches with the locators (the host's slot 12
+    // target 0x3462fa0 -> 0x3452780 -> 0x3452c50 assigns punchIn/Out from left/right synchronously, before it returns);
+    // an unlinked move must leave them (it is refused beforehand unless separate punch points hold, or they already
+    // equal the request). Was (punchesSame || punchesFollowLocators), which accepted pre/post-roll read as punch.
+    return (before.playing || after.playing || before.position == after.position) && (before.punchLinked ? punchesFollowLocators : punchesSame);
 }
 
 }  // namespace p0_transport

@@ -42,14 +42,23 @@ static const char*automationResolveGainConverterV5(void*broker,uintptr_t base,Au
  }
  if(value)value->release();if(settings)settings->release();return error;
 }
+// The converter service remains reference counted through serialization.
+// Qualify the two exact methods anew without querying the same pages for
+// each float. Never used for address tokens supplied by a client.
+static bool apxGainSlot(void*service,unsigned index,uintptr_t expected){
+ uintptr_t vt=0,fn=0;
+ return service && (index==3||index==4) &&
+    nativeGuardedCopy(&vt,service,sizeof(vt)) && vt && vt<=UINTPTR_MAX-(index+1)*8 &&
+    nativeGuardedCopy(&fn,(const void*)(vt+index*8),sizeof(fn)) && fn==expected;
+}
 static bool automationLinearGainToNativeV5(AutomationGainConverterV5&converter,uintptr_t base,double linearGain,float&out){
- if(!converter.service||converter.mode<0||converter.mode>1||!std::isfinite(linearGain)||linearGain<0||!automationMethodRvaV2(converter.service,3,base,0x44edd30))return false;
+ if(!converter.service||converter.mode<0||converter.mode>1||!std::isfinite(linearGain)||linearGain<0||!apxGainSlot(converter.service,3,base+0x44edd30))return false;
  using Convert=double(*)(void*,double,int,bool);double result=slot<Convert>(converter.service,3)(converter.service,linearGain,converter.mode,true);
  if(!std::isfinite(result))return false;out=(float)result;return std::isfinite(out);
 }
 
 static bool automationNativeToLinearGainV5(AutomationGainConverterV5&converter,uintptr_t base,float nativeValue,double&out){
- if(!converter.service||converter.mode<0||converter.mode>1||!std::isfinite(nativeValue)||!automationMethodRvaV2(converter.service,4,base,0x44edf00))return false;
+ if(!converter.service||converter.mode<0||converter.mode>1||!std::isfinite(nativeValue)||!apxGainSlot(converter.service,4,base+0x44edf00))return false;
  using Convert=double(*)(void*,double,int);out=slot<Convert>(converter.service,4)(converter.service,(double)nativeValue,converter.mode);return std::isfinite(out)&&out>=0;
 }
 // Reference values come from a native automation fixture.

@@ -80,11 +80,16 @@ inline bool parsePointEdits(const char* wire, PointRequest& output) {
     request.edit.expectedProject = request.scope.root;
     request.edit.expectedOwner = uintptr_t(owner);
     for (const auto& row : rows) {
-        const auto fields = apxSplit(row, ',');
+        const auto suffix = row.find('~');
+        const auto fields = apxSplit(row.substr(0, suffix), ',');
         if (fields.size() != 4) return false;
         uint64_t action = 0, id = 0;
         ApxSpec edit;
-        if (!apxUnsignedToken(fields[0], 10, 5, action) || action < 1 ||
+        if (suffix != std::string::npos) {
+            if (fields[0] == "5" || suffix+1 == row.size()) return false;
+            edit.inlineCurve = row.substr(suffix+1);
+        }
+        if (!apxUnsignedToken(fields[0], 10, 6, action) || action < 1 ||
             !apxUnsignedToken(fields[1], 16, UINTPTR_MAX, id) || !apxDoubleToken(fields[2], edit.time) ||
             !apxDoubleToken(fields[3], edit.linearGain)) return false;
         edit.action = int(action);

@@ -193,6 +193,11 @@ static void operation(FILE*f,const char*text){
    if(!dirtyJournal(r,"qualified_before_state_setters")){z.error="durable_dirty_policy_journal_required_no_state_submit";ops.meter.emitTiming(f);emit(f,z,action);return;}
   }
   if(act=="apply"||act=="apply_dirty"){Preset preset;std::string error;if(!readPreset(presetPath,sha,preset,error)){z.error=error;ops.meter.emitTiming(f);emit(f,z,action);return;}z=instrument_preset_state::apply(ops,r.core,preset,*r.archive);
+   if(z.ok && z.submitted && !r.core.unstable && r.core.expectedKnown &&
+      r.core.expected.state==r.core.original.state &&
+      (preset.comp!=r.core.original.state.comp ||
+       (preset.hasCont && !r.core.componentOnly && preset.cont!=r.core.original.state.cont)))
+     fputs("\"preset_accepted_but_serialized_state_unchanged\":true,",f);
    fputs("\"preset_component_serialized_bytes_match\":",f);if(r.core.expectedKnown&&z.submitted)fputs(r.core.expected.state.comp==preset.comp?"true":"false",f);else fputs("null",f);
    fputs(",\"preset_controller_serialized_bytes_match\":",f);if(preset.hasCont&&!r.core.componentOnly&&r.core.expectedKnown&&z.submitted)fputs(r.core.expected.state.cont==preset.cont?"true":"false",f);else fputs("null",f);fputc(',',f);
   }

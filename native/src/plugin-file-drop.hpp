@@ -602,6 +602,31 @@ inline void deliverScan(const std::vector<ScanPoint>& points, IDataObject* data,
 }
 
 // ---- census (this process only; memory/Win32 reads, never a call into a target) -----------------------
+// A-25: only exclude the two identified, empty, ownerless IME overlays on a
+// different thread. Never infer this from a title fragment or lack of buttons alone.
+inline BOOL CALLBACK inputOverlayChild(HWND child, LPARAM opaque) {
+    wchar_t cls[64]{};
+    if (!GetClassNameW(child, cls, 64) || !_wcsicmp(cls, L"Button")) {
+        *reinterpret_cast<bool*>(opaque) = true;
+        return FALSE;
+    }
+    return TRUE;
+}
+inline bool isSystemInputOverlay(HWND h, DWORD uiThread = GetCurrentThreadId()) {
+    wchar_t cls[64]{};
+    if (!GetClassNameW(h, cls, 64) ||
+        (wcscmp(cls, L"UAC Input Indicator") && wcscmp(cls, L"UAC_InputIndicatorOverlayWnd"))) return false;
+    DWORD pid = 0;
+    const DWORD tid = GetWindowThreadProcessId(h, &pid);
+    if (!tid || tid == uiThread || pid != GetCurrentProcessId() || GetWindow(h, GW_OWNER)) return false;
+    DWORD_PTR length = 0;
+    if (!SendMessageTimeoutW(h, WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, &length) || length)
+        return false;
+    bool hasButton = false;
+    EnumChildWindows(h, inputOverlayChild, reinterpret_cast<LPARAM>(&hasButton));
+    return !hasButton && IsWindow(h);
+}
+
 inline bool ownVisibleTopLevel(HWND h) {
     DWORD pid = 0;
     return h && IsWindow(h) && GetWindowThreadProcessId(h, &pid) && pid == GetCurrentProcessId() &&
@@ -612,7 +637,7 @@ inline bool ownVisibleTopLevel(HWND h) {
 struct Census { HWND roots[64]; int rootCount = 0; bool truncated = false; HWND only = nullptr; };
 inline BOOL CALLBACK collectRoot(HWND h, LPARAM l) {
     auto* c = reinterpret_cast<Census*>(l);
-    if (!ownVisibleTopLevel(h) || (c->only && h != c->only)) return TRUE;
+    if (!ownVisibleTopLevel(h) || (c->only && h != c->only) || isSystemInputOverlay(h)) return TRUE;
     if (c->rootCount < 64) c->roots[c->rootCount++] = h; else c->truncated = true;
     return TRUE;
 }

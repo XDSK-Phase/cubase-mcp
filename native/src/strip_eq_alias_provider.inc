@@ -8,6 +8,7 @@ static bool stripEqAliasKey(uint32_t id,char*key,size_t n){
  const char*names[]={"on","type","gain","freq","q"};for(int g=0;g<5;++g){uint32_t first=23+g*4;if(id>=first&&id<first+4){sprintf_s(key,n,"eqs:band%u:%s",id-first+1,names[g]);return true;}}return false;
 }
 static bool stripEqAliasProfile(const StripStandardSnapshot&s){
+ if(s.count!=s.reported)return false;
  // Match the observed built-in four-band EQ semantic descriptors, not arbitrary Strip slot numbers.
  const char16_t*names[]={u"On",u"Type",u"Gain",u"Freq",u"Q"};
  for(int g=0;g<5;++g)for(int b=0;b<4;++b){auto*r=stripStandardRow(s,23+g*4+b);if(!r||stripStandardPolicy(r->info)!=0)return false;char16_t expected[64]={u'E',u'Q',u' ',(char16_t)(u'1'+b),u' '};for(int k=0;names[g][k];++k)expected[5+k]=names[g][k];if(!controllerLabelEqual(r->info.title,expected))return false;}

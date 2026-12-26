@@ -96,8 +96,8 @@ static bool readState(uintptr_t image, NativeState& state) {
     values.position = slot<Time>(api, 8)(api);
     values.left = slot<Time>(api, 13)(api);
     values.right = slot<Time>(api, 14)(api);
-    values.punchIn = slot<Time>(api, 17)(api);
-    values.punchOut = slot<Time>(api, 21)(api);
+    values.punchIn = slot<Time>(api, 36)(api);    // R9-P15: the real punch in (was slot 17 = pre-roll)
+    values.punchOut = slot<Time>(api, 38)(api);   // R9-P15: the real punch out (was slot 21 = post-roll)
     return std::isfinite(values.position) && std::isfinite(values.left) && std::isfinite(values.right)
         && std::isfinite(values.punchIn) && std::isfinite(values.punchOut)
         && pointer(image + transportSlot, main);
@@ -185,7 +185,7 @@ static void emitSnapshot(FILE* f, const Snapshot* state, bool includeMetronome =
         return;
     }
     fprintf(f, "{\"position_seconds\":%.17g,\"left_seconds\":%.17g,\"right_seconds\":%.17g,"
-        "\"punch_in_seconds\":%.17g,\"punch_out_seconds\":%.17g,\"punch_linked_to_cycle\":%s,"
+        "\"punch_in_seconds\":%.17g,\"punch_out_seconds\":%.17g,\"punch_linked_to_cycle\":%s,\"punch_reader\":\"native_punch_in_out\","
         "\"playing\":%s,\"recording\":%s,\"cycle_enabled\":%s",
         state->position, state->left, state->right, state->punchIn, state->punchOut,
         jsonBool(state->punchLinked), jsonBool(state->playing), jsonBool(state->recording), jsonBool(state->cycle));
@@ -199,6 +199,9 @@ static void emitSnapshot(FILE* f, const Snapshot* state, bool includeMetronome =
 static void result(FILE* f, bool ok, bool submitted, Action action, const char* error,
                    const Snapshot* before = nullptr, const Snapshot* after = nullptr) {
     const bool changed = before && after && !sameSnapshot(*before, *after);
+    if (action != Action::Inspect && ok && after && after->playing && !after->recording) {
+        fprintf(f, "\"transport_tick_ms\":%llu,", static_cast<unsigned long long>(GetTickCount64()));
+    }
     fprintf(f, "\"ok\":%s,\"read_only\":%s,\"submitted\":%s,\"verified\":%s,\"readback_observed\":%s,",
         jsonBool(ok), jsonBool(action == Action::Inspect), jsonBool(submitted), jsonBool(ok), jsonBool(after != nullptr));
     if (action != Action::Inspect) fprintf(f, "\"effect_verified\":%s,", jsonBool(ok));
@@ -230,11 +233,13 @@ static void run(FILE* f, const char* wire, Action action, const double* stoppedA
         return;
     }
     if (action == Action::Inspect) {
+        const auto meterTick = GetTickCount64();
         before.values.metronomeEnabled = readMetronomeEnabled(scope.runtime.image, before.transport);
         if (!scope.current()) {
             result(f, false, false, action, "transport_active_project_changed_during_inspect");
             return;
         }
+        fprintf(f, "\"transport_tick_ms\":%llu,", static_cast<unsigned long long>(meterTick));
         result(f, true, false, action, nullptr, nullptr, &before.values);
         return;
     }

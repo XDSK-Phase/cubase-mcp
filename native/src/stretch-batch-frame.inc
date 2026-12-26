@@ -5,17 +5,12 @@ struct Frame{std::vector<Single>targets;bool complete=false;const char*error=nul
 static std::vector<uintptr_t>captureTargets;
 static bool capture(BridgeUnknown*p,uintptr_t anchor,const unsigned char*h,Frame&out){
  out={};if(captureTargets.size()<2||captureTargets.size()>8||captureTargets[0]!=anchor){out.error="StretchBatch_explicit_capture_set_required";return false;}
- // One complete graph (including two endpoint/NE observations per Part) per
+ // One complete graph (including all endpoints and expressions) per
  // capture phase. Only target-specific raw fields differ between batch members.
- out.targets.emplace_back();if(!part_stretch_content::capture(p,anchor,h,out.targets.back())){out.error=out.targets.back().error;return false;}
+ out.targets.emplace_back();if(!part_stretch_content::capture(p,anchor,h,out.targets.back(),true)){out.error=out.targets.back().error;return false;}
  for(size_t i=1;i<captureTargets.size();++i){Single next=out.targets.front();next.target=captureTargets[i];next.raw.clear();next.complete=false;
   auto selected=part_split::find(next.core,next.target);if(!selected){out.error="Stretch_explicit_target_not_in_complete_project";return false;}
-  MidiNoteReadArgument arg;arg.hasPartId=true;arg.partId=next.target;MidiCensusFind find;
-  if(!midiNoteTimeResolve(p,arg,find)){releaseMidiCensusFind(find);out.error="Stretch_expression_Part_resolution_failed";return false;}
-  auto pp=probeMidiTimeContext(find.parentContext,h),cp=probeMidiTimeContext(find.partContext,h);bool ok=!pp.error&&!cp.error;stretch_command_plan::Target raw;
-  if(ok)ok=part_stretch_content::rawTarget(selected->id,pp.owner_id,true,h,raw);if(ok)next.raw.push_back(raw);
-  for(auto&e:selected->target->first.events){if(!ok)break;if(e.kind!=MidiUnifiedNote&&e.kind!=MidiUnifiedCC){next.error="Stretch_first_contract_only_Note_and_CC_children";ok=false;break;}ok=part_stretch_content::rawTarget(e.id,cp.owner_id,false,h,raw);if(ok)next.raw.push_back(raw);}
-  releaseMidiCensusFind(find);if(!ok){out.error=next.error?next.error:"Stretch_complete_stable_expression_or_raw_storage_required";return false;}
+  if(!part_stretch_content::captureRaw(*selected,h,next)){out.error=next.error?next.error:"Stretch_complete_stable_expression_or_raw_storage_required";return false;}
   next.complete=true;out.targets.push_back(std::move(next));
  }
  out.complete=true;return true;

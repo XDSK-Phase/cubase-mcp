@@ -18,7 +18,7 @@ A concise description of what you tried to do and what went wrong.
 
 ## Environment / 运行环境
 
-- **Commit / Version**: (e.g. `main` @ `abc1234` or `v1.3.1`)
+- **Commit / Version**: (e.g. `main` @ `abc1234` or `v2.0.0`)
 - **Native Bridge `build_id`**: (from `cubase_status` or `native/build/build.json`, or `offline`)
 - **OS & Display**: Windows version, display language, UI scale
 - **Cubase**: Exact `Cubase15.exe` file version (e.g. `15.0.30.287`) or `N/A (offline)`
@@ -35,9 +35,14 @@ Include the smallest sequence of tool calls (with sanitized arguments) or the pr
 ## Expected vs. Actual Behavior / 预期与实际结果
 
 - **Expected / 预期**:
-- **Actual MCP Response / 实际回执** (include `request_id` if present):
+- **Actual MCP Response / 实际回执** (sanitized status, outcome and affected step):
 - **Actual Cubase State / 宿主内实际状态** (or readback result):
 - **Manual Intervention Needed / 是否需要手动接管**:
+
+<!--
+Keep the original request ID as a string locally. If several IDs matter, replace them consistently with A, B and C in the issue. See docs/RECEIPTS.md for offline inspection.
+请求号请在本地按字符串保留。公开举例时可用 A、B、C 分别代替，前后保持一致。离线排查见 docs/RECEIPTS.md。
+-->
 
 ## Performance / UI Responsiveness (Optional / 可选)
 

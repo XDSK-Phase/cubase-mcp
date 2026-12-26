@@ -48,6 +48,10 @@ class TrackSelectionResult(TypedDict):
 class PartSelectionResult(TypedDict):
     project_id: str
     requested_part_ids: list[str]
+    exact_selection: NotRequired[bool]
+    selection_expanded_by_host: NotRequired[bool]
+    additional_selected_part_ids: NotRequired[list[str]]
+    selection_note: NotRequired[str]
     selected_part_ids: list[str] | None
     selection_complete: bool
     selection_source: NotRequired[str]
@@ -287,6 +291,9 @@ def rename_track_by_ref(
     if reply.get("ok") is True and reply.get("no_op") is True and reply.get("submitted") is False and verified_after:
         result.update(status="no_change", before_name=new_name)
         return result
+    if txn.settle_take(reply, result, matches=(reply.get("mutation_request_id") == request_id
+                                               and verified_before and verified_after)):
+        return result
     if not (reply.get("ok") is True and reply.get("submitted") is True and reply.get("effect_verified") is True
             and reply.get("history_ownership") is True and reply.get("retain_available") is True
             and reply.get("mutation_request_id") == request_id and verified_before and verified_after):
@@ -402,6 +409,8 @@ def select_project_tracks(
         return result
     if reply.get("id") is not None:
         result["request_id"] = str(reply["id"])
+    if reply.get("history_grouped") is True:
+        result.update(history_grouped=True, history_top_compared=reply.get("history_top_compared") is True)
     verified = reply.get("ok") is True and (reply.get("noop") is True
                                             or reply.get("formal_model_selection_effect_verified") is True)
     effective = _selection_ids(project, reply.get("effective_model_target_refs"))
@@ -458,6 +467,7 @@ def select_project_midi_parts(
     *,
     hwnd: str | None = None,
     checkpoint: Callable[[], None] | None = None,
+    accept_expansion: bool = False,
 ) -> PartSelectionResult:
     """Use the Project's MIDI Part selection store. Its observed membership can be partial on failure."""
     target_parts = list({p.ref: p for p in target_parts}.values())
@@ -467,7 +477,7 @@ def select_project_midi_parts(
     }
     if set(current_selected_refs) == {p.ref for p in target_parts}:
         result.update(selected_part_ids=_selection_ids(project, current_selected_refs), selection_complete=True,
-                      selection_source="current_part_selection", status="no_change")
+                      selection_source="current_part_selection", status="no_change", exact_selection=True)
         return result
 
     win_hwnd = hwnd or resolve_project_hwnd(session, project)
@@ -489,17 +499,165 @@ def select_project_midi_parts(
         result["request_id"] = str(reply["id"])
     if "selection_tree_and_history_preserved" in reply:
         result["track_selection_preserved"] = reply["selection_tree_and_history_preserved"] is True
+    for field in ("other_selected_before","other_selected_after","other_selection_preserved","history_grouped"):
+        if field in reply:
+            result[field]=reply[field]
     if reply.get("current_selected_set_complete") is True:
         selected = _selection_ids(project, reply.get("current_selected_part_ids"))
         if selected is not None:
             result.update(selected_part_ids=selected, selection_complete=True, selection_source="native_observation")
+            difference=set(selected)-set(result["requested_part_ids"])
+            if difference:
+                result["additional_selected_part_ids"]=sorted(difference)
+                result["selection_note"]="Cubase selected additional Parts, possibly through groups. Actual IDs shown. No replay."
     if reply.get("ok") is not True or reply.get("effect_verified") is not True:
         result["error"] = reply.get("error") or "Cubase did not verify MIDI part selection."
         return result
-    if result["selection_complete"] and set(result["selected_part_ids"]) != set(result["requested_part_ids"]):
-        result["error"] = "Cubase reported a different MIDI Part selection."
-        return result
+    if result["selection_complete"]:
+        observed, want = set(result["selected_part_ids"]), set(result["requested_part_ids"])
+        result["exact_selection"] = observed == want
+        # Public selection can follow the host. Internal selection used by
+        # split, glue or another edit must still be exact.
+        if (accept_expansion and want and want < observed
+                and result.get("track_selection_preserved") is True
+                and reply.get("selection_expanded_by_host") is True):
+            result["selection_expanded_by_host"] = True
+        elif observed != want:
+            result["error"] = "Cubase reported a different MIDI Part selection."
+            return result
     result["status"] = "no_change" if reply.get("selection_mutation_calls") == 0 else "applied"
+    return result
+
+
+def resolve_audio_events(project: Project, rows: dict, requested: list[str] | None,
+                         audio_parts: list[str] | None = None) -> tuple[dict[str, dict], list[str]]:
+    """Match only public, project-scoped IDs for direct track children. Never use names or time overlap."""
+    if not project.supports("set_project_clip_selection"):
+        raise BridgeError("This bridge has no precise audio event selection. No selection was submitted.")
+    include_parts = project.supports("clip_selection_audio_parts_v1")
+    if audio_parts is not None and not include_parts:
+        raise BridgeError("This bridge cannot select Audio Parts. No selection was submitted.")
+    nodes = rows.get("tree") or []
+    tracks = {n["event_ref"]: n for n in nodes if n.get("formal_track_compatible") is True}
+    events = {}
+    for node in nodes:
+        ident = node.get("typed_content_identity") or {}
+        if ident.get("kind") != "audio_event" and not (include_parts and ident.get("kind") == "audio_part"):
+            continue
+        ref, parent, path = node.get("event_ref"), node.get("parent_event_ref"), node.get("event_path")
+        if (not _HANDLE.fullmatch(ref or "") or not _HANDLE.fullmatch(node.get("native_primary_ref") or "")
+                or parent not in tracks or not isinstance(path, list) or len(path) < 2
+                or any(type(index) is not int or index < 0 for index in path)
+                or tracks[parent].get("event_path") != path[:-1]
+                or ident.get("generic_event_id") != ref or ident.get("parent_event_ref") != parent
+                or f"{project.id}.{ref}" in events):
+            raise BridgeError("Cubase did not identify a unique audio item and parent track.")
+        events[f"{project.id}.{ref}"] = node
+    for kind, keys in (("audio_event", requested), ("audio_part", audio_parts)):
+        if keys is None:
+            continue
+        if not isinstance(keys, list) or not all(isinstance(item, str) for item in keys):
+            raise ValueError(f"{kind}s must be a list of current {kind} IDs.")
+        for item in keys:
+            if item not in events or events[item]["typed_content_identity"]["kind"] != kind:
+                raise ValueError(f"Not a current track-level {kind} ID: {item!r}. Use audio_events for events "
+                                 "or audio_parts for containers, with IDs from project_overview.audio_items.")
+    return events, list(dict.fromkeys((requested or []) + (audio_parts or [])))
+
+
+def select_project_clips(
+    session: MailboxSession, project: Project, parts: list[Part], target_parts: list[Part] | None,
+    events: dict[str, dict], requested: list[str], *, hwnd: str, add: bool,
+    checkpoint: Callable[[], None] | None = None,
+) -> dict:
+    """One guarded operation on the exact object set, including MIDI when present."""
+    from ..core import batch_scope
+    from ..core.host import selected_clips
+
+    by_midi = {part.id: part.node for part in parts}
+    by_audio = {node["native_primary_ref"]: key for key, node in events.items()}
+    include_parts = project.supports("clip_selection_audio_parts_v1")
+    containers = {key for key, node in events.items() if node["typed_content_identity"]["kind"] == "audio_part"}
+
+    def split(keys):
+        return [k for k in keys if k not in containers], [k for k in keys if k in containers]
+
+    wanted_events, wanted_parts = split(requested)
+    result = dict(project_id=project.id, status="incomplete", selection_complete=False,
+                  exact_audio_only=False, selected_audio_item_ids=None, selected_audio_event_ids=None,
+                  selected_audio_part_ids=None, selected_part_ids=None, input_audio_event_ids=wanted_events,
+                  input_audio_part_ids=wanted_parts, add=add)
+    if len(by_audio) != len(events) or len(by_midi) != len(parts):
+        return dict(result, submitted=False, error="Ambiguous project clip IDs.")
+    with batch_scope.fresh_reads():
+        current_midi, current_audio = selected_clips(session, parts, by_audio, project)
+    if current_midi is None or current_audio is None:
+        return dict(result, submitted=False, error=(
+            "Current selection is incomplete or contains other project objects. "
+            + ("Only track-level Audio Events, Audio Parts and MIDI Parts can be selected together."
+               if include_parts else "This bridge handles track-level Audio Events and MIDI Parts only.")))
+    targets = [] if target_parts is None else [part.id for part in target_parts]
+    midi = list(dict.fromkeys((current_midi if add or target_parts is None else []) + targets))
+    # Events and Audio Parts share the Project's audio selection scope.
+    # Replacing one kind clears the other unless add=True or both are explicit.
+    old_audio, old_parts = split(current_audio)
+    audio, audio_parts = split(dict.fromkeys((current_audio if add else []) + requested))
+    result.update(requested_audio_event_ids=audio, requested_audio_part_ids=audio_parts, requested_part_ids=midi)
+
+    def wire(ids, source):
+        return ";".join(".".join(map(str, source[key]["event_path"])) + "," + source[key]["event_ref"]
+                        for key in ids) or "none"
+
+    command = (f"set_project_clip_selection:{project.wire}:hwnd={hwnd}"
+               f":expected_selected={wire(current_midi, by_midi)}:expected_audio={wire(old_audio, events)}"
+               f":parts={wire(midi, by_midi)}:audio_events={wire(audio, events)}")
+    if include_parts:
+        command += f":expected_audio_parts={wire(old_parts, events)}:audio_parts={wire(audio_parts, events)}"
+    try:
+        reply = session.call(command, writes=True, checkpoint=checkpoint)
+    except PreWriteRefusal as exc:
+        reply = exc.reply
+        result["submitted"] = False
+    except BridgeError as exc:
+        _selection_error(result, exc)
+        return result
+    if reply.get("id") is not None:
+        result["request_id"] = str(reply["id"])
+    for key in ("other_selected_after", "history_unchanged", "history_grouped", "selection_mutation_calls"):
+        if key in reply:
+            result[key] = reply[key]
+    result["track_selection_preserved"] = reply.get("selection_tree_and_history_preserved") is True
+    observed = _selection_ids(project, reply.get("current_selected_audio_event_ids"))
+    observed_midi = _selection_ids(project, reply.get("current_selected_part_ids"))
+    observed_parts = _selection_ids(project, reply.get("current_selected_audio_part_ids", None if include_parts else []))
+    if (reply.get("current_selected_set_complete") is True and reply.get("other_selected_after") == 0
+            and observed is not None and observed_midi is not None and observed_parts is not None
+            and all(key in events and key not in containers for key in observed)
+            and all(key in containers for key in observed_parts) and all(key in by_midi for key in observed_midi)):
+        result.update(selected_audio_event_ids=observed, selected_part_ids=observed_midi,
+                      selected_audio_part_ids=observed_parts, selected_audio_item_ids=sorted(observed + observed_parts),
+                      selection_complete=True, selection_source="native_observation")
+    if (reply.get("ok") is not True or reply.get("effect_verified") is not True
+            or not result["track_selection_preserved"] or not result["selection_complete"]):
+        result["error"] = reply.get("error") or "Cubase did not confirm the clip selection. No replay."
+        return result
+    groups = (("part", set(midi), set(observed_midi)),
+              ("audio_event", set(audio), set(observed)),
+              ("audio_part", set(audio_parts), set(observed_parts)))
+    result["exact_selection"] = all(want == got for _, want, got in groups)
+    if not result["exact_selection"]:
+        if (reply.get("selection_expanded_by_host") is True and any(want for _, want, _ in groups)
+                and all(want <= got for _, want, got in groups)):
+            result["selection_expanded_by_host"] = True
+            result["selection_note"] = "Cubase extended the selection (e.g. grouped clips). Actual IDs shown."
+            for kind, want, got in groups:
+                if got - want:
+                    result[f"additional_selected_{kind}_ids"] = sorted(got - want)
+        else:
+            result["error"] = reply.get("error") or "Cubase reported a different clip selection. No replay."
+            return result
+    result.update(status="no_change" if reply.get("selection_mutation_calls") == 0 else "applied",
+                  exact_audio_only=bool(observed) and not observed_midi and not observed_parts)
     return result
 
 
@@ -920,6 +1078,8 @@ def set_track_color(
         return result
 
     mut_id = str(reply.get("mutation_request_id") or "")
+    if txn.settle_take(reply, result, matches=mut_id == req_id):
+        return result
     if (
         reply.get("ok") is not True
         or reply.get("submitted") is not True
@@ -958,6 +1118,8 @@ def _settle_track_move(
     action_label: str,
     track_refs: list[str],
     checkpoint: Callable[[], None] | None,
+    *,
+    expected_folder: str | None = None,
 ) -> dict:
     result: dict = {
         "project_id": project.id,
@@ -979,6 +1141,17 @@ def _settle_track_move(
 
     # NOTE: p0_track_move emits mutation_request_id as integer %llu!
     mut_id = reply.get("mutation_request_id")
+    if txn.take_reply(reply):
+        destination, count = reply.get("destination_ref"), reply.get("staged_moves")
+        matches = (str(mut_id) == str(req_id) and req_id is not None and reply.get("independent_readback") is True
+                   and type(count) is int and 0 < count <= len(track_refs)
+                   and isinstance(destination, str) and _HANDLE.fullmatch(destination) is not None
+                   and (expected_folder is None or destination == expected_folder))
+        if txn.settle_take(reply, result, matches=matches, defer_success=True) == "applied":
+            result.update(status="applied", outcome="applied", undo_steps=0,
+                          recording_note="Cubase read back the new track order during the take. No separate undo entry.",
+                          destination_ref=destination, staged_moves=count)
+        return result
     if (
         reply.get("ok") is not True
         or reply.get("submitted") is not True
@@ -1035,7 +1208,7 @@ def move_tracks_to_folder(
     wire = f"move_tracks_to_folder:{project.wire}:track_refs={'|'.join(track_refs)}:folder_ref={dest}"
     if before_ref is not None:
         wire += f":before_ref={before_ref}"
-    return _settle_track_move(session, project, wire, "move_to_folder", track_refs, checkpoint)
+    return _settle_track_move(session, project, wire, "move_to_folder", track_refs, checkpoint, expected_folder=folder_ref)
 
 
 def reorder_tracks(

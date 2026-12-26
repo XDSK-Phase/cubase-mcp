@@ -12,6 +12,43 @@ static bool captureConcreteMidiPartDirectory(BridgeUnknown*,const unsigned char*
 using ConcreteMidiPartVisitor=std::function<bool(BridgeUnknown*,BridgeUnknown*,BridgeUnknown*,const std::vector<unsigned>&)>;
 static bool captureConcreteMidiPartPeers(BridgeUnknown*,const unsigned char*,uintptr_t,
     std::vector<MidiPartTargetCandidate>&,const ConcreteMidiPartVisitor&);
+
+// A single resolver census and typed tree join for all named Parts. Never
+// reuse this view across messages. Each caller owns its own retained find.
+// Match ID and path in the same walk; do not look up each ID from the root.
+namespace midi_batch_bind {
+struct Row { uintptr_t id; std::vector<unsigned> path; MidiCensusFind* find; };
+static bool bind(BridgeUnknown*project,const unsigned char*h,const std::vector<Row>&rows)try{
+ if(!project||!h||rows.empty())return false;
+ std::unordered_map<uintptr_t,const Row*> wanted;
+ wanted.reserve(rows.size());
+ for(const auto&r:rows)if(!r.id||r.path.empty()||r.path.size()>size_t(midiPartResolveMaxDepth)||!r.find||
+        r.find->event||r.find->parentContext||r.find->partContext||!wanted.emplace(r.id,&r).second)return false;
+ MidiCensusFind seed{}; MidiDynamicFindLease lease{seed};
+ std::vector<MidiPartTargetCandidate> occurrences;size_t found=0;
+ MidiNoteReadArgument query;query.hasPartId=true;query.partId=rows.front().id;
+ bool good=false;
+ auto window=[&]{
+  NativeRegionCacheScope regions;
+  auto hold=[&](BridgeUnknown*event,BridgeUnknown*parent,BridgeUnknown*own,const std::vector<unsigned>&path){
+   auto it=wanted.find((uintptr_t)event);if(it==wanted.end())return true;
+   const Row& row=*it->second;auto&f=*row.find;
+   if(f.event||!parent||!own||row.path!=path||!midiPartConcreteRole(event,h))return false;
+   event->addRef();f.event=event;parent->addRef();f.parentContext=parent;own->addRef();f.partContext=own;
+   f.indexPathLength=int(path.size());std::copy(path.begin(),path.end(),f.indexPath);
+   f.depth=f.indexPathLength+1;f.matched=true;++found;return true;
+  };
+  if(!midiNoteTimeResolve(project,query,seed,&occurrences)||!seed.event||
+     (uintptr_t)seed.event!=rows.front().id||seed.indexPathLength<1||
+     seed.indexPathLength>midiPartResolveMaxDepth)return;
+  std::vector<unsigned> path(seed.indexPath,seed.indexPath+seed.indexPathLength);
+  good=hold(seed.event,seed.parentContext,seed.partContext,path)&&
+       captureConcreteMidiPartPeers(project,h,rows.front().id,occurrences,hold)&&found==rows.size();
+ };
+ return nativeGuardedWindow(window,"multi_Part_bind_once")&&good;
+}catch(const std::bad_alloc&){return false;}catch(const std::length_error&){return false;}
+} // midi_batch_bind
+
 namespace part_geometry {
 enum class Action{Move,Slip,SizeLeft,SizeRight,SizeBatch,MoveBatch,SlipBatch};
 static Action action=Action::Move;

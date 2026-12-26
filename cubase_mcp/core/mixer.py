@@ -37,7 +37,7 @@ _KEYS = {"volume_db": "volume", "pan_normalized": "panner:panX", "mute": "mute",
          "solo_defeat": "soloDefeat", "automation_read": "readEnable", "automation_write": "writeEnable",
          "record_enable": "recordEnable", "monitor": "monitor"}
 _NATIVE_ID = re.compile(r"[1-9a-f][0-9a-f]{0,15}-([1-9][0-9]{0,9})")
-_AUDIO_FADER_ROLES = {"InputChannel", "OutputChannel", "AudioChannel", "Synth", "FxChannel", "GroupChannel"}  # Group: blind r27
+_AUDIO_FADER_ROLES = {"InputChannel", "OutputChannel", "AudioChannel", "Synth", "FxChannel", "GroupChannel", "VCAChannel"}
 
 
 def _volume_db(cell: dict, role: str | None) -> float | Literal["negative_infinity"] | None:

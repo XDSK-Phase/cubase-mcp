@@ -17,10 +17,79 @@ void abandonNoRelease(){project=part=entryRef=nullptr;before.reset();after.reset
 static bool pathParse(const std::string&s,std::vector<unsigned>&out){if(s.empty())return false;size_t at=0;while(at<s.size()){auto end=s.find('.',at);if(end==std::string::npos)end=s.size();auto p=s.substr(at,end-at);if(p.empty()||p.size()>4||out.size()==8)return false;int n=0;for(char c:p){if(c<'0'||c>'9')return false;n=n*10+c-'0';}if(n>4095||p!=std::to_string(n))return false;out.push_back(n);at=end+1;if(end!=s.size()&&at==s.size())return false;}return !out.empty();}
 static bool parse(const char*a,Request&r){unsigned long long root=0,track=0;char path[64]{},name[2049]{},policy[24]{};int n=0;if(!a||strlen(a)>2500||sscanf(a,"expected_pid=%u:expected_root=%llx:track_path=%63[^:]:track_ref=%llx:start=%lf:end=%lf:name_utf8=%2048[^:]:overlap_policy=%23s%n",&r.pid,&root,path,&track,&r.start,&r.end,name,policy,&n)!=8||a[n]||!r.pid||!root||!track||!pathParse(path,r.path)||!std::isfinite(r.start)||!std::isfinite(r.end)||r.start<0||!(r.start<r.end)||r.end>1000000)return false;r.root=root;r.track=track;if(!strcmp(policy,"allow_overlap"))r.allowOverlap=true;else if(strcmp(policy,"refuse_overlap"))return false;std::string bytes;size_t length=strlen(name);if(!length||(length&1))return false;for(size_t i=0;i<length;i+=2){auto nib=[](char c){return c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:-1;};int x=nib(name[i]),y=nib(name[i+1]);if(x<0||y<0||!(x*16+y))return false;bytes.push_back((char)(x*16+y));}int count=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,bytes.data(),(int)bytes.size(),nullptr,0);if(count<1||count>255)return false;r.name.resize(count);if(MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,bytes.data(),(int)bytes.size(),&r.name[0],count)!=count)return false;for(auto c:r.name)if(c<32||c==127)return false;char prefix[300];snprintf(prefix,sizeof(prefix),"expected_pid=%u:expected_root=%llx:track_path=%s:track_ref=%llx:start=%.17g:end=%.17g:name_utf8=",r.pid,root,path,track,r.start,r.end);return std::string(a)==std::string(prefix)+name+":overlap_policy="+policy;}
 static bool resolve(const Request&r,Held&c,const Snapshot&before,const char*&error){error="fresh_track_path_identity_or_concrete_role_unavailable";const project_track_tree::Node*node=nullptr;for(auto&n:before.tree.nodes)if(n.id==r.track&&n.path==r.path)node=&n;if(!node||!node->track||!node->type.verified||(strcmp(node->type.type->kind,"native_midi_track_event")&&strcmp(node->type.type->kind,"native_instrument_track_event")))return false;c.project=currentProjectOwned();if(!c.project||(uintptr_t)c.project!=r.root)return false;using Context=BridgeUnknown*(*)(void*,void*);c.context=slot<Context>(c.project,16)(c.project,nullptr);if(!c.context||c.project->query(genericEventID,(void**)&c.track)!=OK||!c.track)return false;for(int wanted:r.path){using Iterator=BridgeUnknown*(*)(void*);using End=bool(*)(void*);using Next=BridgeUnknown*(*)(void*);auto it=slot<Iterator>(c.track,28)(c.track);if(!it)return false;BridgeUnknown*next=nullptr;for(int i=0;i<=wanted&&!slot<End>(it,4)(it);++i){auto child=slot<Next>(it,3)(it);if(i==wanted&&child)child->query(genericEventID,(void**)&next);}it->release();if(!next)return false;auto primary=normalLeftPrimary(next,(const unsigned char*)GetModuleHandleW(nullptr));if(!primary){next->release();return false;}auto context=slot<Context>(c.context,3)(c.context,primary);if(!context){primary->release();next->release();return false;}if(c.primary)c.primary->release();c.primary=primary;c.track->release();c.track=next;c.context->release();c.context=context;}if((uintptr_t)c.track!=r.track||(uintptr_t)c.primary!=node->type.primary)return false;auto h=(const unsigned char*)GetModuleHandleW(nullptr);auto profile=probeMidiTimeContext(c.context,h);c.pc=normalLeftPrimary(c.context,h);if(profile.error||!c.pc||(uintptr_t)c.pc!=profile.primary_id){error="formal_target_track_time_context_profile_unavailable";return false;}error=nullptr;return true;}
-static midi_part_create_core::Geometry geometry(Held&c,double start,double end){auto h=(const unsigned char*)GetModuleHandleW(nullptr);auto calls=nativeTimeVerifiedCalls((uintptr_t)h);return midi_part_create_core::geometry(start,end,[&](double s){return queryVerifiedNativeTimeRoundtrip(nullptr,timeSnapshotCandidateRead,(uintptr_t)c.pc,(uintptr_t)h,timeSnapshotCandidateImageSize(h),s,calls);});}
+static midi_part_create_core::Geometry geometry(Held&c,double start,double end){
+ auto h=(const unsigned char*)GetModuleHandleW(nullptr);
+ const auto host=(uintptr_t)h;const auto size=timeSnapshotCandidateImageSize(h);
+ const auto snap=readCorrectedTimeSnapshot(nullptr,timeSnapshotCandidateRead,(uintptr_t)c.pc,host,size);
+ if(snap.legacy.available&&snap.legacy.descriptor58.kind==1){
+  // Same unit-second profile as the linear MIDI reader. A kind-1
+  // descriptor carries a period, not a tempo provider. Never call it.
+  // Keep the detached native conversion, both setters, native stored
+  // edges, empty-event and attached postcondition checks for both domains.
+  if(!midi_part_tick::linearSecondsProfile(snap)||snap.origin.coordinate!=0){
+   midi_part_create_core::Geometry out;out.error="linear_MIDI_parent_unit_or_origin_unverified";return out;
+  }
+  auto out=midi_part_create_core::geometry(start,end,[](double s){
+   NativeTimeRoundtrip t;t.request=s;t.seconds=s;t.available=true;
+   t.native=s;t.secondNative=s;t.contextLocalNative=s;t.contextOriginNative=0;return t;
+  });
+  out.linear=true;return out;
+ }
+ auto calls=nativeTimeVerifiedCalls(host);
+ return midi_part_create_core::geometry(start,end,[&](double s){return queryVerifiedNativeTimeRoundtrip(nullptr,timeSnapshotCandidateRead,(uintptr_t)c.pc,host,size,s,calls);});
+}
 static bool stableRoot(Held&c){auto p=currentProjectOwned();bool same=p==c.project;if(p)p->release();return same;}
 static bool partData(BridgeUnknown*generic,std::tuple<uintptr_t,uintptr_t,uintptr_t>&out){auto h=(uintptr_t)GetModuleHandleW(nullptr);auto primary=normalLeftPrimary(generic,(const unsigned char*)h);if(!primary)return false;uintptr_t vt=0,method=0,data=0,dataVT=0;unsigned char bytes[5]{};static constexpr const auto& leaf = ::compat_pins::tokens.k253;bool ok=nativeWindowContextRead((uintptr_t)primary,&vt,8)&&vt==h+0x5f3f960&&nativeWindowContextRead(vt+0x230,&method,8)&&method==h+0x1bc0400&&nativeWindowContextRead(h+0x31baef0,bytes,5)&&! compat_pins::compare(bytes,leaf,5)&&nativeWindowContextRead((uintptr_t)primary+0x58,&data,8)&&(!data||nativeWindowContextRead(data,&dataVT,8));primary->release();if(ok)out=std::make_tuple((uintptr_t)generic,data,dataVT);return ok;}
-static bool sameSnapshot(const Snapshot&a,const Snapshot&b,bool history=true){return a.data==b.data&&track_folder::same(a,b,history);}
+static bool sameSnapshot(const Snapshot&a,const Snapshot&b,bool history=true){return a.data==b.data&&track_folder::musicSame(a,b,true)&&track_folder::sameSelectionBoundary(a,b,history);}
+// While a take is open Cubase advances the right boundary of the recording
+// Part between the two UI ticks of preview -> Add. Never reuse the older
+// geometry for an Add or for verification. All other guards still apply.
+// An insertion cannot erase existing material; reject any newly intersecting
+// interval on the destination, any child change or a different take/history.
+static bool onlyGrowingRightEdge(const DynamicNormalLeftFrame& a,const DynamicNormalLeftFrame& b){
+ const auto& u=a.part;const auto& w=b.part;
+ if(!std::isfinite(a.end)||!std::isfinite(b.end)||!(b.end>a.end)||
+    !std::isfinite(u.nativeLength)||!std::isfinite(w.nativeLength)||!(w.nativeLength>u.nativeLength)||
+    !std::isfinite(u.all.partDuration)||!std::isfinite(w.all.partDuration)||!(w.all.partDuration>u.all.partDuration)||
+    u.all.read.count!=w.all.read.count||a.unitSecondContexts!=b.unitSecondContexts)return false;
+ // Modify an isolated copy of the comparison fields only. Each original
+ // snapshot remains untouched for the preflight, actual edit and callback.
+ try {
+  auto adjusted=a;
+  adjusted.part.nativeLength=w.nativeLength;
+  adjusted.part.all.partDuration=w.all.partDuration;
+  adjusted.end=b.end;
+  return protectedDynamicFramesEqual(adjusted,b,true);
+ } catch(const std::bad_alloc&){return false;}catch(const std::length_error&){return false;}
+}
+static bool compatibleRecordingGrowth(const Snapshot&a,const Snapshot&b,const Request&r,
+                                      const midi_part_create_core::Geometry&g){
+ if(!a.takeSelection||!b.takeSelection||!a.history||!a.complete||!b.complete||
+    !g.available||a.data!=b.data||a.music.size()!=b.music.size()||
+    !track_folder::sameSelectionBoundary(a,b,true)||a.mutes.size()!=b.mutes.size()||
+    !midi_note_mute::sameByKey(a.mutes,b.mutes)||bool(a.audioGraph)!=bool(b.audioGraph))return false;
+ if(a.audioGraph&&(!a.audioGraph->complete||!b.audioGraph->complete||
+    a.audioGraph->audio.size()!=b.audioGraph->audio.size()||a.audioGraph->midi.size()!=b.audioGraph->midi.size()||
+    !audio_event_geometry::sameAudioInventory(*a.audioGraph,*b.audioGraph)))return false;
+ bool advanced=false;
+ for(size_t i=0;i<a.music.size();++i){
+  const auto&x=a.music[i];const auto&y=b.music[i];
+  if(!x.part||x.part!=y.part||!x.frame||!y.frame)return false;
+  if(protectedDynamicFramesEqual(*x.frame,*y.frame,true))continue;
+  if(!onlyGrowingRightEdge(*x.frame,*y.frame))return false;
+  bool found=false;
+  for(const auto&n:b.tree.nodes)if(n.id==y.part){
+   if(found||!n.parent)return false;
+   found=true;
+   const auto&now=y.frame->part.all;
+   if(n.parent==r.track&&!r.allowOverlap&&midi_part_create_core::overlap(
+       g.start,g.end,now.partStart,now.partStart+now.partDuration))return false;
+  }
+  if(!found)return false;
+  advanced=true;
+ }
+ return advanced;
+}
 static bool captureFrame(BridgeUnknown*p,Snapshot&o,bool partCreation){
  if(!track_folder::captureState(p,(uintptr_t)GetModuleHandleW(nullptr),o,nullptr,false,partCreation,false,true))return false;
  o.data.clear();
@@ -35,9 +104,10 @@ static bool capture(BridgeUnknown*p,Snapshot&o,bool partCreation=false){
 }
 // D79. Diagnose only after sameSnapshot has refused. These are local,
 // already captured frames. No host reads, object lookup or automatic retry.
-static const char* changedBoundary(const Snapshot&a,const Snapshot&b){
+static const char* changedBoundary(const Snapshot&a,const Snapshot&b,const char*&detail,uintptr_t*partRef=nullptr){
  if(a.data!=b.data)return "part_data_or_order";
  if(a.history!=b.history)return "history_owner";
+ if(a.takeSelection!=b.takeSelection)return "recording_history_group";
  if(a.undo!=b.undo)return "undo_head";
  if(a.redo!=b.redo)return "redo_head";
  if(!project_track_tree::same(a.tree,b.tree)){
@@ -51,6 +121,38 @@ static const char* changedBoundary(const Snapshot&a,const Snapshot&b){
   return "track_tree";
  }
  if(!track_folder_associated::same(a.associated,b.associated))return "associated_model";
+ if(bool(a.audioGraph)!=bool(b.audioGraph))return "audio_graph_presence";
+ if(a.audioGraph){
+  if(!a.audioGraph->complete||!b.audioGraph->complete)return "audio_graph_incomplete";
+  if(a.audioGraph->midi.size()!=b.audioGraph->midi.size())return "audio_graph_part_count";
+  if(!audio_event_geometry::sameAudioInventory(*a.audioGraph,*b.audioGraph))return "audio_inventory";
+ }
+ if(!midi_note_mute::sameByKey(a.mutes,b.mutes))return "note_mutes";
+ if(a.music.size()!=b.music.size())return "midi_part_count";
+ // The ordered data triples are already equal, so a positional lookup here
+ // needs neither another resolver pass nor an index allocation on a refusal.
+ for(size_t i=0;i<a.music.size();++i){
+  const auto&x=a.music[i];const auto&y=b.music[i];
+  if(x.part!=y.part||!x.frame||!y.frame)return "midi_part_identity";
+  const auto&u=*x.frame;const auto&v=*y.frame;
+  if(protectedDynamicFramesEqual(u,v,true))continue;
+  if(partRef)*partRef=x.part;
+  if(!dynamicDescriptorMatch(u,v,true)){
+   if(u.childDescriptor.kind!=v.childDescriptor.kind||u.childOriginDescriptor.kind!=v.childOriginDescriptor.kind)
+    detail="descriptor_kind";
+   else if(u.childDescriptor.payload8!=v.childDescriptor.payload8||u.childOriginDescriptor.payload8!=v.childOriginDescriptor.payload8)
+    detail="descriptor_payload8";
+   else if(u.childDescriptor.payload16!=v.childDescriptor.payload16)detail="descriptor58_payload16";
+   else detail="descriptor88_payload16";
+  }else if(u.childOrigin!=v.childOrigin||u.contentOrigin!=v.contentOrigin)detail="content_origin";
+  else if(u.part.nativeStart!=v.part.nativeStart||u.part.nativeLength!=v.part.nativeLength||
+          u.offset!=v.offset||u.end!=v.end)detail="part_geometry";
+  else if(u.part.childNativeStart!=v.part.childNativeStart||u.part.childNativeLength!=v.part.childNativeLength)
+   detail="child_native_time";
+  else if(!midiUnifiedEqual(u.part.all,v.part.all))detail="child_payload";
+  else detail="curve_or_event_order";
+  return "music_or_audio";
+ }
  return "music_or_audio";
 }
 // Count full frames, not individual events. Nested graph and query times
@@ -103,11 +205,11 @@ static bool preservedPartData(const Snapshot&a,const Snapshot&b){
  }
  return true;
 }
-static bool oldProtected(const Snapshot&a,const Snapshot&b,uintptr_t created){if(!preservedPartData(a,b))return false;if(!a.complete||!b.complete||b.music.size()!=a.music.size()+1||a.mutes.size()!=b.mutes.size()||!track_folder_associated::same(a.associated,b.associated))return false;if(!midi_note_mute::sameByKey(a.mutes,b.mutes))return false;if(!track_folder::preservedMusicFrames(a,b))return false;if(bool(a.audioGraph)!=bool(b.audioGraph))return false;if(a.audioGraph){if(a.audioGraph->audio.size()!=b.audioGraph->audio.size())return false;if(!audio_event_geometry::sameAudioInventory(*a.audioGraph,*b.audioGraph))return false;}if(!midi_part_create_core::singleInsertionPaths(a.tree.nodes,b.tree.nodes,created))return false;if(b.tree.visited!=a.tree.visited+1)return false;auto tree=b.tree;tree.visited=a.tree.visited;tree.nodes.erase(std::remove_if(tree.nodes.begin(),tree.nodes.end(),[&](const project_track_tree::Node&n){return n.id==created;}),tree.nodes.end());// singleInsertionPaths proved the same ordered survivors and legal ordinal shift.
+static bool oldProtected(const Snapshot&a,const Snapshot&b,uintptr_t created){if(!preservedPartData(a,b))return false;if(!a.complete||!b.complete||b.music.size()!=a.music.size()+1||a.mutes.size()!=b.mutes.size()||!track_folder_associated::same(a.associated,b.associated))return false;if(!midi_note_mute::sameByKey(a.mutes,b.mutes))return false;if(!track_folder::preservedMusicFrames(a,b,true))return false;if(bool(a.audioGraph)!=bool(b.audioGraph))return false;if(a.audioGraph){if(a.audioGraph->audio.size()!=b.audioGraph->audio.size())return false;if(!audio_event_geometry::sameAudioInventory(*a.audioGraph,*b.audioGraph))return false;}if(!midi_part_create_core::singleInsertionPaths(a.tree.nodes,b.tree.nodes,created))return false;if(b.tree.visited!=a.tree.visited+1)return false;auto tree=b.tree;tree.visited=a.tree.visited;tree.nodes.erase(std::remove_if(tree.nodes.begin(),tree.nodes.end(),[&](const project_track_tree::Node&n){return n.id==created;}),tree.nodes.end());// singleInsertionPaths proved the same ordered survivors and legal ordinal shift.
  if(tree.nodes.size()!=a.tree.nodes.size())return false;
  for(size_t i=0;i<tree.nodes.size();++i){if(tree.nodes[i].id!=a.tree.nodes[i].id)return false;tree.nodes[i].path=a.tree.nodes[i].path;}return project_track_tree::same(a.tree,tree);}
 static bool emptyAttached(const Snapshot&s,uintptr_t created,const midi_part_create_core::Geometry&g,uintptr_t parent,const std::wstring&name){const project_track_tree::Node*n=nullptr;for(auto&v:s.tree.nodes)if(v.id==created)n=&v;if(!n||n->parent!=parent||!n->type.verified||strcmp(n->type.type->kind,"midi_part")||!n->nameKnown||n->name!=name)return false;for(auto&m:s.music)if(m.part==created){auto&f=*m.frame;return f.part.all.read.count==0&&f.part.all.partStart==g.start&&f.part.all.partDuration==g.end-g.start&&f.part.nativeStart==g.localStart&&f.part.nativeLength==g.length&&f.end==g.end;}return false;}
-static void emitGeometry(FILE*f,const Request&r,const midi_part_create_core::Geometry&g){fprintf(f,"\"time_basis\":\"project_canonical_seconds\",\"requested_start_seconds\":%.17g,\"requested_end_seconds\":%.17g,\"effective_start_seconds\":%.17g,\"effective_end_seconds\":%.17g,\"parent_native_start\":%.17g,\"parent_native_end\":%.17g,\"parent_origin_native\":%.17g,\"new_content_policy\":\"new_factory_empty_Part_no_shared_copy_requested\",\"shared_edit_propagation_verified\":false,\"new_Data_address_uniqueness_required\":false,\"overlap_policy\":\"%s\",",r.start,r.end,g.start,g.end,g.nativeStart,g.nativeEnd,g.origin,r.allowOverlap?"allow_overlap":"refuse_overlap");}
+static void emitGeometry(FILE*f,const Request&r,const midi_part_create_core::Geometry&g){fprintf(f,"\"parent_time_base\":\"%s\",",g.linear?"linear":"musical");fprintf(f,"\"time_basis\":\"project_canonical_seconds\",\"requested_start_seconds\":%.17g,\"requested_end_seconds\":%.17g,\"effective_start_seconds\":%.17g,\"effective_end_seconds\":%.17g,\"parent_native_start\":%.17g,\"parent_native_end\":%.17g,\"parent_origin_native\":%.17g,\"new_content_policy\":\"new_factory_empty_Part_no_shared_copy_requested\",\"shared_edit_propagation_verified\":false,\"new_Data_address_uniqueness_required\":false,\"overlap_policy\":\"%s\",",r.start,r.end,g.start,g.end,g.nativeStart,g.nativeEnd,g.origin,r.allowOverlap?"allow_overlap":"refuse_overlap");}
 static bool ownedOnly(){auto p=collectNativeOrdinaryEditPending();return !p.overflow&&p.count==1&&!strcmp(p.names[0],"midi_part_create_owned_or_unknown")&&p.receiptIds[0]==receipt.serial;}
 }
 
@@ -117,19 +219,94 @@ static uint64_t midiPartCreateRevision(){return midi_part_create::receipt.revisi
 static BridgeUnknown*midiPartCreateOwnerRoot(){return midi_part_create::receipt.project;}
 static void midiPartCreateCleanup(const char*why){midi_part_create::plan.clear();if(why&&!strcmp(why,"bridge_stop"))midi_part_create::receipt.clear();}
 static void midiPartCreateProjectChanged(uintptr_t){/* Retain explicit cross-project ownership until qualified control or shutdown. */}
-static void previewCreateMidiPart(FILE*f,unsigned long long id,const char*arg){using namespace midi_part_create;CreateTrace stats;Request r;if(!parse(arg,r)||r.pid!=GetCurrentProcessId()){controlError(f,"explicit_current_PID_root_track_path_ref_name_canonical_endpoints_overlap_policy_required");return;}if(collectNativeOrdinaryEditPending().any()){controlError(f,"resolve_pending_receipts_before_empty_Part_preview");return;}auto p=currentProjectOwned();if(!p||(uintptr_t)p!=r.root){if(p)p->release();controlError(f,"expected_active_root_mismatch");return;}auto before=std::make_unique<Snapshot>(),after=std::make_unique<Snapshot>();const char*error=nullptr;Held c;bool first=stats.take(p,*before);bool resolved=first&&resolve(r,c,*before,error);auto g=resolved?geometry(c,r.start,r.end):midi_part_create_core::Geometry{};bool second=stats.take(p,*after);bool stable=resolved&&g.available&&second&&sameSnapshot(*before,*after)&&stableRoot(c);std::vector<uintptr_t>overlaps;bool childrenKnown=true;for(auto&node:before->tree.nodes)if(node.parent==r.track){bool known=false;for(auto&m:before->music)if(m.part==node.id){known=true;auto&a=m.frame->part.all;if(midi_part_create_core::overlap(g.start,g.end,a.partStart,a.partStart+a.partDuration))overlaps.push_back(m.part);}if(!known)childrenKnown=false;}bool ready=stable&&childrenKnown&&(r.allowOverlap||overlaps.empty());if(ready){plan.clear();plan.req=r;plan.geometry=g;plan.before=std::move(before);plan.project=p;p->addRef();plan.token=(id^(uint64_t)r.root^GetTickCount64())|1;plan.at=GetTickCount64();}stats.emit(f);fprintf(f,"\"ok\":%s,\"read_only\":true,\"plan_valid_for_ms\":300000,\"factory_called\":false,\"Submit_called\":false,\"two_complete_snapshots_stable\":%s,",ready?"true":"false",stable?"true":"false");if(g.available)emitGeometry(f,r,g);fprintf(f,"\"overlapping_Part_refs\":[");for(size_t i=0;i<overlaps.size();++i){if(i)fputc(',',f);fprintf(f,"\"%llx\"",(unsigned long long)overlaps[i]);}fprintf(f,"],\"plan_token\":");if(ready)fprintf(f,"\"%016llx\"",(unsigned long long)plan.token);else fputs("null",f);fputs(",\"error\":",f);jsonString(f,ready?nullptr:!first?before->error:!resolved?error:!g.available?g.error:!stable?"root_tree_music_history_changed":!childrenKnown?"target_track_child_not_a_complete_known_MIDI_Part":"requested_interval_overlaps_existing_Part_under_refuse_overlap_policy");fputc('}',f);p->release();}
+namespace midi_part_create {
+// Reuse the captured frame. No extra project read, MIDI census, or host
+// call just to describe an overlap. Only explicit refuse_overlap blocks Add.
+struct Placement {
+ struct Hit { const project_track_tree::Node*node;const DynamicNormalLeftFrame*frame; };
+ std::vector<Hit> hits;
+ bool childrenKnown=true;
+ void collect(const Snapshot&s,const Request&r,const midi_part_create_core::Geometry&g){
+  std::unordered_map<uintptr_t,const DynamicNormalLeftFrame*>lookup;
+  bool indexed=false;
+  if(s.music.size()>16){
+   try{
+    lookup.reserve(s.music.size());
+    for(const auto&m:s.music)lookup.emplace(m.part,m.frame.get());
+    indexed=true;
+   }catch(const std::bad_alloc&){}catch(const std::length_error&){}
+  }
+  for(const auto&node:s.tree.nodes)if(node.parent==r.track){
+   const DynamicNormalLeftFrame*match=nullptr;
+   if(indexed){
+    const auto it=lookup.find(node.id);if(it!=lookup.end())match=it->second;
+   }else{
+    for(const auto&m:s.music)if(m.part==node.id){match=m.frame.get();break;}
+   }
+   if(!match){childrenKnown=false;continue;}
+   const auto&a=match->part.all;
+   if(midi_part_create_core::overlap(g.start,g.end,a.partStart,a.partStart+a.partDuration))hits.push_back({&node,match});
+  }
+ }
+ void emit(FILE*f,const midi_part_create_core::Geometry&g)const{
+  fputs("\"overlapping_Part_refs\":[",f);
+  for(size_t i=0;i<hits.size();++i){if(i)fputc(',',f);fprintf(f,"\"%llx\"",(unsigned long long)hits[i].node->id);}
+  fputc(']',f);
+  if(hits.empty())return;
+  fputs(",\"overlapping_Parts\":[",f);
+  for(size_t i=0;i<hits.size();++i){
+   const auto&hit=hits[i];const auto&p=hit.frame->part;
+   if(i)fputc(',',f);
+   fprintf(f,"{\"ref\":\"%llx\",\"name\":",(unsigned long long)hit.node->id);
+   project_track_tree::TrackTreeJsonWriter text(f);text.name(hit.node->nameKnown?hit.node->name.c_str():nullptr);text.flush();
+   fprintf(f,",\"start\":%.17g,\"end\":%.17g",p.all.partStart,p.all.partStart+p.all.partDuration);
+   if(!g.linear&&std::isfinite(p.nativeStart+g.origin+p.nativeLength))
+    fprintf(f,",\"start_tick\":%.17g,\"end_tick\":%.17g",p.nativeStart+g.origin,p.nativeStart+g.origin+p.nativeLength);
+   fputc('}',f);
+  }
+  fputc(']',f);
+ }
+};
+}
+static void previewCreateMidiPart(FILE*f,unsigned long long id,const char*arg){using namespace midi_part_create;CreateTrace stats;Request r;if(!parse(arg,r)||r.pid!=GetCurrentProcessId()){controlError(f,"explicit_current_PID_root_track_path_ref_name_canonical_endpoints_overlap_policy_required");return;}if(collectNativeOrdinaryEditPending().any()){controlError(f,"resolve_pending_receipts_before_empty_Part_preview");return;}auto p=currentProjectOwned();if(!p||(uintptr_t)p!=r.root){if(p)p->release();controlError(f,"expected_active_root_mismatch");return;}auto before=std::make_unique<Snapshot>(),after=std::make_unique<Snapshot>();const char*error=nullptr;Held c;bool first=stats.take(p,*before);bool resolved=first&&resolve(r,c,*before,error);auto g=resolved?geometry(c,r.start,r.end):midi_part_create_core::Geometry{};bool second=stats.take(p,*after);bool matching=resolved&&g.available&&second&&sameSnapshot(*before,*after);
+ bool stable=matching&&stableRoot(c);
+ if(!stable){
+  const char*detail=nullptr;const char*stage=nullptr;uintptr_t changedPart=0;
+  if(!first){stage="capture_before";detail=before->error;}
+  else if(!resolved){stage="target_context";detail=error;}
+  else if(!g.available){stage="parent_mapping";detail=g.error;}
+  else if(!second){stage="capture_again";detail=after->error;}
+  else if(!matching)stage=changedBoundary(*before,*after,detail,&changedPart);
+  else stage="active_project";
+  fputs("\"conflict_stage\":",f);jsonString(f,stage);fputs(",\"conflict_detail\":",f);jsonString(f,detail);
+  if(changedPart)fprintf(f,",\"conflict_part_ref\":\"%llx\"",(unsigned long long)changedPart);
+  fputc(',',f);
+ }else{
+  size_t variations=0;
+  for(size_t i=0;i<before->music.size();++i){
+   const auto&a=before->music[i];const auto&b=after->music[i];
+   if(a.part==b.part&&!dynamicDescriptorMatch(*a.frame,*b.frame,false))++variations;
+  }
+  if(variations)fprintf(f,"\"unit_second_descriptor_variations\":%zu,",variations);
+ }
+ Placement overlaps;if(stable)overlaps.collect(*before,r,g);
+ const bool childrenKnown=overlaps.childrenKnown;
+ const bool ready=stable&&childrenKnown&&(r.allowOverlap||overlaps.hits.empty());
+ if(ready){plan.clear();plan.req=r;plan.geometry=g;plan.before=std::move(before);plan.project=p;p->addRef();plan.token=(id^(uint64_t)r.root^GetTickCount64())|1;plan.at=GetTickCount64();}stats.emit(f);fprintf(f,"\"ok\":%s,\"read_only\":true,\"plan_valid_for_ms\":300000,\"factory_called\":false,\"Submit_called\":false,\"two_complete_snapshots_stable\":%s,",ready?"true":"false",stable?"true":"false");if(g.available)emitGeometry(f,r,g);overlaps.emit(f,g);fputs(",\"plan_token\":",f);if(ready)fprintf(f,"\"%016llx\"",(unsigned long long)plan.token);else fputs("null",f);fputs(",\"error\":",f);jsonString(f,ready?nullptr:!first?before->error:!resolved?error:!g.available?g.error:!stable?"root_tree_music_history_changed":!childrenKnown?"target_track_child_not_a_complete_known_MIDI_Part":"requested_interval_overlaps_existing_Part_under_refuse_overlap_policy");fputc('}',f);p->release();}
 static bool midiPartCreateControlRequest(const char*a,unsigned&pid,uintptr_t&root,uint64_t&token,const char*key){unsigned long long x=0,t=0;int n=0;char format[120];snprintf(format,sizeof(format),"expected_pid=%%u:expected_root=%%llx:%s=%%llx%%n",key);if(!a||sscanf(a,format,&pid,&x,&t,&n)!=3||a[n]||!pid||!x||!t||pid!=GetCurrentProcessId())return false;char text[160];snprintf(text,sizeof(text),"expected_pid=%u:expected_root=%llx:%s=%016llx",pid,x,key,t);if(strcmp(a,text))return false;root=x;token=t;return true;}
 static void createMidiPart(FILE*f,unsigned long long id,const char*arg){using namespace midi_part_create;CreateTrace stats;unsigned pid=0;uintptr_t root=0;uint64_t token=0;if(!midiPartCreateControlRequest(arg,pid,root,token,"expected_plan")){stats.beforeFactory(f,"request");controlError(f,"explicit_PID_root_canonical_plan_token_required_zero_factory");return;}if(token!=plan.token||root!=plan.req.root){stats.beforeFactory(f,"plan_owner");controlError(f,"preview_token_or_owner_conflict_repreview_required_zero_factory");return;}if(!plan.before||GetTickCount64()-plan.at>300000){stats.beforeFactory(f,"plan_expired");controlError(f,"preview_expired_repreview_required_zero_factory_no_automatic_replay");return;}if(collectNativeOrdinaryEditPending().any()){stats.beforeFactory(f,"pending_receipt");controlError(f,"pending_receipt_blocks_Part_create");return;}const char*error=nullptr;Held c;auto before=std::make_unique<Snapshot>();auto project=currentProjectOwned();bool current=project&&project==plan.project&&(uintptr_t)project==root;if(project)project->release();
- const char*conflict=nullptr;const char*detail=nullptr;
+ bool grew=false;const char*conflict=nullptr;const char*detail=nullptr;
  if(!current)conflict="active_project";
  else if(!stats.take(plan.project,*before)){conflict="capture";detail=before->error;}
- else if(!sameSnapshot(*plan.before,*before))conflict=changedBoundary(*plan.before,*before);
+ else if((grew=!sameSnapshot(*plan.before,*before))&&
+         !compatibleRecordingGrowth(*plan.before,*before,plan.req,plan.geometry))conflict=changedBoundary(*plan.before,*before,detail);
  else if(!resolve(plan.req,c,*before,error)){conflict="target_context";detail=error;}
  if(conflict){
   stats.beforeFactory(f,conflict,detail);
   controlError(f,error?error:"preview_context_tree_music_history_conflict_no_factory");return;
  }
- auto g=geometry(c,plan.req.start,plan.req.end);auto expected=plan.geometry;if(!g.available||g.start!=expected.start||g.end!=expected.end||g.nativeStart!=expected.nativeStart||g.nativeEnd!=expected.nativeEnd||g.origin!=expected.origin){stats.beforeFactory(f,"parent_mapping");controlError(f,"parent_time_mapping_changed_repreview_no_factory");return;}auto h=(const unsigned char*)GetModuleHandleW(nullptr);BridgeUnknown*part=nullptr,*init=nullptr,*generic=nullptr,*partPrimary=nullptr,*ownContext=nullptr,*edit=nullptr;bool submitted=false,queued=false;auto releaseLocal=[&]{for(auto p:{edit,ownContext,partPrimary,generic,init,part})if(p)p->release();edit=ownContext=partPrimary=generic=init=part=nullptr;};auto fail=[&](const char*why){releaseLocal();bool unchanged=false;auto after=std::make_unique<Snapshot>();if(!submitted&&stats.take(c.project,*after)&&sameSnapshot(*before,*after))unchanged=true;if(unchanged)receipt.clear();else if(receipt.project&&!receipt.before&&before)receipt.before=std::move(before);else if(!receipt.project){receipt.project=c.project;c.project->addRef();receipt.root=root;receipt.serial=id;receipt.unknown=true;receipt.before=std::move(before);}stats.emit(f);fprintf(f,"\"ok\":false,\"factory_called\":true,\"Submit_called\":%s,\"known_precommit_project_unchanged\":%s,\"receipt_preserved\":%s,\"automatic_retry\":false,\"receipt_id\":\"%016llx\",\"error\":",submitted?"true":"false",unchanged?"true":"false",receipt.project?"true":"false",(unsigned long long)receipt.serial);jsonString(f,why);fputc('}',f);plan.clear();};using Lookup=Result(*)(void*,const unsigned char*,void**);using Init=Result(*)(void*,const wchar_t*,void*);using Setter=Result(*)(void*,void*,double,void*);using Get=double(*)(void*,void*);using Convert=double(*)(void*,void*,double);using Mode=Result(*)(void*,int);using Add=Result(*)(void*,void*,void*);using Submit=void(*)(void*,void*,const wchar_t*);
+ auto g=geometry(c,plan.req.start,plan.req.end);auto expected=plan.geometry;if(!g.available||g.linear!=expected.linear||g.start!=expected.start||g.end!=expected.end||g.nativeStart!=expected.nativeStart||g.nativeEnd!=expected.nativeEnd||g.origin!=expected.origin){stats.beforeFactory(f,"parent_mapping");controlError(f,"parent_time_mapping_changed_repreview_no_factory");return;}Placement now;if(grew)now.collect(*before,plan.req,g);
+ auto h=(const unsigned char*)GetModuleHandleW(nullptr);BridgeUnknown*part=nullptr,*init=nullptr,*generic=nullptr,*partPrimary=nullptr,*ownContext=nullptr,*edit=nullptr;bool submitted=false,queued=false;auto releaseLocal=[&]{for(auto p:{edit,ownContext,partPrimary,generic,init,part})if(p)p->release();edit=ownContext=partPrimary=generic=init=part=nullptr;};auto fail=[&](const char*why){releaseLocal();bool unchanged=false;auto after=std::make_unique<Snapshot>();if(!submitted&&stats.take(c.project,*after)&&sameSnapshot(*before,*after))unchanged=true;if(unchanged)receipt.clear();else if(receipt.project&&!receipt.before&&before)receipt.before=std::move(before);else if(!receipt.project){receipt.project=c.project;c.project->addRef();receipt.root=root;receipt.serial=id;receipt.unknown=true;receipt.before=std::move(before);}stats.emit(f);fprintf(f,"\"ok\":false,\"factory_called\":true,\"Submit_called\":%s,\"known_precommit_project_unchanged\":%s,\"receipt_preserved\":%s,\"automatic_retry\":false,\"receipt_id\":\"%016llx\",\"error\":",submitted?"true":"false",unchanged?"true":"false",receipt.project?"true":"false",(unsigned long long)receipt.serial);jsonString(f,why);fputc('}',f);plan.clear();};using Lookup=Result(*)(void*,const unsigned char*,void**);using Init=Result(*)(void*,const wchar_t*,void*);using Setter=Result(*)(void*,void*,double,void*);using Get=double(*)(void*,void*);using Convert=double(*)(void*,void*,double);using Mode=Result(*)(void*,int);using Add=Result(*)(void*,void*,void*);using Submit=void(*)(void*,void*,const wchar_t*);
  if(slot<Lookup>(liveBroker,3)(liveBroker,detachedPartFactoryID,(void**)&part)!=OK||!part){fail("detached_MIDI_Part_factory_unavailable");return;}if(part->query(detachedPartInitID,(void**)&init)!=OK||!init||slot<Init>(init,7)(init,plan.req.name.c_str(),c.primary)!=OK||part->query(genericEventID,(void**)&generic)!=OK||!generic){fail("formal_Part_initializer_or_generic_unavailable");return;}partPrimary=normalLeftPrimary(generic,h);if(!partPrimary||!midiPartConcreteRole(generic,h)||!emptyDetached(generic)){fail("detached_Part_concrete_name_or_zerochildren_unverified");return;}wchar_t observedName[256]{};if(!copiedEventName(generic,observedName)||plan.req.name!=observedName){fail("detached_name_readback_mismatch");return;}void*vt=nullptr,*startSetter=nullptr,*durationSetter=nullptr;if(!nativeDurationPlannerBinary(h)||!midiPartConcreteLayout(h)||!nativePointerAt(generic,0,&vt)||!nativePointerAt(vt,21*8,&startSetter)||startSetter!=h+0x31a8e30||!nativePointerAt(vt,23*8,&durationSetter)||durationSetter!=h+0x31a90d0){fail("original_Part_time_setter_profile_unverified");return;}
  if(((Setter)startSetter)(generic,c.context,g.start,nullptr)!=OK){fail("detached_start_setter_rejected");return;}double converted=((Convert)(h+0x3187c10))(c.pc,partPrimary,g.end-g.start);if(converted!=g.length){fail("position_anchored_duration_converter_disagrees_with_ramp_endpoints");return;}if(((Setter)durationSetter)(generic,c.context,g.end-g.start,nullptr)!=OK){fail("detached_duration_setter_rejected");return;}double storedStart=0,storedLength=0,offset=0;if(!normalLeftRawFields(generic,storedStart,storedLength,offset)||!midi_part_create_core::detachedExact(g,storedStart,storedLength,slot<Get>(generic,20)(generic,c.context),slot<Get>(generic,22)(generic,c.context),converted,emptyDetached(generic))){fail("detached_original_getter_native_endpoint_or_empty_readback_mismatch");return;}
  using Context=BridgeUnknown*(*)(void*,void*);ownContext=slot<Context>(c.context,3)(c.context,partPrimary);if(!ownContext){fail("new_Part_formal_own_context_unavailable");return;}auto ownProfile=probeMidiTimeContext(ownContext,h);std::tuple<uintptr_t,uintptr_t,uintptr_t>newData{};if(ownProfile.error){fail("new_empty_Part_formal_own_context_profile_unverified");return;}bool newDataObserved=partData(generic,newData);
@@ -137,7 +314,25 @@ static void createMidiPart(FILE*f,unsigned long long id,const char*arg){using na
  // detached-factory/timing effects and Add deferral against the fresh baseline.
  // Keep that single precommit comparison; no intermediate project edit is committed.
  if(!stableRoot(c)){fail("active_project_changed_before_private_Add");return;}if(slot<Lookup>(liveBroker,3)(liveBroker,editAggregateID,(void**)&edit)!=OK||!edit||slot<Mode>(edit,3)(edit,0)!=OK||!midiNoteTimeEditModeZero(edit,h)){fail("private_mode0_aggregate_unavailable");return;}
- receipt.clear();receipt.project=c.project;c.project->addRef();receipt.root=root;receipt.serial=id;receipt.created=(uintptr_t)generic;receipt.part=generic;generic->addRef();receipt.history=before->history;receipt.previous=before->undo;receipt.unknown=true;receipt.before=std::move(before);if(slot<Add>(edit,5)(edit,c.context,part)!=OK){before=std::move(receipt.before);fail("Part_Add_rejected_no_Submit");return;}part=nullptr;queued=true;auto defer=std::make_unique<Snapshot>();if(!stats.take(c.project,*defer)||!sameSnapshot(*receipt.before,*defer)||!stableRoot(c)){before=std::move(receipt.before);fail("Add_not_deferred_or_root_changed_no_Submit");return;}wchar_t label[160];swprintf_s(label,L"Codex empty MIDI Part %lu %llu",GetCurrentProcessId(),id);submitted=true;bridge_edit::submit(edit,c.project,label);++receipt.revision;receipt.entry=bridge_edit::top<Entry>(receipt.history);bool owned=receipt.entry&&receipt.entry!=receipt.previous&&supportedHistoryEntry(receipt.entry)&&ownedHistoryLabel(receipt.entry,label)&&partLengthHistoryEntryState(receipt.entry,1);if(owned){receipt.entryRef=partLengthRetainHistoryEntry(receipt.entry);receipt.applied=receipt.entryRef!=nullptr;receipt.unknown=!receipt.applied;}receipt.after=std::make_unique<Snapshot>();auto second=std::make_unique<Snapshot>();bool captured=stats.take(c.project,*receipt.after)&&stats.take(c.project,*second);bool stable=captured&&sameSnapshot(*receipt.after,*second)&&stableRoot(c)&&checkedProjectHistory(c.project,&error)==receipt.history&&bridge_edit::top<Entry>(receipt.history)==receipt.entry&&!bridge_edit::historyBusy(slot<Flag>(receipt.history,14)(receipt.history));receipt.afterStable=stable;bool oldObserved=captured&&oldProtected(*receipt.before,*receipt.after,receipt.created);int actualChildCount=-1;if(captured)for(auto&m:receipt.after->music)if(m.part==receipt.created)actualChildCount=m.frame->part.all.read.count;bool attachedEvaluated=receipt.applied&&stable&&oldObserved;bool attachedObserved=attachedEvaluated&&emptyAttached(*receipt.after,receipt.created,g,plan.req.track,plan.req.name);receipt.verified=attachedEvaluated&&attachedObserved;stats.emit(f);fprintf(f,"\"ok\":%s,\"Submit_called\":true,\"one_original_Add\":%s,\"native_history_owned\":%s,\"effect_verified\":%s,\"new_Part_ref\":\"%llx\",\"new_Part_child_count\":%s,\"old_known_music_Audio_tree_selection_preserved\":%s,\"receipt_id\":\"%016llx\",\"receipt_preserved\":true,\"automatic_retry\":false,",receipt.verified?"true":"false",queued?"true":"false",receipt.applied?"true":"false",receipt.verified?"true":"false",(unsigned long long)receipt.created,actualChildCount<0?"null":std::to_string(actualChildCount).c_str(),!captured?"null":oldObserved?"true":"false",(unsigned long long)receipt.serial);fprintf(f,"\"postcondition_diagnostics\":{\"before_tree_visited\":%u,\"after_tree_visited\":%s,\"old_protected_verified\":%s,\"empty_attached_evaluated\":%s,\"empty_attached_verified\":%s,\"expected_endpoint_frame\":{\"formal_start\":%.17g,\"formal_duration\":%.17g,\"stored_local_start\":%.17g,\"stored_length\":%.17g,\"mapped_end\":%.17g},\"actual_endpoint_frame\":",receipt.before->tree.visited,captured?std::to_string(receipt.after->tree.visited).c_str():"null",captured?(oldObserved?"true":"false"):"null",attachedEvaluated?"true":"false",attachedEvaluated?(attachedObserved?"true":"false"):"null",g.start,g.end-g.start,g.localStart,g.length,g.end);bool endpointEmitted=false;if(captured)for(auto&m:receipt.after->music)if(m.part==receipt.created){auto&af=*m.frame;fprintf(f,"{\"formal_start\":%.17g,\"formal_duration\":%.17g,\"stored_local_start\":%.17g,\"stored_length\":%.17g,\"mapped_end\":%.17g}",af.part.all.partStart,af.part.all.partDuration,af.part.nativeStart,af.part.nativeLength,af.end);endpointEmitted=true;break;}if(!endpointEmitted)fputs("null",f);fputs("},",f);emitGeometry(f,plan.req,g);fprintf(f,"\"new_detached_Data_observed\":%s,\"new_detached_Data_token\":\"%llx\",",newDataObserved?"true":"false",(unsigned long long)std::get<1>(newData));fputs("\"current_tree\":",f);if(captured)project_track_tree::emit(f,receipt.after->tree);else fputs("null",f);fputs(",\"error\":",f);jsonString(f,receipt.verified?nullptr:!owned?"submitted_history_ownership_unknown_no_replay":!stable?"after_frame_incomplete_or_changed_no_replay":"new_empty_Part_or_protected_content_unverified_no_replay");fputc('}',f);releaseLocal();plan.clear();}
+ const bool takeOpen=before->takeSelection;
+ if(takeOpen&&!bridge_edit::recordingWrite()){fail("take_changed_before_Add_no_Submit");return;}
+ receipt.clear();receipt.project=c.project;c.project->addRef();receipt.root=root;receipt.serial=id;receipt.created=(uintptr_t)generic;receipt.part=generic;generic->addRef();receipt.history=before->history;receipt.previous=before->undo;receipt.unknown=true;receipt.before=std::move(before);if(slot<Add>(edit,5)(edit,c.context,part)!=OK){before=std::move(receipt.before);fail("Part_Add_rejected_no_Submit");return;}part=nullptr;queued=true;auto defer=std::make_unique<Snapshot>();if(!stats.take(c.project,*defer)||!sameSnapshot(*receipt.before,*defer)||!stableRoot(c)){before=std::move(receipt.before);fail("Add_not_deferred_or_root_changed_no_Submit");return;}wchar_t label[160];swprintf_s(label,L"Codex empty MIDI Part %lu %llu",GetCurrentProcessId(),id);submitted=true;bridge_edit::submit(edit,c.project,label);++receipt.revision;
+ // A take has no entry of our own. Never follow its top or publish an undo receipt.
+ receipt.entry=takeOpen?nullptr:bridge_edit::top<Entry>(receipt.history);bool owned=receipt.entry&&receipt.entry!=receipt.previous&&supportedHistoryEntry(receipt.entry)&&ownedHistoryLabel(receipt.entry,label)&&partLengthHistoryEntryState(receipt.entry,1);if(owned){receipt.entryRef=partLengthRetainHistoryEntry(receipt.entry);receipt.applied=receipt.entryRef!=nullptr;receipt.unknown=!receipt.applied;}receipt.after=std::make_unique<Snapshot>();auto second=std::make_unique<Snapshot>();bool captured=stats.take(c.project,*receipt.after)&&stats.take(c.project,*second);bool stable=captured&&sameSnapshot(*receipt.after,*second)&&stableRoot(c)&&checkedProjectHistory(c.project,&error)==receipt.history&&
+     (takeOpen?(receipt.after->takeSelection&&receipt.after->history==receipt.history&&bridge_edit::recordingWrite()&&slot<Flag>(receipt.history,14)(receipt.history))
+              :(bridge_edit::top<Entry>(receipt.history)==receipt.entry&&!bridge_edit::historyBusy(slot<Flag>(receipt.history,14)(receipt.history))));
+ const bool takeUnchanged=takeOpen&&stable&&sameSnapshot(*receipt.before,*receipt.after);
+ receipt.afterStable=stable;bool oldObserved=captured&&oldProtected(*receipt.before,*receipt.after,receipt.created);int actualChildCount=-1;if(captured)for(auto&m:receipt.after->music)if(m.part==receipt.created)actualChildCount=m.frame->part.all.read.count;bool attachedEvaluated=(takeOpen||receipt.applied)&&stable&&oldObserved;bool attachedObserved=attachedEvaluated&&emptyAttached(*receipt.after,receipt.created,g,plan.req.track,plan.req.name);receipt.verified=attachedEvaluated&&attachedObserved;stats.emit(f);fprintf(f,"\"ok\":%s,\"Submit_called\":true,\"one_original_Add\":%s,\"native_history_owned\":%s,\"effect_verified\":%s,\"new_Part_ref\":\"%llx\",\"new_Part_child_count\":%s,\"old_known_music_Audio_tree_selection_preserved\":%s,\"%s\":\"%016llx\",\"receipt_preserved\":%s,\"automatic_retry\":false,",receipt.verified?"true":"false",queued?"true":"false",receipt.applied?"true":"false",receipt.verified?"true":"false",(unsigned long long)receipt.created,actualChildCount<0?"null":std::to_string(actualChildCount).c_str(),!captured?"null":oldObserved?"true":"false",takeOpen?"take_request_id":"receipt_id",(unsigned long long)receipt.serial,takeOpen?"false":"true");fprintf(f,"\"postcondition_diagnostics\":{\"before_tree_visited\":%u,\"after_tree_visited\":%s,\"old_protected_verified\":%s,\"empty_attached_evaluated\":%s,\"empty_attached_verified\":%s,\"expected_endpoint_frame\":{\"formal_start\":%.17g,\"formal_duration\":%.17g,\"stored_local_start\":%.17g,\"stored_length\":%.17g,\"mapped_end\":%.17g},\"actual_endpoint_frame\":",receipt.before->tree.visited,captured?std::to_string(receipt.after->tree.visited).c_str():"null",captured?(oldObserved?"true":"false"):"null",attachedEvaluated?"true":"false",attachedEvaluated?(attachedObserved?"true":"false"):"null",g.start,g.end-g.start,g.localStart,g.length,g.end);bool endpointEmitted=false;if(captured)for(auto&m:receipt.after->music)if(m.part==receipt.created){auto&af=*m.frame;fprintf(f,"{\"formal_start\":%.17g,\"formal_duration\":%.17g,\"stored_local_start\":%.17g,\"stored_length\":%.17g,\"mapped_end\":%.17g}",af.part.all.partStart,af.part.all.partDuration,af.part.nativeStart,af.part.nativeLength,af.end);endpointEmitted=true;break;}if(!endpointEmitted)fputs("null",f);fputs("},",f);emitGeometry(f,plan.req,g);fprintf(f,"\"new_detached_Data_observed\":%s,\"new_detached_Data_token\":\"%llx\",",newDataObserved?"true":"false",(unsigned long long)std::get<1>(newData));fputs("\"current_tree\":",f);if(captured)project_track_tree::emit(f,receipt.after->tree);else fputs("null",f);
+ if(grew&&receipt.verified&&receipt.before){
+  fputc(',',f);now.emit(f,g);
+ }
+ if(takeOpen){
+  fprintf(f,",\"take_history_group_verified\":%s",stable?"true":"false");
+  bridge_edit::takeReplyFields(f,receipt.verified,takeUnchanged,true,false);
+  if(stableRoot(c))receipt.clear();else receipt.abandonNoRelease();
+ }else{
+ fputs(",\"error\":",f);jsonString(f,receipt.verified?nullptr:!owned?"submitted_history_ownership_unknown_no_replay":!stable?"after_frame_incomplete_or_changed_no_replay":"new_empty_Part_or_protected_content_unverified_no_replay");}
+ fputc('}',f);releaseLocal();plan.clear();}
 
 // All callers below are before history dispatch or receipt modification.
 static void midiPartCreateControlRefused(FILE*f,const char*why){fputs("\"write_attempted\":false,\"mutation_submitted\":false,\"receipt_modified\":false,\"history_command_called\":false,",f);controlError(f,why);}

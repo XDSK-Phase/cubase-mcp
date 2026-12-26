@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include "mixer-send-count.hpp"
 
 namespace mixer_field_cas {
 
@@ -87,7 +88,7 @@ inline bool parse(const char* op, Request& r) {
     for (const auto& field : fields) {
         if (!strcmp(field.name, r.field)) { r.definition = &field; break; }
     }
-    if (!r.definition || (r.definition->send ? r.slot < 0 || r.slot > 7 : r.slot != 0)) return false;
+    if (!r.definition || (r.definition->send ? r.slot < 0 || r.slot >= bridgeSendSlotBound() : r.slot != 0)) return false;
     const char* edit = body + used;
     if (r.inspect) return !*edit;
     used = 0;
@@ -126,7 +127,9 @@ inline bool isAutomationWrite(const Request& r) {
 }
 
 inline bool automationGuard(const Request& r, float write, float read, bool after) {
-    if (!isAutomationWrite(r)) return write == 0.0f;
+    // A normal mixer gesture does not turn off the user's W button. While W is
+    // enabled Cubase decides whether the gesture writes automation.
+    if (!isAutomationWrite(r)) return true;
     return write == (after ? r.value : r.expected) &&
            read == (after && r.value == 1.0f ? 1.0f : static_cast<float>(r.expectedRead));
 }

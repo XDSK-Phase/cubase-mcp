@@ -197,8 +197,9 @@ static void emit(FILE* f, const Receipt* r, const char* error, bool ok, bool und
     fputs(",\"dest_audio_path\":", f);
     emitRenameWideJson(f, r && !r->destination.empty() ? r->destination.c_str() : nullptr);
     fputs(",\"sample_rate\":", f);
-    if (r && r->poolConfirmed) fprintf(f, "%u,\"bit_depth\":%u,\"source_channels\":%u",
-        r->wave.sample_rate, unsigned(r->wave.bits), unsigned(r->wave.channels));
+    if (r && r->poolConfirmed) fprintf(f, "%u,\"bit_depth\":%u,\"source_channels\":%u,\"source_sample_format\":\"%s\"",
+        r->wave.sample_rate, unsigned(r->wave.bits), unsigned(r->wave.channels),
+        r->wave.format == 3 ? "float" : "pcm");
     else fputs("null,\"bit_depth\":null,\"source_channels\":null", f);
     fputs(",\"event_ref\":", f);
     if (r && r->verified && r->event) {
@@ -233,8 +234,8 @@ static void import(FILE* f, uint64_t id, const char* wire) {
         fail("literal_local_absolute_WAV_source_required"); return;
     }
     Input source;
-    if (!source.open(sourcePath)) { fail("complete_nonreparse_local_RIFF_PCM16_or_PCM24_WAV_required"); return; }
-    if (source.wave.channels > 2) { fail("mono_or_stereo_PCM_source_required_for_this_profile"); return; }
+    if (!source.open(sourcePath)) { fail("complete_nonreparse_local_RIFF_PCM16_24_32_or_IEEE32_64_WAV_required"); return; }
+    if (source.wave.channels > 2) { fail("mono_or_stereo_source_required_for_this_profile"); return; }
     Host host;
     if (!host.init(op) || host.otherPending()) { fail("qualified_idle_active_project_history_required"); return; }
     Receipt plan;
@@ -254,6 +255,7 @@ static void import(FILE* f, uint64_t id, const char* wire) {
         fail("qualified_project_Pool_and_unity_pull_project_setup_required"); return;
     }
     if (source.wave.sample_rate != plan.pool.rate) {
+        fprintf(f, "\"project_sample_rate\":%u,", unsigned(plan.pool.rate));
         fail("WAV_sample_rate_differs_from_active_project_and_conversion_not_supported"); return;
     }
     ticket3_audio_owner::Target target;
@@ -338,7 +340,7 @@ static void import(FILE* f, uint64_t id, const char* wire) {
         }
     } else {
         receipt.poolAttempted = true;
-        if (!pool_native::attach(host.runtime.image, plan.pool, *media, plan.clip)) {
+        if (!pool_native::attach(host.runtime.image, plan.pool, *media, detached)) {
             fail("native_Pool_attachment_or_independent_readback_unverified_no_timeline_submit"); return;
         }
         receipt.poolCreated = true;
@@ -494,4 +496,3 @@ static void run(FILE* f, uint64_t id, const char* wire, Action action) try {
         "WAV_import_or_readback_size_not_representable", false);
 }
 }
-

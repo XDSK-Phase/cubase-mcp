@@ -165,11 +165,14 @@ static void emitScope(FILE*f,const project_track_tree::Frame&t,const std::vector
 static void* historyTop(BridgeUnknown*p,int slotIndex){const char*why=nullptr;void*h=p?checkedProjectHistory(p,&why):nullptr;if(!h)return nullptr;using Entry=void*(*)(void*);return slot<Entry>(h,slotIndex)(h);}
 }
 
+namespace bridge_history_detail { static void fields(FILE*, const char*, void*); }
 static void inspectProjectHistoryTops(FILE*f){
  auto p=currentProjectOwned();if(!p){controlError(f,"no_current_project");return;}
  const char*why=nullptr;void*h=checkedProjectHistory(p,&why);if(!h){p->release();controlError(f,why);return;}
  using Entry=void*(*)(void*);using Flag=bool(*)(void*);
  void*undo=bridge_edit::top<Entry>(h);void*redo=bridge_edit::redo<Entry>(h);bool busy=bridge_edit::historyBusy(slot<Flag>(h,14)(h));
+ bridge_history_detail::fields(f,"undo",undo);
+ bridge_history_detail::fields(f,"redo",redo);
  fprintf(f,"\"ok\":true,\"read_only\":true,\"root\":\"%llx\",\"undo_entry\":\"%llx\",\"redo_entry\":\"%llx\",\"inhibited_or_active_group\":%s,\"undo_state\":%d,\"redo_state\":%d}",
   (unsigned long long)(uintptr_t)p,(unsigned long long)(uintptr_t)undo,(unsigned long long)(uintptr_t)redo,busy?"true":"false",
   undo?(partLengthHistoryEntryState(undo,1)?1:partLengthHistoryEntryState(undo,2)?2:0):-1,redo?(partLengthHistoryEntryState(redo,2)?2:partLengthHistoryEntryState(redo,1)?1:0):-1);
@@ -224,6 +227,10 @@ static void previewOrRemoveTracksAny(FILE*f,unsigned long long requestId,const c
  auto releasePins=[&]{for(auto*p:pins)p->release();pins.clear();if(historyPin)historyPin->release();if(previousPin)previousPin->release();historyPin=previousPin=nullptr;};
  void*undoBefore=c.before.undo;void*redoBefore=c.before.redo;
  // 3. Exact selection, verified on a fresh complete snapshot.
+ // Selection here exists only to drive the stock Remove Selected Tracks action.
+ // Do not replace a newer user choice if the host handled input inside the command.
+ LASTINPUTINFO inputAtStart{sizeof(LASTINPUTINFO)};
+ const bool inputKnown=!!GetLastInputInfo(&inputAtStart);
  bool selectionCalled=true;track_selection::replaceOriginal(c,req.selected);
  auto sel=std::make_unique<track_folder::Snapshot>();
  bool selCaptured=c.active()&&captureRemoval(c.project,c.b,*sel);
@@ -270,6 +277,32 @@ static void previewOrRemoveTracksAny(FILE*f,unsigned long long requestId,const c
  const char*e2=nullptr;
  bool history=undoAfter&&undoAfter!=undoBefore&&!redoAfter&&checkedProjectHistory(c.project,&e2)==c.before.history&&partLengthHistoryEntryState(undoAfter,1)&&(!captured||(after->history==c.before.history&&after->undo==undoAfter));
  bool verified=sent.result>0&&ops.tag.success()&&structural&&survivors&&content&&links&&history;
+ // An unselected target should not consume an unrelated selection. Use
+ // the already captured survivor rows, on this same UI-thread turn, and
+ // re-bind only the selection owner. No edit, focus change, or history step.
+ // When no selected track survived, leave Cubase's own follower in place.
+ bool requestedRestore=false;
+ auto observed=captured?selectedTracks(after->tree):std::vector<uintptr_t>{};
+ auto keep=beforeSelected;
+ keep.erase(std::remove_if(keep.begin(),keep.end(),[&](uintptr_t t){return has(gone,t);}),keep.end());
+ if(verified&&!keep.empty()&&keep!=observed&&inputKnown&&c.active()&&
+    track_selection::targets(after->tree,observed,keep)){
+  auto restore=std::make_unique<track_folder::Context>();
+  restore->req=c.req;restore->req.selected=keep;restore->requiredRows=keep;
+  restore->project=currentProjectOwned();restore->b=c.b;restore->explicitSelectionOnly=true;
+  std::swap(restore->before.tree,after->tree);
+  LASTINPUTINFO inputNow{sizeof(LASTINPUTINFO)};
+  if(restore->project==c.project&&restore->bind()&&restore->owner==c.owner&&
+     restore->combined==c.combined&&restore->active()&&
+     historyTop(c.project,7)==undoAfter&&!historyTop(c.project,8)&&
+     GetLastInputInfo(&inputNow)&&inputNow.dwTime==inputAtStart.dwTime){
+   track_selection::replaceOriginal(*restore,keep);
+   requestedRestore=true;
+  }
+  std::swap(restore->before.tree,after->tree);
+ }
+ fprintf(f,"\"surviving_selection_restore_called\":%s,",requestedRestore?"true":"false");
+ fputs("\"surviving_selection_refs\":",f);emitRefs(f,keep);fputc(',',f);
  fprintf(f,"\"ok\":%s,\"Interpret_called\":true,\"CanInterpret_raw\":%d,\"Interpret_raw\":%d,\"single_native_action\":true,\"selection_setter_called\":%s,\"exact_target_selection_verified\":true,\"effect_verified\":%s,"
            "\"structural_removal_verified\":%s,\"survivor_tree_exact\":%s,\"survivor_music_audio_mutes_exact\":%s,\"survivor_Folder_links_exact\":%s,\"one_new_history_top_state1\":%s,"
            "\"undo_entry_before\":\"%llx\",\"redo_entry_before\":\"%llx\",\"undo_entry_after\":\"%llx\",\"redo_entry_after\":\"%llx\",\"receipt_id\":\"0\",\"pending_receipt\":false,\"content_policy\":\"%s\",\"removed_refs\":",
@@ -277,7 +310,9 @@ static void previewOrRemoveTracksAny(FILE*f,unsigned long long requestId,const c
          (unsigned long long)(uintptr_t)undoBefore,(unsigned long long)(uintptr_t)redoBefore,(unsigned long long)(uintptr_t)undoAfter,(unsigned long long)(uintptr_t)redoAfter,policyName(req));
  emitRefs(f,removed);fputs(",\"removal_scope\":",f);emitScope(f,c.before.tree,removed,c.b);fputs(",\"vanished_container_refs\":",f);emitRefs(f,vanished);
  fputs(",\"ancestor_Folder_summaries_relaxed\":",f);emitRefs(f,relaxedLinks);
- fputs(",\"after_selected_track_refs\":",f);if(captured)emitRefs(f,selectedTracks(after->tree));else fputs("null",f);
+ fputs(",\"native_follow_selection_refs\":",f);if(captured)emitRefs(f,observed);else fputs("null",f);
+ // If restored, the independent client read supplies the actual selection.
+ fputs(",\"after_selected_track_refs\":",f);if(captured&&!requestedRestore)emitRefs(f,observed);else fputs("null",f);
  fputs(",\"native_confirmation\":",f);track_remove_action_tag_native::emit(f,ops.tag.result);
  fprintf(f,",\"non_generic_children_before\":%u,\"non_generic_children_after\":%d",c.before.tree.nonGeneric,captured?(int)after->tree.nonGeneric:-1);
  fputs(",\"after_frame_error\":",f);jsonString(f,captured?nullptr:(after->error?after->error:"after_snapshot_unavailable"));

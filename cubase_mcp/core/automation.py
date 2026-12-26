@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
+from functools import wraps
 from hashlib import sha256
 from itertools import batched
 import json
@@ -17,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from . import transaction as _txn
 from .mailbox import BridgeError, MailboxSession
+from .prewrite_refusals import PreWriteRefusal, attests_not_submitted, is_prewrite_refusal
 from .music import MusicalPosition, Position, ProjectPosition, ProjectSeconds, ScoreGrid, Tick, resolve_tick
 from .project_time import map_automation_seconds, map_project_ticks
 from .plugins import _channel_address, _parameter_address, _parameter_page, _plugin_address
@@ -142,6 +144,8 @@ class _Point:
             "linear_gain": self.linear_gain, "native_float_value": self.native,
             "shape_kind": self.shape, "shape_parameters": self.xyw,
         }
+        result["point_id"] = self.id
+        result["editable"] = self.property_store == "0"
         if self.project_tick is not None:
             result["project_tick"] = self.project_tick
         if self.curve_shape is not None:
@@ -172,8 +176,7 @@ class _Lane:
 
     @property
     def editable(self) -> bool:
-        return (self.seconds_key is not None and self.converter_ready
-                and all(point.property_store == "0" for point in self.points))
+        return self.seconds_key is not None and self.converter_ready
 
     def public(self) -> AutomationLane:
         qualified = self.seconds_key is not None
@@ -184,6 +187,29 @@ class _Lane:
     def policy_matches(self, other: _Lane) -> bool:
         return (self.lane_id, self.formal_project, self.owner, self.seconds_key, self.native_key, self.converter_ready) == (
             other.lane_id, other.formal_project, other.owner, other.seconds_key, other.native_key, other.converter_ready)
+
+
+class AutomationRevisionChanged(BridgeError):
+    """Only before a first write. Partial edits report their own submitted batches."""
+
+    def __init__(self, revision: str | None, *, frame: str | None = None):
+        self.current = {"revision": revision, **({"frame": frame} if frame else {})}
+        super().__init__(f"The automation lane changed. Read the lane again before editing. Current revision: {revision or frame or 'unavailable'}.")
+
+
+def report_revision_conflict(edit):
+    @wraps(edit)
+    def checked(*args, **kwargs):
+        try:
+            if kwargs.get("expected_revision") is not None:
+                from .batch_scope import fresh_reads
+                with fresh_reads():
+                    return edit(*args, **kwargs)
+            return edit(*args, **kwargs)
+        except AutomationRevisionChanged as exc:
+            return {"status": "incomplete", "outcome": "not_submitted", "error": str(exc),
+                    "operation_count": 0, "undo_steps": 0, **exc.current}
+    return checked
 
 
 def _number(value: object) -> float | None:
@@ -417,7 +443,12 @@ def _submit(session: MailboxSession, project: Project, command: str, result: _Ed
     if settled:
         result.update(outcome="unknown" if _txn.outcome_unknown(reply) else "not_submitted", error=settled)
         return None
-    receipt = _receipt(reply, project)
+    # Keep all family-specific frame/point checks below. A recording receipt
+    # must never enter _PRE_RETAINED, including on an unknown effect.
+    take = _txn.settle_take(reply, result, defer_success=True)
+    if take in ("unknown", "not_applied"):
+        return None
+    receipt = None if take else _receipt(reply, project)
     result["receipt_id"] = str(receipt) if receipt is not None else None
     if receipt is not None and pre is not None:
         _PRE_RETAINED[(project.pid, receipt)] = pre
@@ -446,8 +477,19 @@ def _retain(session: MailboxSession, project: Project, receipt: int, result: _Ed
             and reply.get("next_edit_allowed") is True)
 
 
-def _restore(session: MailboxSession, project: Project, native: str, receipt: int,
+def _finish_write(session: MailboxSession, project: Project, reply: dict, receipt: int | None,
+                  result: _EditOutcome) -> bool:
+    if _txn.take_applied(reply):
+        result.update(recording_note=_txn.TAKE_NOTE, undo_steps=0)
+        return True
+    return receipt is not None and _retain(session, project, receipt, result)
+
+
+def _restore(session: MailboxSession, project: Project, native: str, receipt: int | None,
              lane: _Lane, before: tuple[_Point, ...], result: AutomationEditResult) -> None:
+    if receipt is None:
+        result.update(error="The Volume frame changed during recording. Nothing was undone.", result_unknown=True)
+        return
     result["error"] = "The Volume edit did not match the original point frame. Restoration is unconfirmed."
     if _txn.retained(_PRE_RETAINED.get((project.pid, receipt))):
         _PRE_RETAINED.pop((project.pid, receipt), None)
@@ -558,9 +600,13 @@ def edit_automation_point(session: MailboxSession, project: Project, channel_id:
     native = _channel_address(project, channel_id)[0]
     lane = _read_lane(session, project, channel_id, native)
     target = next((point for point in lane.points if point.id == edit.id), None)
-    if lane.revision != edit.expected_revision or target is None:
+    if lane.revision != edit.expected_revision:
+        raise AutomationRevisionChanged(lane.revision)
+    if target is None:
         raise BridgeError("The Volume lane or point changed. Read the lane again before editing.")
     key = lane.seconds_key
+    if target.property_store != "0":
+        raise BridgeError(f"Point {edit.id} carries extra attributes. Other points can be edited independently.")
     if key is None or not lane.editable:
         raise BridgeError("Cubase could not verify an editable project time context for this Volume lane.")
     tick, seconds = None, target.time
@@ -637,7 +683,7 @@ def edit_automation_point(session: MailboxSession, project: Project, channel_id:
     point = next(point for point in observed.points if point.id == edit.id)
     result.update(point=point.public(True), revision=observed.revision,
                   exact_requested_seconds=point.time == seconds if edit.position is not None else None)
-    if _retain(session, project, receipt, result):
+    if _finish_write(session, project, reply, receipt, result):
         result.update(status="applied", outcome="applied")
     else:
         result.update(outcome="applied_pending", error="Cubase applied the Volume edit. Finalizing its entry is unconfirmed.")
@@ -645,9 +691,10 @@ def edit_automation_point(session: MailboxSession, project: Project, channel_id:
 
 
 def _verified_write(reply: dict, key: str, receipt: int | None) -> bool:
-    flags = ("ok", "submitted", "precommit_unchanged", "history_ownership", "effect_verified",
+    flags = ("ok", "submitted", "precommit_unchanged", "effect_verified",
              "independent_fresh_readback", "single_existing_lane_only", "point_order_compared")
-    return (receipt is not None and all(reply.get(flag) is True for flag in flags)
+    ownership = receipt is not None and reply.get("history_ownership") is True
+    return ((ownership or _txn.take_applied(reply)) and all(reply.get(flag) is True for flag in flags)
             and type(reply.get("submit_count")) is int and reply["submit_count"] == 1
             and type(reply.get("queued_edits")) is int and reply["queued_edits"] == 1
             and reply.get("project_seconds_context_key") == key and reply.get("time_unit") == _TIME_UNIT)
@@ -660,6 +707,7 @@ _PLUGIN_EDIT = "edit_plugin_automation_points"
 _PLUGIN_CURVE = "edit_plugin_automation_curve"
 _PLUGIN_TIME_UNIT = "project_seconds"
 _PLUGIN_VALUE_UNIT = "SDK_normalized"
+_PLUGIN_PLAY_UNIT = "play_normalized"
 _PLUGIN_VALUE_DOMAIN = "continuous_parameter_float_0_32767"
 # Build 53 (d53 FIX-RESPONSE, stepped add-on): a switch/choice parameter's lane stores its native value in the measured
 # range native_min..native_max; a SDK_normalized wire value n is written as step k = min(N, floor(n*(N+1))) and read
@@ -769,6 +817,7 @@ class _PluginLane:
     owner: str | None = None
     collection: str | None = None
     codec: PluginCodec = None
+    write_unit: str = _PLUGIN_VALUE_UNIT
 
     @property
     def id(self) -> str:
@@ -776,11 +825,21 @@ class _PluginLane:
 
     @property
     def revision(self) -> str:
-        return sha256(f"{self.id}:{self.descriptor}:{self.frame}".encode("ascii")).hexdigest()
+        # R11's frame includes live knob values. Keep it on the wire, never in the point revision.
+        key = (self.id, self.owner, self.collection, self.descriptor, self.codec,
+               [point.stored_payload() for point in self.points])
+        return sha256(json.dumps(key, separators=(",", ":")).encode("ascii")).hexdigest()
+
+    def check_revision(self, expected: str | None) -> None:
+        if expected is None or expected == self.revision:
+            return
+        # A D156 token is still usable if the entire original native frame matches.
+        if expected != sha256(f"{self.id}:{self.descriptor}:{self.frame}".encode("ascii")).hexdigest():
+            raise AutomationRevisionChanged(self.revision)
 
     @property
     def editable(self) -> bool:
-        return all(point.property_store == "0" for point in self.points)
+        return True  # Individual target rows are checked separately.
 
 
 def _plugin_scope(project: Project, plugin_id: str, parameter_id: int) -> _PluginScope:
@@ -862,11 +921,18 @@ def _lane_codec(reply: dict, project: object) -> tuple[bool, PluginCodec]:
     return False, None
 
 
-def _read_plugin_lane(session: MailboxSession, scope: _PluginScope) -> _PluginLane:
+def _read_plugin_lane(session: MailboxSession, scope: _PluginScope, *, read_only: bool = False) -> _PluginLane:
     from .batch_scope import fresh_reads
+    # A qualified preview already binds both instance identities, parameter,
+    # owner and collection below. Only a pure read may rely on that witness.
+    use_preview = read_only and scope.project.supports(_PLUGIN_CURVE)
     with fresh_reads():
-        scope.verify_instance(session)
+        if not use_preview:
+            scope.verify_instance(session)
         reply = session.call(f"{_PLUGIN_READ}:{scope.wire}")
+        if use_preview and reply.get("ok") is not True:
+            # Distinguish a replaced controller from a missing lane.
+            scope.verify_instance(session)
     ref, descriptor, frame = (reply.get(key) for key in ("lane_generic", "descriptor_canonical", "expected_frame"))
     domain_ok, codec = _lane_codec(reply, scope.project)
     points = _plugin_rows(reply.get("points"), codec)
@@ -895,12 +961,18 @@ def _read_plugin_lane(session: MailboxSession, scope: _PluginScope) -> _PluginLa
                               request_id=reply.get("id"))
     if not inline_verified:
         scope.verify_instance(session)
-    return _PluginLane(scope, ref, descriptor, frame, points, owner, collection, codec)
+    # Only an explicit capability on this exact lane opts in. Older clients keep SDK_normalized.
+    unit = (_PLUGIN_PLAY_UNIT if codec is None and reply.get("write_value_unit") == _PLUGIN_PLAY_UNIT
+            and reply.get("native_value_domain") == _PLUGIN_VALUE_DOMAIN
+            and reply.get("native_min") == 0 and reply.get("native_max") == 32767 else _PLUGIN_VALUE_UNIT)
+    return _PluginLane(scope, ref, descriptor, frame, points, owner, collection, codec, unit)
 
 
 def _public_plugin_point(point: _Point) -> PluginAutomationPoint:
     result: PluginAutomationPoint = {"id": point.id, "project_seconds": point.time, "normalized": point.linear_gain,
                                      "shape_kind": point.shape, "shape_parameters": point.xyw}
+    result["point_id"] = point.id
+    result["editable"] = point.property_store == "0"
     if point.project_tick is not None:
         result["project_tick"] = point.project_tick
     if point.curve_shape is not None:
@@ -915,9 +987,10 @@ def _public_plugin_point(point: _Point) -> PluginAutomationPoint:
 
 
 def read_plugin_automation_points(session: MailboxSession, project: Project, plugin_id: str,
-                                  parameter_id: int) -> PluginAutomationLane:
+                                  parameter_id: int, *, expected_revision: str | None = None) -> PluginAutomationLane:
     """Read points from a qualified existing continuous plugin automation lane."""
-    lane = _read_plugin_lane(session, _plugin_scope(project, plugin_id, parameter_id))
+    lane = _read_plugin_lane(session, _plugin_scope(project, plugin_id, parameter_id), read_only=True)
+    lane.check_revision(expected_revision)
     result: PluginAutomationLane = {
         "plugin_id": plugin_id, "parameter_id": parameter_id, "lane_id": lane.id, "revision": lane.revision,
         "editable": lane.editable, "time_unit": _PLUGIN_TIME_UNIT, "value_unit": _PLUGIN_VALUE_UNIT,
@@ -1058,11 +1131,19 @@ def read_plugin_automation_lanes(session: MailboxSession, project: Project, plug
 _ENSURE_PLUGIN_LANE = "ensure_plugin_parameter_automation_lane"
 
 
+LANE_TAKE_NOTE = ("Cubase confirmed the empty automation lane during recording. No separate undo or "
+                  "removal receipt. Undoing points does not prove removal of the lane.")
+
+
 class EnsurePluginAutomationLaneResult(TypedDict):
     plugin_id: str
     parameter_id: int
     status: Literal["created", "already_present", "incomplete"]
-    outcome: Literal["created", "already_present", "not_submitted", "unknown"]
+    outcome: Literal["created", "already_present", "not_submitted", "not_applied", "unknown"]
+    recording_note: NotRequired[str]
+    result_unknown: NotRequired[bool]
+    automatic_retry_allowed: NotRequired[bool]
+    undo_steps: NotRequired[int]
     lane_id: str | None
     revision: str | None
     editable: bool | None
@@ -1077,7 +1158,15 @@ def _created_lane_reference(reply: dict, scope: _PluginScope) -> str | None:
     native_key = reply.get("actual_native_key")
     flags = ("changed", "create_called", "mutation_submitted", "typed_empty_lane_verified",
              "same_owner_key_lookup_verified", "all_controller_parameters_unchanged", "channel_controls_unchanged",
-             "project_instance_unchanged", "native_history_unchanged")
+             "project_instance_unchanged")
+    # A take has no independent History top. Require the same open group
+    # in addition to all of the normal typed-lane and instance evidence.
+    if _txn.take_reply(reply):
+        if not (_txn.take_applied(reply) and reply.get("effect_verified") is True
+                and reply.get("take_history_group_verified") is True):
+            return None
+    elif reply.get("native_history_unchanged") is not True:
+        return None
     if (not all(reply.get(flag) is True for flag in flags)
             or reply.get("read_only") is not False or reply.get("existing_lane_present_before") is not False
             or reply.get("load_receipt_used") is not False or reply.get("native_Undo_claimed") is not False
@@ -1133,6 +1222,11 @@ def ensure_plugin_automation_lane(session: MailboxSession, project: Project, plu
         return result
 
     result["request_id"] = str(reply["id"])
+    take = _txn.take_reply(reply)
+    if take:
+        result.update(automatic_retry_allowed=False, undo_steps=0, result_unknown=True)
+        if _txn.settle_take(reply, result, submitted="mutation_submitted", defer_success=True) != "applied":
+            return result
     if reply.get("ok") is not True:
         if reply.get("create_called") is False and reply.get("mutation_submitted") is False:
             result["outcome"] = "not_submitted"
@@ -1148,7 +1242,7 @@ def ensure_plugin_automation_lane(session: MailboxSession, project: Project, plu
     already_present = (reply.get("read_only") is True and reply.get("existing_lane_present") is True
                        and reply.get("changed") is False and reply.get("create_called") is False
                        and reply.get("mutation_submitted") is False and reply.get("typed_lane_role_verified") is True)
-    if created_ref is None and not already_present:
+    if created_ref is None and (take or not already_present):
         result["error"] = "Cubase did not verify creation or an existing exact automation lane."
         return result
     if created_ref is not None:
@@ -1160,6 +1254,8 @@ def ensure_plugin_automation_lane(session: MailboxSession, project: Project, plu
             raise BridgeError("The new automation lane did not match the recorded empty lane.")
     except (BridgeError, OSError) as error:
         if "range_not_observed" in str(error) and (created_ref is not None or already_present):
+            if take:
+                result.update(recording_note=LANE_TAKE_NOTE, result_unknown=False)
             # Live d33 C9: build 32 creates/finds the lane of a stepped (switch/choice) parameter; Cubase's verified
             # point reader takes only continuous values, so the lane exists but its points cannot be read or written here.
             outcome = "created" if created_ref is not None else "already_present"
@@ -1171,6 +1267,8 @@ def ensure_plugin_automation_lane(session: MailboxSession, project: Project, plu
         return result
 
     outcome = "created" if created_ref is not None else "already_present"
+    if take:
+        result.update(recording_note=LANE_TAKE_NOTE, result_unknown=False)
     result.update(status=outcome, outcome=outcome, lane_id=observed.id, revision=observed.revision,
                   editable=observed.editable, point_count=len(observed.points))
     return result
@@ -1200,15 +1298,18 @@ def _continuous_target(reply: dict, codec: PluginCodec = None) -> bool:
     return reply.get("continuous_only") is False and type(reply.get("step_count")) is int and reply["step_count"] == want
 
 
-def _verified_plugin_write(reply: dict, receipt: int | None, count: int = 1, *, codec: PluginCodec = None) -> bool:
-    flags = ("ok", "submitted", "precommit_unchanged", "history_ownership", "effect_verified",
-             "independent_fresh_readback", "receipt_preserved")
-    return (receipt is not None and all(reply.get(flag) is True for flag in flags) and _continuous_target(reply, codec)
+def _verified_plugin_write(reply: dict, receipt: int | None, count: int = 1, *, codec: PluginCodec = None,
+                           write_unit: str = _PLUGIN_VALUE_UNIT) -> bool:
+    flags = ("ok", "submitted", "precommit_unchanged", "effect_verified", "independent_fresh_readback")
+    ownership = (receipt is not None and reply.get("history_ownership") is True
+                 and reply.get("receipt_preserved") is True)
+    return ((ownership or _txn.take_applied(reply)) and all(reply.get(flag) is True for flag in flags)
+            and _continuous_target(reply, codec)
             and type(reply.get("submit_count")) is int and reply["submit_count"] == 1
             and type(reply.get("queued_edits")) is int and reply["queued_edits"] == count
             and reply.get("automation_read_write_setter_called") is False
             and reply.get("original_plugin_load_receipt_consumed") is False
-            and reply.get("time_unit") == _PLUGIN_TIME_UNIT and reply.get("value_unit") == _PLUGIN_VALUE_UNIT)
+            and reply.get("time_unit") == _PLUGIN_TIME_UNIT and reply.get("value_unit") == write_unit)
 
 
 # Measured live on deploy 18 (diag_c): Cubase PLAYS the value stored in a plugin automation event directly as the
@@ -1244,12 +1345,23 @@ def _plugin_native_value(normalized: float, codec: PluginCodec = None) -> float:
 
 def _plugin_command(lane: _PluginLane, rows: Sequence[str]) -> str:
     return (f"{_PLUGIN_EDIT}:{lane.scope.wire}:expected_lane={lane.ref}:expected_descriptor={lane.descriptor}:"
-            f"expected_frame={lane.frame}:time_unit={_PLUGIN_TIME_UNIT}:value_unit={_PLUGIN_VALUE_UNIT}:"
+            f"expected_frame={lane.frame}:time_unit={_PLUGIN_TIME_UNIT}:value_unit={lane.write_unit}:"
             f"edits={'|'.join(rows)}")
 
 
-def _plugin_row(action: int, point_id: str, seconds: float, normalized: float, codec: PluginCodec = None) -> str:
-    return f"{action},{point_id},{pack('>d', seconds).hex()},{pack('>d', _plugin_wire_value(normalized, codec)).hex()}"
+def _plugin_write_value(normalized, codec, unit):
+    if unit == _PLUGIN_PLAY_UNIT:
+        if codec is not None:
+            raise ValueError("play_normalized is for continuous automation only.")
+        # Match the old bridge's exact binary32 result (including the last ULP).
+        return _plugin_native_value(normalized)
+    return _plugin_wire_value(normalized, codec)
+
+
+def _plugin_row(action: int, point_id: str, seconds: float, normalized: float, codec: PluginCodec = None,
+                unit: str = _PLUGIN_VALUE_UNIT) -> str:
+    value = _plugin_write_value(normalized, codec, unit)
+    return f"{action},{point_id},{pack('>d', seconds).hex()},{pack('>d', value).hex()}"
 
 
 def _plugin_readback(session: MailboxSession, lane: _PluginLane, after: tuple[_Point, ...],
@@ -1284,9 +1396,53 @@ def _point_mismatches(want, got) -> list[dict]:
     return out[:16]
 
 
+_PLUGIN_PRECOMMIT = frozenset({
+    "plugin_point_before_frame_changed_no_queue",
+    "plugin_point_controller_parameter_baseline_changed",
+    "automation_precommit_changed",
+})
+
+
+def _submit_plugin(session, lane: _PluginLane, command: str, result: _EditOutcome, checkpoint):
+    """Retry one positively unsubmitted R11 request with the same identity, codec and point payloads."""
+    try:
+        sent = _submit(session, lane.scope.project, command, result, checkpoint)
+    except PreWriteRefusal as exc:
+        if exc.code not in _PLUGIN_PRECOMMIT:
+            raise
+        result["request_id"] = str(exc.request_id)
+        sent = exc.reply, None
+    if sent is None:
+        return None, lane
+    reply, receipt = sent
+    if (receipt is not None or reply.get("error") not in _PLUGIN_PRECOMMIT
+            or _txn.take_reply(reply) or reply.get("result_unknown") or reply.get("host_fault")
+            or not attests_not_submitted(reply) or not is_prewrite_refusal(command.partition(":")[0], reply)
+            or reply.get("mutation_submitted") is True or reply.get("history_ownership") is True
+            or reply.get("executed") == "unknown" or _txn.settled_text(reply)):
+        return sent, lane
+    try:
+        fresh = _read_plugin_lane(session, lane.scope)
+    except (BridgeError, OSError) as exc:
+        result.update(outcome="not_submitted", error=str(exc))
+        return None, lane
+    if fresh.revision != lane.revision or fresh.write_unit != lane.write_unit:
+        result.update(outcome="not_submitted", revision=fresh.revision,
+                      error=str(AutomationRevisionChanged(fresh.revision)))
+        return None, lane
+    # Reuse exactly the original edit bytes. The native writer still checks its whole new frame.
+    wire = command.replace(f":expected_frame={lane.frame}:", f":expected_frame={fresh.frame}:", 1)
+    result["precommit_refusal"] = {"request_id": result["request_id"], "error": reply["error"]}
+    try:
+        return _submit(session, fresh.scope.project, wire, result, checkpoint), fresh
+    except PreWriteRefusal as exc:
+        result.update(outcome="not_submitted", request_id=str(exc.request_id), error=exc.code)
+        return None, fresh
+
+
 def _set_plugin_curve(
     session: MailboxSession, lane: _PluginLane, point_id: str, shape: AutomationCurveShape,
-    xyw: tuple[float, float, float] | None, checkpoint: Callable[[], None] | None,
+    xyw: tuple[float, float, float] | None, checkpoint: Callable[[], None] | None, *, chained=False,
 ) -> tuple[PluginAutomationCurveResult, _PluginLane | None]:
     scope = lane.scope
     project = scope.project
@@ -1295,6 +1451,9 @@ def _set_plugin_curve(
         **_empty_result(None), "plugin_id": scope.plugin_id, "parameter_id": scope.parameter_id,
         "lane_id": lane.id, "point": None, "requested_shape": shape,
     }
+    if target and target.property_store != "0":
+        result.update(outcome="not_submitted", error=f"Point {point_id} carries extra attributes.")
+        return result, None
     if target is None or target.curve_shape is None:
         result.update(outcome="not_submitted", error="The exact point or its reversible native curve could not be verified.")
         return result, None
@@ -1303,7 +1462,7 @@ def _set_plugin_curve(
                f"expected_descriptor={lane.descriptor}:expected_frame={lane.frame}:point_id={point_id}:shape_kind={shape}")
     if xyw is not None:
         command += ":shape_xyw=" + ",".join(format(float(value), ".9g") for value in xyw)
-    submitted = _submit(session, project, command, result, checkpoint)
+    submitted, lane = _submit_plugin(session, lane, command, result, checkpoint)
     if submitted is None:
         return result, None
     reply, receipt = submitted
@@ -1343,7 +1502,14 @@ def _set_plugin_curve(
         return result, None
 
     try:
-        observed = _read_plugin_lane(session, scope)
+        post_frame = reply.get("frame_after")
+        # In Cubase 15 the descriptor can be reissued on return to the
+        # event loop after a real edit. Its post-frame is still tied to the
+        # earlier descriptor. Rebind once, keep all CAS and ownership checks.
+        if no_op and chained and _token(post_frame) and post_frame != "0":
+            observed = replace(lane, frame=post_frame, points=after)
+        else:
+            observed = _read_plugin_lane(session, scope)
     except (BridgeError, OSError) as error:
         result["error"] = str(error)
         return result, None
@@ -1359,7 +1525,7 @@ def _set_plugin_curve(
     result.update(revision=observed.revision, point=_public_plugin_point(actual))
     if no_op:
         result.update(status="no_change", outcome="no_change")
-    elif receipt is not None and _retain(session, project, receipt, result):
+    elif _finish_write(session, project, reply, receipt, result):
         result.update(status="applied", outcome="applied")
     else:
         result.update(outcome="applied_pending", error="The curve was read back, but its history receipt is still pending.")
@@ -1376,11 +1542,17 @@ def edit_plugin_automation_curve(
     if not _token(point_id):
         raise ValueError("Use the point ID from the current plugin automation lane.")
     lane = _read_plugin_lane(session, _plugin_scope(project, plugin_id, parameter_id))
-    if expected_revision is not None and lane.revision != expected_revision:
-        raise BridgeError("The plugin automation lane changed. Read the lane again before changing its curve.")
+    lane.check_revision(expected_revision)
     _require_plugin_curve_scope(lane)
     result, _ = _set_plugin_curve(session, lane, point_id, shape, bezier_xyw, checkpoint)
     return result
+
+
+def _check_property_targets(points, ids):
+    ids = set(ids)
+    protected = [p.id for p in points if p.id in ids and p.property_store != "0"]
+    if protected:
+        raise BridgeError(f"Extra attributes on automation points {protected}. Edit the other points independently.")
 
 
 def edit_plugin_automation_point(session: MailboxSession, project: Project, plugin_id: str, parameter_id: int,
@@ -1390,8 +1562,10 @@ def edit_plugin_automation_point(session: MailboxSession, project: Project, plug
     scope = _plugin_scope(project, plugin_id, parameter_id)
     lane = _read_plugin_lane(session, scope)
     target = next((point for point in lane.points if point.id == edit.id), None)
-    if lane.revision != edit.expected_revision or target is None:
+    lane.check_revision(edit.expected_revision)
+    if target is None:
         raise BridgeError("The plugin automation lane or point changed. Read the lane again before editing.")
+    _check_property_targets(lane.points, [edit.id])
     if not lane.editable:
         raise BridgeError("Cubase cannot edit the complete contents of this plugin automation lane.")
     tick, seconds = None, None
@@ -1413,8 +1587,8 @@ def edit_plugin_automation_point(session: MailboxSession, project: Project, plug
         return result
     action = 4 if moving and changing else 3 if moving else 2
     command = _plugin_command(lane, (_plugin_row(action, edit.id, seconds if moving else 0,
-                                                  edit.normalized if changing else 0, lane.codec),))
-    submitted = _submit(session, project, command, result, checkpoint)
+                                                  edit.normalized if changing else 0, lane.codec, lane.write_unit),))
+    submitted, lane = _submit_plugin(session, lane, command, result, checkpoint)
     if submitted is None:
         return result
     reply, receipt = submitted
@@ -1425,7 +1599,7 @@ def edit_plugin_automation_point(session: MailboxSession, project: Project, plug
         result.update(status="no_change", outcome="no_change", revision=lane.revision, point=_public_plugin_point(target),
                       exact_requested_seconds=target.time == seconds if seconds is not None else None)
         return result
-    if not _verified_plugin_write(reply, receipt, codec=lane.codec):
+    if not _verified_plugin_write(reply, receipt, codec=lane.codec, write_unit=lane.write_unit):
         if reply.get("submitted") is False and receipt is None:
             result["outcome"] = "not_submitted"
         result["error"] = reply.get("error") or "Cubase did not verify this owned plugin automation edit."
@@ -1442,7 +1616,7 @@ def edit_plugin_automation_point(session: MailboxSession, project: Project, plug
         return result
     result.update(point=_public_plugin_point(actual), revision=observed.revision,
                   exact_requested_seconds=actual.time == seconds if seconds is not None else None)
-    if _retain(session, project, receipt, result):
+    if _finish_write(session, project, reply, receipt, result):
         result.update(status="applied", outcome="applied")
     else:
         result.update(outcome="applied_pending",
@@ -1468,14 +1642,14 @@ def _plugin_values_match(before: tuple[_Point, ...], after: tuple[_Point, ...],
 def _set_plugin_values_batch(
     session: MailboxSession, lane: _PluginLane, batch: tuple[str, ...],
     rows: dict[str, str], targets: dict[str, tuple[float, int | None]],
-    checkpoint: Callable[[], None] | None,
+    checkpoint: Callable[[], None] | None, *, verify_mixed=None,
 ) -> tuple[dict, _PluginLane | None]:
     from .prewrite_refusals import PreWriteRefusal
     project = lane.scope.project
     state = _empty_result(None)
     command = _plugin_command(lane, [rows[pid] for pid in batch])
     try:
-        submitted = _submit(session, project, command, state, checkpoint)
+        submitted, lane = _submit_plugin(session, lane, command, state, checkpoint)
     except PreWriteRefusal as exc:
         state.update(outcome="not_submitted", error=exc.code, request_id=str(exc.request_id))
         return state, None
@@ -1489,17 +1663,18 @@ def _set_plugin_values_batch(
         state = {**state, **{key: reply[key] for key in ("submitted", "submit_count", "queued_edits",
                  "history_ownership", "effect_verified", "independent_fresh_readback", "transaction_request_id")
                  if key in reply}, "target_matches": matches}
-        if not matches or not _verified_plugin_write(reply, receipt, len(batch), codec=lane.codec):
+        if not matches or not _verified_plugin_write(reply, receipt, len(batch), codec=lane.codec, write_unit=lane.write_unit):
             if (reply.get("submitted") is False and receipt is None
                     and reply.get("submit_count") in (None, 0) and reply.get("effect_verified") is not True):
                 state["outcome"] = "not_submitted"
-            state["error"] = reply.get("error") or "Cubase did not verify the point values."
+            state["error"] = reply.get("error") or "Cubase did not verify the point edit."
             return state, None
         before = _plugin_rows(reply.get("before_points"), lane.codec)
         after = _plugin_rows(reply.get("canonical_after_points"), lane.codec)
         if (before != lane.points or after is None
-                or not _plugin_values_match(lane.points, after, {pid: targets[pid] for pid in batch})):
-            state["error"] = "Cubase did not set exactly the requested values on exactly these points."
+                or not (verify_mixed(lane.points, after) if verify_mixed is not None
+                        else _plugin_values_match(lane.points, after, {pid: targets[pid] for pid in batch}))):
+            state["error"] = "The native point frame did not match the complete edit plan."
             return state, None
         try:
             observed = _plugin_readback(session, lane, after, (), ())
@@ -1511,7 +1686,7 @@ def _set_plugin_values_batch(
             return state, None
         state["revision"] = observed.revision
         try:
-            kept = _retain(session, project, receipt, state)
+            kept = _finish_write(session, project, reply, receipt, state)
         except PreWriteRefusal as exc:
             state.update(retain_request_id=str(exc.request_id), error=exc.code)
             kept = False
@@ -1541,8 +1716,7 @@ def set_plugin_automation_values(
         requested[pid] = normalized
     scope = _plugin_scope(project, plugin_id, parameter_id)
     lane = _read_plugin_lane(session, scope)
-    if expected_revision is not None and lane.revision != expected_revision:
-        raise BridgeError("The plugin automation lane changed. Read the lane again before changing its points.")
+    lane.check_revision(expected_revision)
     known = {point.id for point in lane.points}
     missing = [pid for pid in requested if pid not in known]
     if missing:
@@ -1564,10 +1738,11 @@ def set_plugin_automation_values(
             unchanged.append(point.id)
             continue
         targets[point.id] = native, step
-        rows[point.id] = _plugin_row(2, point.id, 0.0, value, lane.codec)
+        rows[point.id] = _plugin_row(2, point.id, 0.0, value, lane.codec, lane.write_unit)
     result: dict = {"plugin_id": plugin_id, "parameter_id": parameter_id, "lane_id": lane.id, "status": "incomplete",
                     "changed_point_ids": [], "unchanged_point_ids": unchanged, "batches": [], "revision": None,
                     "undo_steps": 0, "operation_count": 0, "unconfirmed_point_ids": [], "not_attempted_point_ids": []}
+    _check_property_targets(lane.points, rows)
     if rows and not lane.editable:
         raise BridgeError("Cubase cannot edit the complete contents of this plugin automation lane.")
     pending = dict.fromkeys(rows)
@@ -1575,7 +1750,9 @@ def set_plugin_automation_values(
                              points_cap(project), point_wire_bytes(project)):
         state, observed = _set_plugin_values_batch(session, lane, batch, rows, targets, checkpoint)
         result["batches"].append({**state, "point_ids": list(batch)})
-        if (state.get("submitted") is True and state.get("history_ownership") is True
+        if state.get("recording_note"):
+            result["recording_note"] = state["recording_note"]
+        elif (state.get("submitted") is True and state.get("history_ownership") is True
                 and state.get("submit_count") == 1 and state.get("target_matches") is True):
             result["undo_steps"] += 1
         if observed is not None:
@@ -1591,6 +1768,8 @@ def set_plugin_automation_values(
                     del pending[pid]
             result.update(error=state["error"], failed_batch_outcome=state["outcome"],
                           not_attempted_point_ids=list(pending))
+            if observed is None and state.get("revision"):
+                result["revision"] = state["revision"]
             if observed is not None:
                 result.update(revision=lane.revision, points=[_public_plugin_point(point) for point in lane.points])
             return result
@@ -1671,12 +1850,12 @@ def _delete_plugin_batch(
     project = lane.scope.project
     targets = set(batch)
     expected = tuple(point for point in lane.points if point.id not in targets)
-    command = _plugin_command(lane, [_plugin_row(5, point_id, 0.0, 0.0, lane.codec) for point_id in batch])
-    submitted = _submit(session, project, command, state, checkpoint)
+    command = _plugin_command(lane, [_plugin_row(5, point_id, 0.0, 0.0, lane.codec, lane.write_unit) for point_id in batch])
+    submitted, lane = _submit_plugin(session, lane, command, state, checkpoint)
     if submitted is None:
         return state, None
     reply, receipt = submitted
-    if not _verified_plugin_write(reply, receipt, len(batch), codec=lane.codec):
+    if not _verified_plugin_write(reply, receipt, len(batch), codec=lane.codec, write_unit=lane.write_unit):
         if reply.get("submitted") is False and receipt is None:
             state["outcome"] = "not_submitted"
         state["error"] = reply.get("error") or "Cubase did not verify the point deletion."
@@ -1692,7 +1871,7 @@ def _delete_plugin_batch(
         state["error"] = str(error)
         return state, None
     state["revision"] = observed.revision
-    if _retain(session, project, receipt, state):
+    if _finish_write(session, project, reply, receipt, state):
         state.update(status="applied", outcome="applied")
     else:
         state.update(outcome="applied_pending", error="Cubase verified deletion. Finalization is unconfirmed.")
@@ -1707,8 +1886,9 @@ def delete_plugin_automation_points(
     if not point_ids or len(set(point_ids)) != len(point_ids) or any(not _TOKEN.fullmatch(id_) for id_ in point_ids):
         raise ValueError("Provide unique point IDs from automation_read.")
     lane = _read_plugin_lane(session, _plugin_scope(project, plugin_id, parameter_id))
-    if (expected_revision is not None and lane.revision != expected_revision
-            or not set(point_ids).issubset(point.id for point in lane.points)):
+    lane.check_revision(expected_revision)
+    _check_property_targets(lane.points, point_ids)
+    if not set(point_ids).issubset(point.id for point in lane.points):
         raise BridgeError("The plugin automation lane or points changed. Read the lane again before deleting.")
     if not lane.editable:
         raise BridgeError("Cubase cannot edit the complete contents of this plugin automation lane.")
@@ -1717,18 +1897,27 @@ def delete_plugin_automation_points(
         "lane_id": lane.id, "revision": lane.revision, "deleted_point_ids": [],
         "retain_request_ids": [], "status": "applied",
     }
-    for batch in batched(point_ids, _plugin_capacity(project)):
+    rows = lambda pid: _plugin_row(5, pid, 0.0, 0.0, lane.codec, lane.write_unit)
+    for batch in wire_groups(point_ids, rows, len(_plugin_command(lane, ())),
+                             points_cap(project), point_wire_bytes(project)):
         state, observed = _delete_plugin_batch(session, lane, batch, checkpoint)
         if observed is not None:
             lane = observed
             result["revision"] = lane.revision
         if state["outcome"] != "applied":
             result.update(status="incomplete", failed_batch=state)
+            if state.get("revision") and observed is None:
+                result["revision"] = state["revision"]
             if state["outcome"] == "applied_pending":
                 result["unfinalized_point_ids"] = list(batch)
             break
         result["deleted_point_ids"].extend(batch)
-        result["retain_request_ids"].append(state["retain_request_id"])
+        if state.get("recording_note"):
+            result.update(recording_note=state["recording_note"], undo_steps=len(result["retain_request_ids"]))
+        else:
+            result["retain_request_ids"].append(state["retain_request_id"])
+            if "undo_steps" in result:
+                result["undo_steps"] += 1
     return result
 
 
@@ -1791,6 +1980,7 @@ class _PluginInsert:
     tick: Tick | None       # None for explicit seconds: there is no musical request to re-map
     seconds: float | None   # None: sent as '<tick>t' (build 53 B8) and verified by the row's project_tick
     normalized: float
+    inline_curve: str = ""
 
     @property
     def order(self) -> float:
@@ -1802,10 +1992,10 @@ def _tick_wire(project: object, ticks: Sequence[Tick]) -> bool:
     return engine53(project) and all(float(tick) >= 0 and float(tick).is_integer() for tick in ticks)
 
 
-def _plugin_insert_row(item: _PluginInsert, codec: PluginCodec) -> str:
+def _plugin_insert_row(item: _PluginInsert, codec: PluginCodec, unit: str = _PLUGIN_VALUE_UNIT) -> str:
     if item.seconds is not None:
-        return _plugin_row(1, "0", item.seconds, item.normalized, codec)
-    return f"1,0,{int(item.tick)}t,{pack('>d', _plugin_wire_value(item.normalized, codec)).hex()}"
+        return _plugin_row(1, "0", item.seconds, item.normalized, codec, unit) + item.inline_curve
+    return f"1,0,{int(item.tick)}t,{pack('>d', _plugin_write_value(item.normalized, codec, unit)).hex()}{item.inline_curve}"
 
 
 def _added_points(lane: _PluginLane, after: tuple[_Point, ...],
@@ -1846,13 +2036,13 @@ def _insert_plugin_batch(session: MailboxSession, lane: _PluginLane, batch: tupl
     project = lane.scope.project
     # Match the native stable time ordering, including writes that share a canonical time.
     ordered = sorted(enumerate(batch), key=lambda item: item[1].order)
-    rows = [_plugin_insert_row(item, lane.codec) for _, item in ordered]
+    rows = [_plugin_insert_row(item, lane.codec, lane.write_unit) for _, item in ordered]
     state = _empty_result(None)
-    submitted = _submit(session, project, _plugin_command(lane, rows), state, checkpoint)
+    submitted, lane = _submit_plugin(session, lane, _plugin_command(lane, rows), state, checkpoint)
     if submitted is None:
         return state, None, []
     reply, receipt = submitted
-    if not _verified_plugin_write(reply, receipt, len(batch), codec=lane.codec):
+    if not _verified_plugin_write(reply, receipt, len(batch), codec=lane.codec, write_unit=lane.write_unit):
         if (reply.get("submitted") is False and receipt is None
                 and reply.get("submit_count") in (None, 0) and reply.get("effect_verified") is not True):
             state["outcome"] = "not_submitted"
@@ -1871,7 +2061,7 @@ def _insert_plugin_batch(session: MailboxSession, lane: _PluginLane, batch: tupl
         state["error"] = str(error)
         return state, None, []
     state["revision"] = observed.revision
-    if _retain(session, project, receipt, state):
+    if _finish_write(session, project, reply, receipt, state):
         state.update(status="applied", outcome="applied")
     else:
         state.update(outcome="applied_pending",
@@ -1888,8 +2078,7 @@ def add_plugin_automation_points(session: MailboxSession, project: Project, plug
         raise ValueError("Provide at least one automation point to add.")
     scope = _plugin_scope(project, plugin_id, parameter_id)
     lane = _read_plugin_lane(session, scope)
-    if lane.revision != expected_revision:
-        raise BridgeError("The plugin automation lane changed. Read it again before adding points.")
+    lane.check_revision(expected_revision)
     if not lane.editable:
         raise BridgeError("Cubase cannot edit the complete contents of this plugin automation lane.")
     if grid is None and any(isinstance(point.position, Position) for point in points):
@@ -1904,21 +2093,28 @@ def add_plugin_automation_points(session: MailboxSession, project: Project, plug
         if any(point.curve_shape is not None and counts[key] != 1
                for point, key in zip(points, keys, strict=True)):
             raise ValueError("Each curved automation point requires a unique requested position.")
-    planned = [_PluginInsert(tick, None if times is None else times[i], point.normalized)
+    from . import inline_curves
+    inline = inline_curves.supported(project)
+    planned = [_PluginInsert(tick, None if times is None else times[i], point.normalized,
+                             inline_curves.suffix(point.curve_shape, point.bezier_xyw) if inline else "")
                for i, (tick, point) in enumerate(zip(ticks, points, strict=True))]
     result: AddPluginAutomationPointsResult = {
         "plugin_id": plugin_id, "parameter_id": parameter_id, "lane_id": lane.id, "status": "applied",
         "revision": lane.revision, "added": [], "operation_count": 0, "batches": [],
     }
-    for batch in wire_groups(planned, lambda it: _plugin_insert_row(it, lane.codec), 0,
+    for batch in wire_groups(planned, lambda it: _plugin_insert_row(it, lane.codec, lane.write_unit), 0,
                              points_cap(project), point_wire_bytes(project)):
         offset = len(result["added"])
         inputs = points[offset:offset + len(batch)]
         state, observed, added = _insert_plugin_batch(session, lane, batch, checkpoint)
         if state["outcome"] != "applied":
+            if state.get("result_unknown") is True:
+                result["result_unknown"] = True
             result.update(status="incomplete", failed_batch_outcome=state["outcome"],
                           error=state["error"] or "Cubase could not complete this automation batch.",
                           request_id=state["request_id"], receipt_id=state["receipt_id"])
+            if state.get("revision") and observed is None:
+                result["revision"] = state["revision"]
             if state["outcome"] == "applied_pending":
                 result["pending_batch"] = {"insert_request_id": state["request_id"], "receipt_id": state["receipt_id"],
                                            "retain_request_id": state["retain_request_id"],
@@ -1927,6 +2123,11 @@ def add_plugin_automation_points(session: MailboxSession, project: Project, plug
         lane = observed
         result["revision"] = lane.revision
         result["added"].extend(added)
+        if state.get("recording_note"):
+            result["recording_note"] = state["recording_note"]
+            result.setdefault("undo_steps", result["operation_count"])
+        elif "undo_steps" in result:
+            result["undo_steps"] += 1
         result["operation_count"] += 1
         result["batches"].append({"insert_request_id": state["request_id"], "receipt_id": state["receipt_id"],
                                   "retain_request_id": state["retain_request_id"], "point_count": len(added)})
@@ -1948,14 +2149,38 @@ def add_plugin_automation_points(session: MailboxSession, project: Project, plug
             result.update(status="incomplete", failed_batch_outcome="curve_not_submitted",
                           error="Cubase added the batch, but a new point's position or reversible curve was unconfirmed.")
             break
-        for point, inserted in curved:
+        if inline and curved:
+            batch_receipt = {}
+            inline_curves.annotate(batch_receipt,
+                    [(pt.curve_shape, pt.bezier_xyw, p["id"]) for pt, p in curved], {p["id"]: p for _, p in curved})
+            result.setdefault("curves_applied", []).extend(batch_receipt.pop("curves_applied"))
+            result.update(batch_receipt)
+            if result["status"] == "incomplete":
+                break
+            continue
+        for curve_index, (point, inserted) in enumerate(curved):
             assert point.curve_shape is not None
-            curve, current = _set_plugin_curve(session, lane, inserted["id"], point.curve_shape, point.bezier_xyw, checkpoint)
+            desired = {"hold": "step", "ramp": "linear"}.get(point.curve_shape, point.curve_shape)
+            if (inserted.get("curve_shape") == desired and
+                    (point.bezier_xyw is None or pack(">fff", *point.bezier_xyw) ==
+                     pack(">fff", *inserted["shape_parameters"]))):
+                # The independent readback just confirmed this shape in the
+                # insertion. Do not send another host edit for an exact match.
+                curve = dict(_empty_result(None), status="no_change", outcome="no_change",
+                             revision=lane.revision, plugin_id=scope.plugin_id, parameter_id=scope.parameter_id,
+                             lane_id=lane.id, point=dict(inserted), requested_shape=point.curve_shape,
+                             source="insert_readback")
+                current = lane
+            else:
+                curve, current = _set_plugin_curve(session, lane, inserted["id"], point.curve_shape, point.bezier_xyw,
+                                                   checkpoint, chained=curve_index+1 < len(curved))
             result.setdefault("curves_applied", []).append(curve)
             if curve.get("point") is not None:
                 inserted.update(curve["point"])
                 result["revision"] = curve["revision"]
             if current is None:
+                if curve.get("revision"):
+                    result["revision"] = curve["revision"]
                 result.update(status="incomplete", failed_batch_outcome=curve["outcome"],
                               error=curve["error"] or "Cubase added the points but did not finish their curves.",
                               request_id=curve["request_id"], receipt_id=curve["receipt_id"])

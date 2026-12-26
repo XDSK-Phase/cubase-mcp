@@ -67,11 +67,11 @@ _RECOVERY_RULES: tuple[tuple[str, str], ...] = (
     ),
     (
         "native_application_singleton_type_mismatch",
-        "The loaded CodexMultiBridge.dll rejected Cubase's application singleton vtable (requires patched build 055b432400d8b5ce+). Do NOT retry; deploy the patched DLL and restart Cubase 15.",
+        "The bridge could not identify the active Cubase application. Check cubase_status and the loaded host version.",
     ),
     (
         "has no audio mixer channel",
-        "Pure MIDI, Folder, and Marker tracks do not have audio mixer channels, VST3 insert slots, or audio channel automation. Use an Audio or Instrument track (create one with `tracks_create(kind='instrument')` for an instrument, `kind='audio'` for audio effects) and do NOT retry on this MIDI track.",
+        "Pure MIDI, Folder, and Marker tracks do not have audio mixer channels, VST3 insert slots, or audio channel automation. Use an Audio or Instrument track (create one with `tracks_create(kind='instrument')` for an instrument, `kind='audio'` for audio effects) or use midi_add_controls for MIDI CC7 (volume) / CC10 (pan), or automate the receiving instrument channel.",
     ),
     (
         "source_track_has_no_renderable_audio_events",
@@ -87,15 +87,15 @@ _RECOVERY_RULES: tuple[tuple[str, str], ...] = (
     ),
     (
         "invalid_or_stale_scoped_insert_move_request",
-        "Re-read `plugins_read_slots` to refresh slot occupancy/instances, and ensure Cubase 15 is running patched unified 623-op CodexMultiBridge.dll (055b432400d8b5cf+). Do NOT retry identically without checking `cubase_status`.",
+        "Read plugins_read_slots for current slot occupancy and instance IDs.",
     ),
     (
         "channel_automation_unqualified_mixer_owner",
-        "The channel's native mixer owner vtable was rejected by the loaded bridge. Ensure Cubase 15 is running patched unified 623-op CodexMultiBridge.dll (055b432400d8b5cf+), or use `target='channel_volume'` for basic volume automation.",
+        "Check the active mixer channel ID. For basic volume use target='channel_volume'.",
     ),
     (
         "concrete_unlocked_part_without_opaque_attributes",
-        "Verify the MIDI Part is unlocked and not shared/aliased; if using `crossing_note_policy`, ensure Cubase 15 is running patched unified 623-op CodexMultiBridge.dll (055b432400d8b5cf+).",
+        "Check whether the target MIDI Part is locked or shared.",
     ),
     (
         "no_empty_slot_for_reorder",
@@ -111,7 +111,7 @@ _RECOVERY_RULES: tuple[tuple[str, str], ...] = (
     ),
     (
         "does not support",
-        "Inspect `cubase_status().capabilities` to confirm whether this operation requires the unified 623-op CodexMultiBridge.dll build.",
+        "Check cubase_status for this operation on the active bridge.",
     ),
     (
         "cubase could not verify",
@@ -159,7 +159,7 @@ _RECOVERY_RULES: tuple[tuple[str, str], ...] = (
     ),
     (
         "crossing_note_policy",
-        "Omit `crossing_note_policy` on pre-1c8a bridges to split with Cubase's default policy, or upgrade to the unified 623-op CodexMultiBridge.dll for explicit 'split'/'keep_left' policy.",
+        "Omit crossing_note_policy for Cubase's default split behavior or specify a supported policy.",
     ),
     (
         "select exactly one midi part",
@@ -178,6 +178,8 @@ def enrich_error_message(message: str) -> str:
         return message
     lowered = message.casefold()
     for needle, hint in _RECOVERY_RULES:
+        if needle == "pitch" and not any(x in lowered for x in ("invalid pitch ", "midi pitch must", "midi pitch integer", "pitch must be a midi")):
+            continue
         if needle in lowered:
             return f"{message}\n[Recovery Hint] {hint}"
     return message
@@ -267,7 +269,7 @@ def receipt(result, *, descend=True):
         # An unresolved failed writer may forbid automatic submission without calling the actual effect unknown.
         review = (failed and not closed and not released and not (unknown or pending)
                   and (row.get("automatic_retry_allowed") is False or status == "needs_user"
-                       or "changed_after_load" in outcomes))
+                       or "changed_after_load" in outcomes or "applied_receipt_unconfirmed" in outcomes))
         no_retry = (unknown or pending or partial or status == "needs_user" or "changed_after_load" in outcomes
                     or row.get("automatic_retry_allowed") is False or row.get("retryable") is False)
         risk.include(Receipt(unknown, pending, partial, review, no_retry))

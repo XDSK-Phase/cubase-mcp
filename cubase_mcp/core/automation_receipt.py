@@ -130,6 +130,9 @@ def automation_receipt(result: dict, *, detail: bool = False, grid: ScoreGrid | 
     for key in ("points", "added"):
         if isinstance(result.get(key), list):
             out[key] = [_point(p, result, grid) if isinstance(p, dict) else p for p in result[key]]
+    for neighbor in ("neighbor_before", "neighbor_after"):
+        if isinstance(result.get(neighbor), dict):
+            out[neighbor] = _point(result[neighbor], result, grid)
     if isinstance(result.get("point"), dict):
         out["point"] = _point(result["point"], result, grid)
     if isinstance(result.get("curves_applied"), list):

@@ -7,6 +7,7 @@ import math
 import re
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
+from ..core import transaction as txn
 from ..core.mailbox import BridgeError, MailboxSession
 
 if TYPE_CHECKING:
@@ -75,6 +76,8 @@ def edit_curve_shape(
     after = reply.get("after") if isinstance(reply.get("after"), dict) else {}
     result["before_curve"] = before.get("curve")
     result["after_curve"] = after.get("curve")
+    if txn.settle_take(reply, result):
+        return result
     if reply.get("ok") is not True or reply.get("submitted") is not True or reply.get("effect_verified") is not True:
         if reply.get("submitted") is True and reply.get("undo_available") is True:
             try:

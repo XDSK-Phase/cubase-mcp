@@ -90,6 +90,39 @@ static bool sameHistory(const bridge_undo_fold::Session& s) {
     return same;
 }
 static unsigned pending() { return collectNativeActivationPending().count; }
+// Keep unresolved/foreign records and the only available compensation path.
+// A completed peer load has no project History entry. A verified Part or
+// automation pointer can block the fold only when it belongs to this range.
+static unsigned rangeBlockers(const std::vector<void*>& range) {
+    const auto raw = collectNativeActivationPending();
+    if (raw.overflow) return 1;
+    if (!raw.count) return 0;
+    const auto inv = collectNativeEditInventory(NativeEditConflictDomain::OrdinaryContent, true);
+    const auto& pending = inv.blockers;
+    if (pending.overflow) return 1;
+    if (!pending.count) return 0;
+    auto* project = currentProjectOwned();
+    const auto& tx = bridge_edit::txr();
+    unsigned blockers = 0;
+    for (unsigned i = 0; i < pending.count; ++i) {
+        const char* kind = pending.names[i];
+        const auto id = pending.receiptIds[i];
+        bool covered = false;
+        if (kind && tx.on && tx.snapshot && !bridge_edit::wasPending(kind,id))
+            for (const auto& row : tx.foldCovered)
+                if (row.first == kind && id && row.second == id) { covered = true; break; }
+        if (covered) continue;
+        void* entry = bridge_history_detail::partEntry(kind, id, project);
+        if (kind && !strcmp(kind, "existing_automation_points_including_undone_or_unowned") &&
+            apxReceipt.valid && apxReceipt.verified && apxReceipt.afterComplete && !apxReceipt.unowned &&
+            !apxReceipt.undone && apxReceipt.serial == id && apxReceipt.project == project &&
+            apxReceipt.history && apxReceipt.entry) entry = apxReceipt.entry;
+        if (entry && std::find(range.begin(), range.end(), entry) == range.end()) continue;
+        ++blockers;
+    }
+    if (project) project->release();
+    return blockers;
+}
 static bool inhibited(void* h) { return sehFlag(h, 14); }
 static void* top(void* h) { return sehTop(h); }
 static void* currentNode(void* h) { void* n = nullptr; return nativePointerAt(h, 0x88, &n) ? n : nullptr; }
@@ -120,7 +153,7 @@ namespace bridge_transaction {
 static const bridge_undo_fold::Host& undoHost() {
     using namespace bridge_undo_fold_host;
     static const bridge_undo_fold::Host h{open, close, sameHistory, pending, inhibited, top, currentNode, olderNode, nodeEntry,
-                                          foldable, retain, release, move, label, remove, labelled, redoTop, undo};
+                                          foldable, retain, release, move, label, remove, labelled, redoTop, undo, rangeBlockers};
     return h;
 }
 }  // namespace bridge_transaction

@@ -5,7 +5,7 @@ from math import isfinite
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
 from .mailbox import BridgeError, MailboxSession
-from .routing import Destination, _observe, _route
+from .routing import Destination, RoutingState, _observe, _route
 from .sidechain import SourceSend, read_send_controls, require_send_switch_transport, set_send_control
 
 if TYPE_CHECKING:
@@ -29,9 +29,17 @@ class MixerSendEdit(TypedDict):
     error: NotRequired[str]
 
 
-def mixer_send(session: MailboxSession, project: "Project", channel_id: str, send_number: int) -> MixerSend:
+def mixer_send(session: MailboxSession, project: "Project", channel_id: str, send_number: int,
+               *, observed: RoutingState | None = None) -> MixerSend:
     route = _route(project, channel_id, "send", send_number)
-    state = _observe(session, project, route).state
+    # A routing_read already has the destination for this exact send. Use
+    # that frame for both views, without carrying a menu into another call.
+    if (observed is not None and observed.get("route_id") == route.id
+            and observed.get("channel_id") == route.channel_id and observed.get("route") == route.kind
+            and observed.get("send_number") == route.number and "current" in observed):
+        state = observed
+    else:
+        state = _observe(session, project, route).state
     return MixerSend(route_id=route.id, destination=state["current"],
                      controls=read_send_controls(session, project, route).state)
 

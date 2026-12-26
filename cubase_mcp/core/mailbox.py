@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+import errno
 import json
 import msvcrt
 import os
@@ -17,11 +18,13 @@ from . import batch_scope
 from . import cooperation
 from .reply_stream import read_object
 from . import transaction as _txn
+from . import receipt_trace as _receipt_trace
 from typing import Iterator
 
 from .prewrite_refusals import PreWriteRefusal, current_tool_writes, is_prewrite_refusal, refusal_for
 from .recovery import OriginalRequest, classify_recorded_response
 from .request_journal import JournalEntry, RequestJournal
+from .history_entries import HistoryIndex
 
 
 class BridgeError(RuntimeError):
@@ -329,6 +332,12 @@ def _note_transport(reply: dict) -> None:
 
 
 class MailboxSession:
+    history_index: HistoryIndex | None = None
+    history_project_id: str | None = None
+    # A recovery read must never start another full running-handler wait.
+    probe_deadline: float | None = None
+    _busy_sample: dict | None = None
+
     def __init__(self, root: Path, timeout: float, journal: RequestJournal | None = None,
                  expected_project_id: str | None = None) -> None:
         self.request = root / "bridge-request.txt"
@@ -467,6 +476,8 @@ class MailboxSession:
         request_id = self.last_id
         payload = f"{request_id} {command}\n".encode("ascii")
         deadline = monotonic() + self.timeout
+        if self.probe_deadline is not None and not writes:
+            deadline = min(deadline, self.probe_deadline)
         export_deadline = self.export_deadline if command.startswith("start_headless_audio_export:") else None
         if export_deadline is not None:
             deadline = min(deadline, export_deadline)
@@ -474,7 +485,10 @@ class MailboxSession:
         published = False
         zero_effect = False
         menu_prepared = False
+        verified = exchange_outcome = None
+        open_uncertain = False
         entry = None
+        expected_count = _txn.command_item_count(command) if writes else None
         staged_ns = published_ns = 0
         host = self.identity or previous_host
         events = EVENTS.pair(host.pid if host else None)
@@ -493,7 +507,8 @@ class MailboxSession:
                 try:
                     self.journal.prepare(original, archive_path=archive, expected=record.expected,
                                          item_index=item.item_index if item else None,
-                                         retain_index=item.retain_index if item else None)
+                                         retain_index=item.retain_index if item else None,
+                                         expected_count=expected_count if item else None)
                 except (OSError, sqlite3.Error) as exc:
                     raise BridgeError("Could not record the edit for recovery. Cubase did not receive it.") from exc
                 entry = original
@@ -515,10 +530,14 @@ class MailboxSession:
                     raise BridgeError("Could not publish the Cubase request. The request was not submitted.") from exc
             # Deploy 22: a handler that is provably still running THIS request (the bridge UI lane reports the main
             # lane busy with exactly this id) is waited for instead of being reported as "outcome unknown" after
-            # the normal timeout (measured live: edit_audio_event_fades 26 s on a 40-event project). Hard cap below.
-            hard_deadline = monotonic() + max(self.timeout, RUNNING_REQUEST_CAP_SECONDS)
+            # the normal timeout. A transaction can outlive the ordinary command cap; only an exact
+            # live job ID renews its wait. Dead hosts, modal windows and export deadlines still win.
+            normal_cap = monotonic() + max(self.timeout, RUNNING_REQUEST_CAP_SECONDS)
+            hard_deadline = float("inf") if command.startswith(("transaction:", "apply_to_set:")) else normal_cap
             if export_deadline is not None:
                 hard_deadline = min(hard_deadline, export_deadline)
+            if self.probe_deadline is not None and not writes:
+                hard_deadline = deadline
             # Deploy 29 D4: most replies land within ~80 ms (DLL 50 ms timer + handler); poll finely for the first
             # 150 ms, then every 25 ms as before.
             fine_until = monotonic() + 0.15
@@ -560,7 +579,12 @@ class MailboxSession:
                                           "valid JSON (a bridge bug; the raw reply is kept in mailbox.REPLY_FAULTS).",
                                           outcome="unknown" if writes else "not_submitted", request_id=request_id)
                 if now >= deadline:
-                    if now < hard_deadline and self._main_lane_running(request_id):
+                    if now < hard_deadline and self._main_lane_running(request_id, require_reply=now >= normal_cap):
+                        if command.startswith("open_native_project:") and self._busy_sample:
+                            # Reuse a real UI answer. Dialog watches soon replace bridge-ui-response.json.
+                            with suppress(MemoryError, OSError):
+                                from .open_progress import remember
+                                remember(self.request.parent, payload, published_ns, host, self._busy_sample)
                         deadline = min(hard_deadline, now + 1.0) if export_deadline is not None else now + 1.0
                     else:
                         break
@@ -573,9 +597,17 @@ class MailboxSession:
             if reply:
                 batch_scope.record_timing(command.partition(":")[0], published_ns, time_ns(), staged_ns, reply)
                 verified = self._check(reply, request_id, writes)
+                # Capture successful, project-qualified raw reads used by
+                # adapters outside host.checked, and any actual write attempt.
+                if (writes or (verified.get("ok") is True and (verified.get("active_root")
+                        or ":expected_root=" in command))) and (scope := batch_scope.current()):
+                    scope.live_context = True
                 cooperation.observed(verified, self.identity)
                 if writes:
                     _txn.note_history(command, writes, verified, self.capabilities)  # build 42 fold bookkeeping
+                    if self.history_index and self.history_project_id:
+                        self.history_index.observe(self.history_project_id, verified, _txn.current(),
+                                                   expected_count=expected_count)
                 if "transport" in command.partition(":")[0] or "recording" in verified:
                     _note_transport(verified)  # build 37 write replies carry `recording`
                 if not writes:
@@ -583,7 +615,8 @@ class MailboxSession:
                 if entry is not None:
                     outcome = classify_recorded_response(entry, record.expected, verified,
                                                          item_index=item.item_index if item else None,
-                                                         retain_index=item.retain_index if item else None)
+                                                         retain_index=item.retain_index if item else None,
+                                                         expected_count=expected_count)
                     if outcome != "unknown":
                         # An archive with the exact result still supports recovery if this write fails.
                         with suppress(OSError, sqlite3.Error):
@@ -600,12 +633,15 @@ class MailboxSession:
             raise BridgeError(f"{message} Request {request_id}.",
                               outcome="unknown" if writes else "not_submitted", request_id=request_id)
         except BridgeError as exc:
-            if writes and getattr(exc, "outcome", None) == "unknown":
+            exchange_outcome = getattr(exc, "outcome", None)
+            if writes and exchange_outcome == "unknown":
+                open_uncertain = command.startswith("open_native_project:")
                 cooperation.unresolved(getattr(exc, "request_id", None))
             raise
         except (OSError, MemoryError) as exc:
             why = "Insufficient memory. " if isinstance(exc, MemoryError) else ""
             if published and writes:
+                open_uncertain = command.startswith("open_native_project:")
                 cooperation.unresolved(request_id)
                 raise BridgeError(why + "Cubase request was published, but its write outcome is unknown. "
                                   f"Request {request_id}. Do not repeat this edit.",
@@ -617,6 +653,8 @@ class MailboxSession:
             raise BridgeError(why + "Could not exchange the Cubase request.",
                               request_id=request_id if published else None) from exc
         finally:
+            if writes and _receipt_trace.DIRECTORY:
+                _receipt_trace.native(request_id, command, published, verified, exchange_outcome)
             if staged is not None:
                 with suppress(OSError, MemoryError):
                     staged.unlink(missing_ok=True)
@@ -628,6 +666,10 @@ class MailboxSession:
                 is_txn = command.startswith(("transaction:", "apply_to_set:"))
                 if writes and not is_txn and not menu_prepared:
                     batch_scope.note_write(command.partition(":")[0])
+                if open_uncertain:
+                    with suppress(MemoryError, OSError):
+                        from .open_progress import remember
+                        remember(self.request.parent, payload, published_ns, host)
                 self._remove_own_request(payload)
                 tool_writes = current_tool_writes()
                 if writes and not zero_effect and tool_writes is not None and not is_txn:
@@ -647,11 +689,12 @@ class MailboxSession:
         except BridgeError:
             return False
 
-    def _main_lane_running(self, request_id: int) -> bool:
+    def _main_lane_running(self, request_id: int, *, require_reply: bool = False) -> bool:
         """True only when the bridge UI lane answers that its main lane is busy inside exactly this request."""
+        self._busy_sample = None
         root = self.request.parent
-        if not (root / "bridge-ui-response.json").exists():
-            return False  # no UI lane on this bridge
+        if "ui_status" not in self.capabilities and not (root / "bridge-ui-response.json").exists():
+            return False  # Old bridge with neither an advertised UI lane nor a previous UI reply.
         try:
             from .ui_lane import UiLane
             status = UiLane(root, 2.0).call("ui_status")
@@ -659,7 +702,8 @@ class MailboxSession:
             # The UI lane is served by the same UI thread: a handler that does not pump messages (measured: the Audio
             # edits) leaves it unanswered. That counts as "still running" only while the Cubase process that owns this
             # session is alive and nothing else could hold its UI thread for us (our request is the one published).
-            if "did not answer the UI lane" not in str(exc) or self.identity is None:
+            # A live process with a stale request file is not proof of progress beyond the ordinary wait.
+            if require_reply or "did not answer the UI lane" not in str(exc) or self.identity is None:
                 return False
             try:
                 from ..adapters.host_lifecycle import list_cubase_processes
@@ -669,7 +713,10 @@ class MailboxSession:
                 return False
         except Exception:  # noqa: BLE001 - any doubt ends the wait as before
             return False
-        return status.get("main_lane_busy") is True and str(status.get("main_lane_last_request")) == str(request_id)
+        if status.get("main_lane_busy") is True and str(status.get("main_lane_last_request")) == str(request_id):
+            self._busy_sample = status
+            return True
+        return False
 
     @staticmethod
     def _raise_prewrite_refusal(command: str, request_id: int, reply: dict) -> None:
@@ -732,7 +779,39 @@ class MailboxSession:
             raise BridgeError(f"{detail}Cubase restarted during request {request_id}.",
                               outcome="unknown" if writes else "not_submitted", request_id=request_id)
         self.identity = identity
+        if reply.get("error") == "bridge_handler_exception":
+            detail = "Outcome unknown. Do not repeat the write." if writes else "Read interrupted."
+            raise BridgeError(f"Cubase bridge interrupted {reply.get('operation_name') or 'operation'}. "
+                              f"{detail} Request {request_id}.",
+                              outcome="unknown" if writes else "not_submitted", request_id=request_id)
         return reply
+
+
+def _acquire_client_slot(lock, *, blocking, timeout):
+    """Absorb momentary client contention only before a session exists.
+
+    The one-byte lease is never stolen. No mailbox file, journal entry or
+    command has been published, so waiting cannot replay an operation.
+    Nonblocking observers and long renders must return promptly.
+    """
+    deadline = None
+    delay = .004
+    while True:
+        lock.seek(0)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            return
+        except OSError as exc:
+            if (exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
+                    and getattr(exc, "winerror", None) != 33):
+                raise BridgeError("The Cubase client lock is unavailable.") from exc
+            now = monotonic()
+            if deadline is None:
+                deadline = now + (min(.350, max(0., timeout)) if blocking else 0.)
+            if now >= deadline:
+                raise BridgeError("Another Cubase client is using the bridge. No command was sent for this session.") from exc
+            sleep(min(delay, deadline - now))
+            delay = min(.025, delay * 2)
 
 
 class NativeMailbox:
@@ -743,6 +822,7 @@ class NativeMailbox:
         self.journal = journal
         self.expected_project_id = expected_project_id
         self._lock = Lock()
+        self.history_index = HistoryIndex(journal)
 
     def request_evidence(self, request_id: str) -> tuple[JournalEntry | None, dict | None]:
         if self.journal is None:
@@ -765,7 +845,18 @@ class NativeMailbox:
     def request_status(self, request_id: str) -> dict:
         result = {"request_id": request_id, "status": "unknown"}
         entry, reply = self.request_evidence(request_id)
+        try:
+            history = self.history_index.request_info(request_id, self.expected_project_id)
+        except (OSError, ValueError, sqlite3.Error):
+            history = None
+        if history:
+            result.update(history=history, automatic_retry_allowed=False)
         if entry is None:
+            if history:
+                # A retain alias exists only after a verified MIDI write and its own confirmed release.
+                # An owned Undo entry alone does not prove every operation in a group succeeded.
+                result["status"] = "finalized" if history.get("retain_request_id") else "history_recorded"
+                result["evidence"] = "registered_edit_and_retain" if history.get("retain_request_id") else "registered_history"
             return result
         request = entry.request
         expected = entry.expected or {}
@@ -784,20 +875,27 @@ class NativeMailbox:
             result["transaction_item"] = entry.item_index  # keyed by the transaction's request id
         result["status"] = (entry.outcome if reply is None and entry.outcome is not None
                             else classify_recorded_response(request, expected, reply, item_index=entry.item_index,
-                                                            retain_index=entry.retain_index))
+                                                            retain_index=entry.retain_index,
+                                                            expected_count=getattr(entry, "expected_count", None)))
         return result
 
     @contextmanager
-    def session(self) -> Iterator[MailboxSession]:
+    def _client_lock(self, blocking: bool):
+        if not self._lock.acquire(blocking=blocking):
+            raise BridgeError("A local Cubase operation is in progress.")
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    @contextmanager
+    def session(self, *, blocking: bool = True) -> Iterator[MailboxSession]:
         if not self.root.is_dir():
             raise BridgeError("The configured Cubase bridge mailbox directory does not exist.")
-        with self._lock, (self.root / "bridge-client.lock").open("a+b") as lock:
-            lock.seek(0)
-            try:
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError as exc:
-                raise BridgeError("Another Cubase client is using the bridge. Try again once it finishes.") from exc
+        with self._client_lock(blocking), (self.root / "bridge-client.lock").open("a+b") as lock:
+            _acquire_client_slot(lock, blocking=blocking, timeout=self.timeout)
             session = MailboxSession(self.root, self.timeout, self.journal, self.expected_project_id)
+            session.history_index = self.history_index
             try:
                 try:
                     yield session

@@ -171,7 +171,7 @@ def read_master_loudness(
 
 
 def read_meter_sample(session: MailboxSession, project: Project, *, channels_wire: str | None, loudness: bool,
-                      prime_channels: bool) -> tuple[dict[str, Any] | None, str | None, dict[str, Any] | None, str | None]:
+                      prime_channels: bool, audition=None) -> tuple[dict[str, Any] | None, str | None, dict[str, Any] | None, str | None]:
     """g7: one meter sample in ONE exchange (read_batch when the bridge has it): [channels priming read], channels,
     Main loudness. Channel rows are live only when the previous channel read is <= 500 ms old, so a priming read
     precedes the kept one when samples are further apart; loudness is never primed back to back (a reading only
@@ -182,6 +182,10 @@ def read_meter_sample(session: MailboxSession, project: Project, *, channels_wir
         cmds += [channels_wire, channels_wire] if prime_channels else [channels_wire]
     if loudness:
         cmds.append(master_loudness_wire(project))
+    if audition is not None:
+        import time
+        sent_at = time.monotonic()
+        cmds.append(f"inspect_native_transport_positions:{project.wire}")
     if not cmds:
         return None, None, None, None
     try:
@@ -198,6 +202,8 @@ def read_meter_sample(session: MailboxSession, project: Project, *, channels_wir
                 items.append(session.call(c))
             except BridgeError as exc:
                 items.append({"ok": False, "error": str(exc)})
+    if audition is not None:
+        audition.observe(items[-1], project, sent_at)
     ch = ch_err = ml = ml_err = None
     pos = 0
     if channels_wire is not None:

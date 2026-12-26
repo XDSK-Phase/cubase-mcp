@@ -19,8 +19,8 @@ static NormalLeftPlan planSizingMovesRight(BridgeUnknown*g,BridgeUnknown*parent,
  double bs=0,bl=0,bo=0;r.partMetadataUnchanged=normalLeftRawFields(g,bs,bl,bo)&&bs==r.beforeNativeStart&&bl==r.beforeNativeLength&&bo==r.beforeNativeOffset;
  valid=valid&&r.target==(uintptr_t)main&&r.owner==probe.owner_id&&r.nativeStart==r.beforeNativeStart&&r.partMetadataUnchanged;done();r.available=valid;r.error=valid?nullptr:"original_right_sizing_payload_identity_or_unchanged_before_failed";return r;
 }
-static NormalLeftPlan stageSizingMovesRight(BridgeUnknown*g,BridgeUnknown*parent,BridgeUnknown*edit,const unsigned char*h,double requested){
- auto r=planSizingMovesRight(g,parent,h,requested);if(!r.available)return r;if(r.canonicalStart!=requested||!midiNoteTimeEditModeZero(edit,h)){r.available=false;r.error="canonical_right_edge_and_mode0_required";return r;}
+static NormalLeftPlan stageSizingMovesRight(BridgeUnknown*g,BridgeUnknown*parent,BridgeUnknown*edit,const unsigned char*h,double requested,const NormalLeftPlan* checked=nullptr){
+ auto r=checked?*checked:planSizingMovesRight(g,parent,h,requested);if(!r.available)return r;if(r.canonicalStart!=requested||!midiNoteTimeEditModeZero(edit,h)){r.available=false;r.error="canonical_right_edge_and_mode0_required";return r;}
  if(r.nativeLength==r.beforeNativeLength&&r.nativeOffset==r.beforeNativeOffset){r.available=false;r.error="no_change_requested";return r;}
  auto pc=normalLeftPrimary(parent,h),aggregate=normalLeftPrimary(edit,h);auto done=[&](){if(pc)pc->release();if(aggregate)aggregate->release();};if(!pc||!aggregate||(uintptr_t)aggregate+0x10!=(uintptr_t)edit){r.available=false;r.error="retained_right_sizing_interfaces_required";done();return r;}
  using Allocate=void*(*)(size_t);using Ctor=void*(*)(void*,void*,void*,double);using Queue=void(*)(void*,void*);

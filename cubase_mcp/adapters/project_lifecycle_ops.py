@@ -78,6 +78,25 @@ def save_project_inplace_native(
     }
 
 
+def _copy_modified_state(reply: dict[str, Any]) -> dict[str, Any]:
+    """Legacy bridges see only the arrangement flag. It can be clear after a fader edit."""
+    predicate = reply.get("modified_before_source")
+    state = {"dirty_reasserted": reply.get("dirty_reasserted"),
+             "modified_before_source": predicate or "arrangement_flag_only",
+             "modified_after": reply.get("modified_after"),
+             "dirty_before": reply.get("dirty_before"),
+             "dirty_preserved": reply.get("dirty_preserved")}
+    if not predicate:
+        state["arrangement_flag_preserved"] = state["dirty_preserved"]
+        if state["dirty_before"] is not True:
+            if state["dirty_before"] is False:
+                state["arrangement_flag_before"] = False
+            state.update(dirty_before=None, dirty_preserved=None,
+                         save_copy_notice="This bridge cannot tell whether the source still prompts on close. "
+                         "The copy is separate. Save the source explicitly if keeping changes there.")
+    return state
+
+
 def save_project_copy_native(
     session: MailboxSession,
     project: Project,
@@ -103,9 +122,14 @@ def save_project_copy_native(
         "copy": reply.get("copy"),
         "source_binding_restored": bool(reply.get("source_binding_restored")),
         "source_cpr_unchanged": bool(reply.get("source_cpr_unchanged")),
-        "dirty_before": reply.get("dirty_before"),
-        "dirty_reasserted": bool(reply.get("dirty_reasserted")),
-        "dirty_preserved": bool(reply.get("dirty_preserved")),
+        **_copy_modified_state(reply),
+        **({"automatic_retry_allowed": False, "retryable": False}
+           if not ok and (reply.get("error") == "copy_write_exception_no_replay"
+                          or reply.get("partial_target_left") or reply.get("source_binding_restored") is False
+                          or reply.get("native_returned") or (reply.get("copy") or {}).get("exists"))
+           else {}),
+        **({"result_unknown": True, "outcome": "unknown"}
+           if not ok and reply.get("error") == "copy_write_exception_no_replay" else {}),
         "partial_target_left": bool(reply.get("partial_target_left")),
         "dialog_path_used": bool(reply.get("dialog_path_used")),
         "request_id": str(reply["id"]),

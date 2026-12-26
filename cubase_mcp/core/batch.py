@@ -166,6 +166,29 @@ _EVENT_VALUES = frozenset({"id", "pitch", "channel", "velocity", "note_name", "d
                            "kind", "pressure", "program_number", "note_number"})
 
 
+def _ordinary_event(row):
+    """Compact only lossless aliases of a known raw pitch wheel or pressure value."""
+    if _EVENT_VALUES.issuperset(row):
+        return True
+    from .midi_lanes import _midi_normalized
+    kind = row.get("kind")
+    if kind == "pitch_bend":
+        v = row.get("value")
+        if (type(v) is not int or not 0 <= v <= 16383
+                or row.get("signed_value", v - 8192) != v - 8192):
+            return False
+        aliases, top = ("normalized", "signed_value"), 16383
+    elif kind in ("poly_pressure", "channel_pressure"):
+        v = row.get("pressure")
+        if type(v) is not int or not 0 <= v <= 127:
+            return False
+        aliases, top = ("normalized",), 127
+    else:
+        return False
+    return (all(k in _EVENT_VALUES or k in aliases for k in row)
+            and ("normalized" not in row or row["normalized"] == _midi_normalized(v, top)))
+
+
 def midi_receipt(result: Any, mode: str) -> Any:
     """Shorten only redundant success echoes. Keep the native request, order and any atypical row."""
     if mode not in ("summary", "ids") or not isinstance(result, dict) or result.get("status") != "applied":
@@ -185,7 +208,7 @@ def midi_receipt(result: Any, mode: str) -> Any:
             ids.append(row["id"])
             # Keep mapping/tick deltas, clamping, warnings and all future unrecognised metadata.
             start = row.get("start")
-            if not _EVENT_VALUES.issuperset(row) or (isinstance(start, dict) and set(start) != {"project_tick"}):
+            if not _ordinary_event(row) or (isinstance(start, dict) and set(start) != {"project_tick"}):
                 exceptions.append({"index": index, "event": row})
         if len(set(ids)) != len(ids):
             return result
@@ -211,6 +234,9 @@ def project(result: Any, fields: list[str] | None) -> Any:
         except StepFailed:
             missing.append(f)
     keep = ALWAYS_KEEP
+    if "playback_pause" in result or "playback_resume" in result:
+        keep += ("playback_pause", "playback_resume", "export_submitted",
+                 "stopped_for_export_and_resumed_playback")
     if "export_diagnosis" in result:
         keep += ("export_diagnosis", "hint", "failure", "state", "job_id", "request_id", "render")
     for key in keep:
@@ -305,12 +331,15 @@ def plan(steps: list[BatchStep], validate: Validate, guard: Guard | None = None)
 
 
 def _plannable_run(steps: list[BatchStep], start: int, validate: Validate, guard: Guard | None,
-                   plannable: Callable[[str, dict[str, Any]], bool]) -> list[tuple[tuple[int, int], str, dict[str, Any]]]:
+                   plannable: Callable[[str, dict[str, Any]], bool], planned=None) -> list[tuple[tuple[int, int], str, dict[str, Any]]]:
     """d40: the calls of consecutive steps from `start` that can go to Cubase as one set: no refs (nothing waits for
     an earlier result), not `always`, every expanded call plannable. Validation problems end the run (the normal path
     reports them at their step)."""
     out: list[tuple[tuple[int, int], str, dict[str, Any]]] = []
+    candidates = getattr(plannable, "tool_names", None)
     for i in range(start, len(steps)):
+        if candidates is not None and planned is not None and planned[i]["tool"] not in candidates:
+            break
         step = steps[i]
         if step.always or find_refs(step.args) or find_refs(step.for_each):
             break
@@ -452,7 +481,7 @@ async def run(
             resolved_view = {k: v for k, v in resolved_args.items() if find_refs(step.args.get(k))}
             expanded = _expand(step.model_copy(update={"args": resolved_args}), each)
             if plan_set is not None and plannable is not None and failed is None and ahead is None:
-                group = _plannable_run(steps, i, validate, guard, plannable)
+                group = _plannable_run(steps, i, validate, guard, plannable, planned)
                 if len(group) >= 2:
                     # Allocate the lookup before submitting. Never reconstruct or resend a lost plan.
                     calls = [(n, a) for _, n, a in group]
@@ -573,6 +602,8 @@ async def run(
         out["failed_steps"] = [f["step"] for f in failures]
         deferred = [e["step"] for e in report if e.get("status") == "deferred"]
         if deferred:
+            if failed["step"] in deferred:
+                out["error"] = f"step {failed['step']} ({failed['tool']}) deferred: {failed['error']}"
             out["deferred_steps"] = deferred
             out["note"] = ("Deferred calls were not sent. Prior writes stay. For each list resume at resume_at "
                            "(zero based), after checking the affected targets. Do not repeat completed items.")

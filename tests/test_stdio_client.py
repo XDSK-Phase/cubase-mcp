@@ -67,6 +67,20 @@ class LocalClientTest(unittest.TestCase):
         log = [json.loads(line) for line in self.journal.read_text("utf-8").splitlines()]
         self.assertEqual(sum("startup_ms" in row for row in log), 1)
         self.assertEqual(sum("elapsed_ms" in row for row in log), 2)
+        from cubase_mcp.diagnose_receipt import survey
+        report = survey([self.journal])
+        self.assertEqual(2, report["reviewed"])
+        self.assertEqual(0, report["client_starts_without_end"])
+        self.assertEqual({}, report["counts"])
+
+    def test_private_trace_directory_is_opt_in(self):
+        trace = str(self.root / "local")
+        with patch.dict(os.environ, {"CUBASE_MCP_TRACE_DIR":trace}):
+            self.assertEqual(trace, client.Client().params.env["CUBASE_MCP_TRACE_DIR"])
+        with patch.dict(os.environ):
+            os.environ.pop("CUBASE_MCP_TRACE_DIR", None)
+            self.assertNotIn("CUBASE_MCP_TRACE_DIR", client.Client().params.env)
+        self.assertFalse(Path(trace).exists())
 
     def invoke(self, *args, stdin=b""):
         return subprocess.run([sys.executable, "-B", "-X", "utf8", *args],

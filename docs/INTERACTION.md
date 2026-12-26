@@ -19,13 +19,36 @@ audio_export_render(action="mixdown_start", channels="selected", file_stem="Sele
 audio_export_render(action="mixdown_start", channels="all", file_stem="All")
 ```
 
+### Print one file and keep the next request
+
+Pass `channel_limit` with `channels` to choose a stopping point between stems. Leave it out for an uninterrupted sequence. This does not break up a single native render.
+
+```python
+page = client.call("audio_export_render", action="mixdown_start",
+                   channels=["Kick", "Snare", "Bass"], channel_limit=1,
+                   start="1:1", end="9:1", file_stem="Stems")
+if page.get("status") == "page_completed":
+    pending = page["remaining_args"]
+    # When ready, call client.call("audio_export_render", **pending).
+```
+
+The returned arguments carry the project, range, output options and remaining channel IDs. On a partial result, read `results` and `target_paths`. A submitted file with an uncertain result needs separate inspection. `remaining_args` excludes it and any confirmed files. A command rejected before submission can still be in that list.
+
 ### Channel Resolution & Job Lifecycle
 - `channels` accepts track/channel names, track IDs, mixer channel IDs, `"selected"`, or `"all"`. To bounce a single bus, pass `channel="Drum Bus"`.
 - Multiple MIDI tracks routed to the same instrument output are consolidated into that output channel. Existing mute, solo, and routing states are respected.
 - Inspect `results`, `completed_count`, `verified_count`, and `target_paths`. When an export job runs asynchronously, poll using `mixdown_poll` with the returned `job_id`. If interrupted, verify completed files first and resume using `remaining_args`.
-- If a modal dialog, project switch, or ambiguous receipt occurs, check live host state before starting another render. Always audition exported files when audio fidelity matters.
+- If a modal dialog, project switch, or ambiguous receipt occurs, check live host state before starting another render. Use `signal` to find digital silence and inspect WAV sample peak and tail level when available. A completed silent print can be intentional. A digital zero print gives a warning by default. `expect_sound=true` also pauses the sequence on unexpected silence. `expect_sound=false` marks silence as expected.
 
 ---
+
+### Editing during a pass
+
+- Pressing Play, stopping or jumping to another bar can give you back the transport during an ordered batch. The assistant can continue unrelated reads and edits. A newly detected recording transition, project switch or unresolved write is handled separately. A fresh explicit transport request can start a new pass.
+- When printing needs a temporary Stop, the tool compares playback and mixer observations before resuming. Volume and pan may move to another automation value at Stop. Subsequent changes still count, including a change to that same fader. A late job poll never starts playback.
+- If `playback_pause` is unconfirmed and `export_submitted=false`, check the transport. If `playback_resume` is unconfirmed after a completed file, the file still counts. Neither situation is a reason to resend the complete job.
+- To read meters without automatic offline fallback, use `offline_fallback=false` and omit the audition options. `scope="range_loudness"` explicitly requests an offline measurement. Live meter availability depends on the channel.
+- For markers, specify the marker track and identity if a position and a cycle share a label or a number. Use `markers_edit` to read the choices before locating an ambiguous target.
 
 ## Large-Project Responsiveness & Benchmarking
 

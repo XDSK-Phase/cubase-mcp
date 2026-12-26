@@ -76,6 +76,14 @@ def require_ok(reply: dict, command: str, writes: bool = True) -> dict:
                 outcome = "restored"
             elif reply.get("submitted") is not False and reply.get("executed") is not False:
                 outcome = "unknown"
+        if action == "preview_create_midi_part" and not writes and reply.get("read_only") is True:
+            stage = reply.get("conflict_stage")
+            if isinstance(stage, str) and stage:
+                detail = reply.get("conflict_detail")
+                ref = reply.get("conflict_part_ref")
+                stage += f" ({detail})" if isinstance(detail, str) and detail else ""
+                stage += f" at Part {ref}" if isinstance(ref, str) and HEX_HANDLE.fullmatch(ref) else ""
+                reason = f"{reason} [{stage}]"
         if reason == "project_native_known_idle_history_required" and not writes:
             # live d49 take: the coordinate read (bars/beats -> project time) needs an idle History, which a running
             # recording keeps busy; nothing was written
@@ -85,6 +93,9 @@ def require_ok(reply: dict, command: str, writes: bool = True) -> dict:
                 f"{reply['id']}.)", outcome="not_submitted", request_id=reply["id"])
         raise BridgeError(f"{action}: {reason}. Request {reply['id']}.", outcome=outcome,
                           request_id=reply["id"])
+    if not writes and (reply.get("active_root") or ":expected_root=" in command):
+        if scope := batch_scope.current():
+            scope.live_context = True
     return reply
 
 
@@ -216,6 +227,8 @@ def _observe_project(session: MailboxSession, project: Project | None) -> None:
     previous = _PROJECT_CACHE.get(key) if key else None
     prior_project = previous[0] if previous else _LAST_OBSERVED_PROJECT
     scope = batch_scope.current()
+    if scope and project is not None:
+        scope.live_context = True
     if scope and (project is None or (scope.project and scope.project != project)
                   or (previous and previous[0] != project)):
         # Pin completed batch steps, not e.g. a display-preference lookup before the first step.
@@ -263,12 +276,11 @@ def _bound_project(session: MailboxSession, project: Project) -> Project:
         scope.reset()
         forget_active_project()
         raise BridgeError("The active project changed during handoff. Resume in the intended project.")
-    if scope is not None and not scope.per_call:
-        from . import cooperation
-        turn = cooperation.current()
-        if turn is not None and turn.probe_stop:
-            from ..adapters.transport_ops import observe_after_stop
-            observe_after_stop(session, project, turn)
+    if scope is not None:
+        markers = getattr(scope, "marker_binding", None)
+        if markers and markers[0]["project_id"] != project.id:
+            raise ValueError("Marker positions belong to a different project. Resolve again in the intended project.")
+        scope.notice_project_id = project.id  # passive hint, not a cache of the active document
     return project
 
 
@@ -311,6 +323,7 @@ def _active_project(session: MailboxSession) -> Project:
 def _note_capabilities(session: MailboxSession, project: Project) -> None:
     try:
         session.capabilities = project.capabilities  # transactions (core/transaction.py) need the advertised op
+        session.history_project_id = project.id
     except AttributeError:
         pass
     try:
@@ -337,13 +350,22 @@ def _bridge_capabilities(status: dict) -> frozenset[str]:
     if not isinstance(ops, list):
         return frozenset()
     extensions = {"empty_insert_load_v1": "insert_plugin_suppress_editor_window",
+                  "synth_load_identity_v1": "load_instrument_suppress_editor_window",
+                  "audio_property_groups_v1": "edit_audio_event_properties",
                   "mixer_serial_groups_v1": "inspect_mixer_scopes",
+                  "track_preset_from_project_v1": "track_preset_native",
+                  "overview_bus_links_v1": "inspect_overview_track_rows",
                   "track_row_views_v1": TRACK_ROWS,
+                  "clip_selection_audio_parts_v1": "set_project_clip_selection",
+                  "automation_points_inline_curves_v1": "edit_channel_automation_points",
+                  "automation_mixed_curves_v1": "edit_channel_automation_points",
                   "audio_duplicate_batch_v2": "duplicate_audio_event",
                   "audio_large_geometry": "inspect_audio_event_geometry",
                   "audio_geometry_page_v1": "inspect_audio_event_geometry",
                   "audio_geometry_detail_v1": "inspect_audio_event_source_files",
                   "audio_import_track_ref": "import_wav_to_track_headless",
+                  "wav_import_wide_v1": "import_wav_to_track_headless",
+                  "guarded_send_menu_v1": "prepare_mixer_routing_destinations",
                   # D151 (core/target_guard.py): Insert writes, the display probe and the lane ensure accept an
                   # expected root/node/controller guard that the bridge checks where it acquires its target.
                   "plugin_target_identity_v1": "set_plugin_parameter"}
@@ -513,6 +535,8 @@ def _project_reads_bracketed(session: MailboxSession, project: Project, operatio
             or any(first.get(k) != last.get(k) for k in _TOPS_KEYS)
             or str(first.get("root") or "").lower().removeprefix("0x") != expected_root):
         raise BridgeError("The active project changed or its context read was incomplete.")
+    if scope := batch_scope.current():
+        scope.live_context = True
     results = replies[1:-1]
     for operation, result in zip(operations, results):
         if not isinstance(result, dict) or result.get("ok") is not True:
@@ -560,29 +584,46 @@ def midi_parts(rows: dict, project: Project) -> list[Part]:
 def selected_parts(session: MailboxSession, parts: list[Part]) -> list[str] | None:
     if not parts:
         return []
-    seed = parts[0]
-    reply = session.call(f"inspect_project_selected_objects:part_path={seed.path}")
-    flags = ("ok", "active_project_unchanged", "fresh_Part_unchanged",
-             "window_owner_tree_unchanged", "owned_units_current_and_view_binding_unchanged")
+    return selected_clips(session, parts, {}, None)[0]
+
+
+def selected_clips(session, parts, audio_by_primary, project):
+    """One stable native view read. Never infer selection from track focus or a shared name."""
+    seed = parts[0] if parts else None
+    if not seed and not audio_by_primary:
+        return [], []
+    arg = f"part_path={seed.path}" if seed else f"project_only:{project.wire}"
+    reply = session.call(f"inspect_project_selected_objects:{arg}")
+    flags = ("ok", "active_project_unchanged", "window_owner_tree_unchanged",
+             "owned_units_current_and_view_binding_unchanged")
     if (any(reply.get(flag) is not True for flag in flags)
-            or not seed.node.get("native_primary_ref")
-            or reply.get("part_primary_token") != seed.node["native_primary_ref"]):
-        return None
-    ids_by_primary = {part.node.get("native_primary_ref"): part.id for part in parts}
-    selections = set()
+            or (seed and (reply.get("fresh_Part_unchanged") is not True
+                          or not seed.node.get("native_primary_ref")
+                          or reply.get("part_primary_token") != seed.node["native_primary_ref"]))
+            or (not seed and reply.get("project_only") is not True)):
+        return (None if seed else []), None
+    midi = {part.node.get("native_primary_ref"): part.id for part in parts}
+    selections, audio = set(), set()
+    audio_known = True
     for root in reply.get("roots") or []:
         for view in root.get("track_views") or []:
             if not view.get("unit_is_current"):
                 continue
-            rows = view.get("rows") or []
-            if not view.get("complete") or any(row.get("selected_known") is not True for row in rows):
-                return None
-            selected = {row["primary_token"] for row in rows
-                        if row.get("selected") and row.get("concrete_MIDI_Part_role")}
-            if not selected.issubset(ids_by_primary):
-                return None
-            selections.add(frozenset(ids_by_primary[token] for token in selected))
-    return sorted(selections.pop()) if len(selections) == 1 else None
+            rows = view.get("rows")
+            if (not view.get("complete") or not isinstance(rows, list) or view.get("native_count", len(rows)) != len(rows)
+                    or any(not isinstance(r, dict) or r.get("selected_known") is not True
+                           or type(r.get("selected")) is not bool or not r.get("primary_token") for r in rows)):
+                return (None if seed else []), None
+            selected = {r["primary_token"] for r in rows if r["selected"]}
+            midi_set = {r["primary_token"] for r in rows if r["selected"] and r.get("concrete_MIDI_Part_role")}
+            if not midi_set.issubset(midi):
+                return None, None
+            selections.add(frozenset(midi[token] for token in midi_set))
+            if any(token not in midi and token not in audio_by_primary for token in selected):
+                audio_known = False  # never present an unrecognized selection as empty
+            audio.add(frozenset(audio_by_primary[token] for token in selected if token in audio_by_primary))
+    return (sorted(selections.pop()) if len(selections) == 1 else None,
+            sorted(audio.pop()) if audio_known and len(audio) == 1 else None)
 
 
 def choose_part(session: MailboxSession, parts: list[Part], part_id: str | None) -> Part:
@@ -697,6 +738,8 @@ def selected_editor_events(reply: dict, events: list[dict], selection: EditorSel
 def event_read_result(session: MailboxSession, part: Part, reply: dict, events: list[dict]) -> dict:
     result = {"part_id": part.id, "part_name": part.node.get("name"), "complete": True,
               "timing_unit": "part_local_native_tick"}
+    if parent := part.node.get("parent_event_ref"):
+        result["track_id"] = f"{part.project.id}.{parent}"
     if timeline := read_part_timeline(session.call, part.project, part, reply):
         result["part_bounds"] = {
             "project_start_tick": timeline.project_start_tick,
@@ -983,11 +1026,11 @@ class Cubase:
         with self.mailbox.session() as session:
             return read_arrangement(session, active_project(session), track_ids, offset, limit)
 
-    def read_midi_notes(self, part_id: str | None = None, scope: str = "part") -> dict:
+    def read_midi_notes(self, part_id: str | None = None, scope: str = "part", *, include_mute: bool = False) -> dict:
         with self.mailbox.session() as session:
             part, selection = midi_read_target(session, part_id, scope, "notes")
             from . import midi_read_fast  # build 51: one read_midi_parts request (no family snapshot)
-            if selection is None and (fast := midi_read_fast.notes(session, part)) is not None:
+            if selection is None and (fast := midi_read_fast.notes(session, part, include_mute=include_mute)) is not None:
                 return fast
             reply = read_event_payload(session, part, selection.view_token if selection else None)
             rows = [note for note in reply["payload"]["events"] if note.get("kind") == 1]
@@ -1105,6 +1148,8 @@ class Cubase:
         from . import midi_fast  # build 51: one edit_midi_part_events request in ticks (no seconds mapping)
         if (fast := midi_fast.add_notes(session, part, edits, checkpoint)) is not None:
             return fast
+        if any(getattr(note,"release_velocity",None) is not None for note,_,_ in edits):
+            raise BridgeError("This bridge could not add the requested release velocity with these positions. No notes added.")
         mapped = map_ticks(session, part, {tick for _, start, end in edits for tick in (start, end)})
         if any(mapped[end].seconds <= mapped[start].seconds for _, start, end in edits):
             raise BridgeError("Cubase returned a non-positive note duration.")

@@ -6,25 +6,29 @@ Control **Cubase Pro 15** from Claude, Codex, Cursor or another local MCP client
 
 **Live control** requires Windows 10 or 11 x64 and a matching `Cubase15.exe` **15.0.30.287**. Build the native bridge from source. [Check compatibility](#connect-cubase) · [Usage terms](NOTICE.md)
 
+**[2.0.0](docs/UPGRADE-2.0.md)** · [Test results](docs/VALIDATION.md) · [Trace an edit](docs/RECEIPTS.md)
+
+Keep editing while an assistant works. For example, pressing Play during a batch lets note and fader edits continue. An observed handoff cancels a stale Stop. If a job ends between stems, `remaining_args` identifies the channels left to print.
+
 ## Cubase controls
 
 | Cubase feature | Available operations |
 | --- | --- |
-| [Projects & history](docs/TOOLS.md#project--session-11) | Launch or connect to Cubase. Create, open, switch, save, copy and close projects. Check undo status, undo and redo. |
-| [Project window](docs/TOOLS.md#project--session-11) | Read tracks, MIDI parts, audio events and the current selection. Select tracks of different types or MIDI parts, zoom to bars and hide the Lower Zone. |
+| [Projects & history](docs/TOOLS.md#project--session-11) | Launch or connect to Cubase. Create, open, switch, save, copy and close projects. Check unsaved changes and step through project and MixConsole history separately. |
+| [Project window](docs/TOOLS.md#project--session-11) | Read tracks, MIDI parts, audio events and the current selection. Select tracks of different types, MIDI parts, audio events or audio parts. Zoom to bars and hide the Lower Zone. |
 | [Transport](docs/TOOLS.md#transport-tempo--markers-5) | Play, stop, locate by bar or second, set left and right locators, toggle cycle and metronome, jump to markers. |
 | [Tempo, signature & marker tracks](docs/TOOLS.md#transport-tempo--markers-5) | Set a fixed tempo or edit jumps and ramps. Add, change or delete time signatures, position markers and cycle markers. |
 | [Tracks & folders](docs/TOOLS.md#tracks-folders-parts--audio-events-16) | Create MIDI, instrument, audio, group, FX and folder tracks in batches. Rename, reorder, color, group, fold or delete. Switch mono/stereo where supported and load multi-track presets. |
 | [MIDI parts](docs/TOOLS.md#tracks-folders-parts--audio-events-16) | Create, move, trim, slip, stretch, split, glue and delete parts. Copy notes with their CC events to another track or multiple positions. |
-| [Audio events](docs/TOOLS.md#tracks-folders-parts--audio-events-16) | Import WAVs. Move, trim, split, duplicate groups or delete. Set event gain, mute, fades and crossfades. |
-| [Key Editor](docs/TOOLS.md#midi-notes-expression--controllers-18) | Read selected notes. Edit pitch, velocity, timing, length and mute. Write chords, transpose, apply legato, ramp velocity or quantize with triplets, strength and swing. |
+| [Audio events](docs/TOOLS.md#tracks-folders-parts--audio-events-16) | Import WAVs. Move, trim, split, duplicate groups or delete. Set event gain, mute, fades and crossfades. Edit gain and mute on supported Audio Part children. |
+| [Key Editor](docs/TOOLS.md#midi-notes-expression--controllers-18) | Read selected notes. Edit pitch, velocity, release velocity, timing, length and mute. Write chords, transpose, apply legato, ramp velocity or quantize with triplets, strength and swing. |
 | [MIDI controllers](docs/TOOLS.md#midi-notes-expression--controllers-18) | Edit CC, pitch bend, channel and poly pressure, program changes and SysEx. Draw CC ramps and change note or CC channels. |
 | [Note Expression](docs/TOOLS.md#midi-notes-expression--controllers-18) | Read, add, edit and delete expression points on individual notes for supported VST3 instruments. |
 | [MixConsole](docs/TOOLS.md#mixer-routing--automation-14) | Set faders, pan, mute and solo, with optional temporary changes and restore. Read channel peaks, clipping, master LUFS, LRA and true peak. |
 | [Audio & MIDI routing](docs/TOOLS.md#mixer-routing--automation-14) | List native choices, route inputs and outputs, set MIDI ports and channels. Set send 1–8 destinations, levels, pan and pre/post fader. Connect plug-in sidechains. |
-| [Automation](docs/TOOLS.md#mixer-routing--automation-14) | Edit volume, pan, mute, send levels and plug-in curves. Set different values by point ID in one call, keeping times and shapes. Show or hide used lanes. |
+| [Automation](docs/TOOLS.md#mixer-routing--automation-14) | Edit volume, pan, mute, send levels and plug-in curves. Edit values, times and shapes by point ID. Move or replace a range. Show or hide used lanes. |
 | [Channel Strip](docs/TOOLS.md#mixer-routing--automation-14) | Inspect all six slots, load or clear built-in modules and edit their parameters in batches. |
-| [VST instruments & inserts](docs/TOOLS.md#plugins-synth-patching--kontakt-8-10) | Find, load and remove plug-ins. Inspect instances, move, reorder or bypass inserts. Set parameters in native display units where available or use normalized values. Read back the result. |
+| [VST instruments & inserts](docs/TOOLS.md#plugins-synth-patching--kontakt-8-10) | Find, load and remove plug-ins. Inspect instances, move, reorder or bypass inserts and restore a previous order when the rack still matches. Set parameters in native display units where available or use normalized values. Read back the result. |
 | [Presets & Kontakt 8](docs/TOOLS.md#plugins-synth-patching--kontakt-8-10) | Load presets. Snapshot, apply and restore supported synth patches on a track. Manage Kontakt 8 multis, slots, snapshots, control mappings and per-slot MIDI and output routing. |
 | [MediaBay & local media](docs/TOOLS.md#media-export--batch-execution-7) | Query the local MediaBay cache. Search libraries by name, plug-in, key or BPM and preview WAVs. |
 | [Import & export](docs/TOOLS.md#media-export--batch-execution-7) | Import or export a MIDI part. Mix down a bus, export named, selected or all channels as separate WAVs without toggling mute or solo, use Render in Place and verify WAV files. |
@@ -132,7 +136,7 @@ Generate the entry for your local Python environment. These commands print confi
 & $python scripts/config.py --format toml
 ```
 
-Use the JSON entry in clients that accept `mcpServers`, such as Claude Desktop or Cursor. For Codex, merge the TOML entry into `~/.codex/config.toml`. Run one active MCP server against the session at a time.
+Use the JSON entry in clients that accept `mcpServers`, such as Claude Desktop or Cursor. For Codex, merge the TOML entry into `~/.codex/config.toml`. Coordinate writes when multiple clients share a project. A request ID can cross connections and does not identify the person at the keyboard.
 
 For a **read-only first request**, open a test project and select a MIDI part.
 

@@ -45,7 +45,7 @@ static void mixerSendFrame(FILE*f,void*channel){
  if(count<0||count>512){fputs("{\"complete\":false,\"error\":\"children_count_invalid\",\"slots\":[]}",f);return;}
  for(int i=0;i<count;++i){void*n=slot<Child>(channel,11)(channel,i);const char*name=n?slot<Name>(n,3)(n):nullptr;if(name&&!strcmp(name,"Sends")){group=n;++matches;}}
  if(matches!=1){fprintf(f,"{\"available\":false,\"complete\":%s,\"error\":\"%s\",\"slots\":[]}",matches?"false":"true",matches?"ambiguous_send_container":"no_send_container_on_channel_role");return;}
- int slots=slot<Count>(group,10)(group);if(slots<0||slots>8){fputs("{\"available\":true,\"complete\":false,\"error\":\"send_count_out_of_supported_bound\",\"slots\":[]}",f);return;}
+ int slots=slot<Count>(group,10)(group);if(slots<0||slots>bridgeSendSlotBound()){fputs("{\"available\":true,\"complete\":false,\"error\":\"send_count_out_of_supported_bound\",\"slots\":[]}",f);return;}
  fprintf(f,"{\"available\":true,\"reported_slot_count\":%d,\"slots\":[",slots);bool complete=true;
  const char*fields[]={"level_db","enabled","pre_post_text","pan_normalized"};const char*keys[]={"volume","on","prePost","panner:panX"};
  const char*identity[]={"actualName","outputBus","sendDestination","routingTarget"};
@@ -97,6 +97,7 @@ static void inspectMixerChannelState(FILE*f,void*channels,bool overview=false,bo
  auto tail=runtime.snapshot();auto tailBroker=runtime.brokerRoot();bool stable=pluginSameProject(project)&&nativeActivationSameRegistry(a,tail)&&runtime.brokerAvailable()&&tailBroker==a.activeRoot;
  auto soloAfter=overview ? mixer_solo::Frame{} : mixer_solo::capture(channels);bool soloStable=!overview&&soloBefore==soloAfter;
  fputc(']',f);
+ if(soloStable){fputs(",\"native_solo_probe\":",f);mixer_solo::emitProbe(f,soloAfter);}
  if(omitSends)fputs(",\"sends_omitted\":true",f);
  if(!overview&&stable&&complete&&emitted==count)
   fprintf(f,",\"native_mute_solo_context\":\"%016llx\",\"native_fader_raw_cas\":true",soloContext.value());
@@ -200,7 +201,7 @@ static void* p0MixerSendSlot(void* channel, int wanted) {
     using Count = int32_t(*)(void*);
     using Child = void*(*)(void*,int32_t);
     using Name = const char*(*)(void*);
-    if (!channel || wanted < 0 || wanted > 7) return nullptr;
+    if (!channel || wanted < 0 || wanted >= bridgeSendSlotBound()) return nullptr;   // R1-N1: was > 7 (15 bound 8)
     const int count = slot<Count>(channel, 10)(channel);
     if (count < 0 || count > 512) return nullptr;
     void* sends = nullptr;
@@ -214,7 +215,7 @@ static void* p0MixerSendSlot(void* channel, int wanted) {
     }
     if (!sends) return nullptr;
     const int slotCount = slot<Count>(sends, 10)(sends);
-    return slotCount > wanted && slotCount <= 8 ? slot<Child>(sends, 11)(sends, wanted) : nullptr;
+    return slotCount > wanted && slotCount <= bridgeSendSlotBound() ?slot<Child>(sends, 11)(sends, wanted) : nullptr;
 }
 static bool p0MixerSendPosition(BridgeUnknown* parameter, void* send) {
     auto read = [](uintptr_t address, void* out, size_t length) {

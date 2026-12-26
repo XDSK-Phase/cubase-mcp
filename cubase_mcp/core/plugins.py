@@ -69,6 +69,7 @@ class PluginParameter(TypedDict):
     hidden: bool
     unit_id: NotRequired[int]
     unit_name: NotRequired[str]
+    parameter_error: NotRequired[str]
 
 
 class PluginParameters(TypedDict):
@@ -77,6 +78,9 @@ class PluginParameters(TypedDict):
     offset: int
     next_offset: int | None
     parameters: list[PluginParameter]
+    skipped_rows: NotRequired[int]
+    unreadable_parameter_rows: NotRequired[list[int]]
+    duplicate_parameter_ids: NotRequired[list[int]]
 
 
 class CatalogEffect(TypedDict):
@@ -312,7 +316,12 @@ def _check_page(reply: dict, project: Project, native: str, slot: int, section: 
     context = reply.get("context")
     expected = {"pid": project.pid, "project_root_token": project.root, "track_id": native,
                 "section": section, "slot": slot, "child": 0}
-    if (reply.get("ok") is not True or not isinstance(context, dict)
+    # R11 emits a placeholder at each SDK index but sets ok=false when one row is unreadable.
+    # Only a fully bounded metadata-only page with both ownership checks below may use that fallback.
+    partial = (reply.get("ok") is False and not reply.get("error") and isinstance(reply.get("parameters"), list)
+               and any(isinstance(row, dict) and row.get("published_parameter_readable") is False
+                       for row in reply["parameters"]))
+    if ((reply.get("ok") is not True and not partial) or not isinstance(context, dict)
             or any(context.get(field) != value for field, value in expected.items())
             or any(reply.get(flag) is not True for flag in ("read_only_project", "metadata_only",
                                                            "controlled_page_state_unchanged", "project_root_unchanged"))
@@ -445,21 +454,37 @@ def _parameters_from_page(reply: dict, context: dict, plugin_id: str, offset: in
     if context["node_identity_token"] != node or context["controller_identity_token"] != controller:
         raise BridgeError("The plugin instance changed. Refresh plugins_read_slots.", request_id=reply.get("id"))
     count, rows = reply.get("reported_parameter_count"), reply.get("parameters")
+    declared = reply.get("unreadable_parameter_rows", [])
     if (not _integer(count, 0, 65536) or context.get("reported_parameter_count") != count
-            or reply.get("offset") != offset or not isinstance(rows, list)
-            or len(rows) != max(0, min(count - offset, limit))
-            or reply.get("has_more") is not (offset + len(rows) < count)):
+            or reply.get("offset") != offset or not isinstance(rows, list) or any(r is None for r in rows)
+            or not isinstance(declared, list)
+            or not all(_integer(i, offset, min(offset + limit, count) - 1) for i in declared)
+            or sorted(set(declared)) != declared
+            or not _integer(reply.get("skipped_rows", len(declared)), len(declared), len(declared))):
         raise BridgeError("Cubase returned an incomplete plugin parameter page.", request_id=reply.get("id"))
-    parameters = []
-    ids = set()
-    for index, row in enumerate(rows, start=offset):
-        if (not isinstance(row, dict) or row.get("published_parameter_readable") is not True
-                or row.get("sdk_index") != index or not _integer(row.get("parameter_id"), 0, 0xffff_ffff)
-                or row["parameter_id"] in ids or not _normalized(row.get("normalized"))
-                or not _integer(row.get("step_count"), 0, 0x7fff_ffff)
+    end = offset + max(0, min(count - offset, limit))
+    if reply.get("has_more") is not (end < count):
+        raise BridgeError("Cubase returned inconsistent parameter pagination.", request_id=reply.get("id"))
+    parameters: list[PluginParameter] = []
+    ids: dict[int, PluginParameter] = {}
+    duplicates = set()
+    holes = set(declared)
+    cursor = iter(rows)
+    row = next(cursor, None)
+    for index in range(offset, end):
+        if index in holes and (row is None or isinstance(row, dict) and row.get("sdk_index") != index):
+            continue
+        if (not isinstance(row, dict) or not _integer(row.get("sdk_index"), index, index)
+                or type(row.get("published_parameter_readable")) is not bool):
+            raise BridgeError("Cubase returned an invalid SDK parameter position.", request_id=reply.get("id"))
+        if not row["published_parameter_readable"]:
+            holes.add(index)
+            row = next(cursor, None)
+            continue
+        if (index in holes or not _integer(row.get("parameter_id"), 0, 0xffff_ffff)
+                or not _normalized(row.get("normalized")) or not _integer(row.get("step_count"), 0, 0x7fff_ffff)
                 or any(type(row.get(flag)) is not bool for flag in ("can_automate", "read_only", "hidden"))):
             raise BridgeError("Cubase returned an invalid SDK parameter identity or value.", request_id=reply.get("id"))
-        ids.add(row["parameter_id"])
         p_row = PluginParameter(index=index, parameter_id=row["parameter_id"],
             title=row.get("title") if row.get("title_complete") is True and isinstance(row.get("title"), str) else None,
             units=row.get("units") if row.get("units_complete") is True and isinstance(row.get("units"), str) else None,
@@ -468,9 +493,24 @@ def _parameters_from_page(reply: dict, context: dict, plugin_id: str, offset: in
             can_automate=row["can_automate"], read_only=row["read_only"], hidden=row["hidden"])
         if type(row.get("unit_id")) is int:
             p_row["unit_id"] = row["unit_id"]
+        pid = p_row["parameter_id"]
+        if pid in ids:
+            duplicates.add(pid)
+            ids[pid]["parameter_error"] = p_row["parameter_error"] = "duplicate_parameter_id_in_controller"
+        ids[pid] = p_row
         parameters.append(p_row)
-    return PluginParameters(plugin_id=plugin_id, parameter_count=count, offset=offset,
-                            next_offset=offset + len(rows) if reply["has_more"] else None, parameters=parameters)
+        row = next(cursor, None)
+    if (row is not None or len(rows) not in (end - offset, len(parameters))
+            or ("unreadable_parameter_rows" in reply and sorted(holes) != declared)
+            or ("skipped_rows" in reply and len(holes) != reply["skipped_rows"])):
+        raise BridgeError("Cubase returned inconsistent parameter row coverage.", request_id=reply.get("id"))
+    result = PluginParameters(plugin_id=plugin_id, parameter_count=count, offset=offset,
+                              next_offset=end if reply["has_more"] else None, parameters=parameters)
+    if holes:
+        result.update(skipped_rows=len(holes), unreadable_parameter_rows=sorted(holes))
+    if duplicates:
+        result["duplicate_parameter_ids"] = sorted(duplicates)
+    return result
 
 
 class _ScanTree(ElementTree.TreeBuilder):
@@ -503,6 +543,11 @@ def _scan_file(path: Path, *, optional: bool = False) -> ElementTree.Element | N
 
 def _scan_cache(cache_dir: Path | None, *,
                 kind: Literal["effect", "instrument"] = "effect") -> tuple[list[CatalogEffect], bool]:
+    return _catalog_family(kind, *_catalog_index(cache_dir))
+
+
+def _catalog_index(cache_dir: Path | None):
+    """Parse the scan once for both families. Class ambiguity is shared, loadability is per family."""
     if cache_dir is None:
         roaming = system_folder("APPDATA")
         cache_dir = roaming / "Steinberg" / "Cubase 15_64" / "Cubase Pro VST3 Cache"
@@ -522,18 +567,22 @@ def _scan_cache(cache_dir: Path | None, *,
                 continue
             categories = set(item.findtext("subCategories", "").split("|"))
             instrument = "Instrument" in categories
-            matches_kind = instrument if kind == "instrument" else "Fx" in categories and not instrument
+            family = "instrument" if instrument else "effect" if "Fx" in categories else "other"
             name = item.findtext("name", "").strip()
             vendor = (item.findtext("vendor") or plugin.findtext("vendor", "")).strip()
             variants = classes[cid].setdefault(module_key, set())
-            variants.add((module, name, vendor, matches_kind))
+            variants.add((module, name, vendor, family))
+    return cache_dir, classes, blocked_paths, blocked_classes, blocklist is not None
+
+
+def _catalog_family(kind, cache_dir, classes, blocked_paths, blocked_classes, has_blocklist):
     entries = []
     for cid, modules in classes.items():
         variants = [row for rows in modules.values() for row in rows]
-        eligible = (blocklist is not None and len(modules) == 1 and all(row[3] for row in variants)
+        eligible = (has_blocklist and len(modules) == 1 and all(row[3] == kind for row in variants)
                     and cid not in blocked_classes and next(iter(modules)) not in blocked_paths)
         for rows in modules.values():
-            labels = sorted(row for row in rows if row[3] and row[1])
+            labels = sorted(row for row in rows if row[3] == kind and row[1])
             if not labels:
                 continue
             _, name, vendor, _ = labels[0]
@@ -548,9 +597,33 @@ def _scan_cache(cache_dir: Path | None, *,
                 known.add(cid)
                 vendor = VST2_LIST_VENDOR if cid.startswith(_VST2_WRAPPED_PREFIX) else BUILTIN_VENDOR
                 entries.append(CatalogEffect(name=name, vendor=vendor, class_id=cid,
-                                            load_candidate=blocklist is not None and cid not in blocked_classes))
+                                            load_candidate=has_blocklist and cid not in blocked_classes))
     entries.sort(key=lambda row: (row["name"].casefold(), row["vendor"].casefold(), row["class_id"]))
-    return entries, blocklist is not None
+    return entries, has_blocklist
+
+
+def search_both_catalogs(query: str, offset: int, limit: int, *, cache_dir: Path | None = None) -> dict:
+    """One shared page. Keep the same family keys and class IDs as explicit searches."""
+    if type(query) is not str or len(query) > 128 or not _integer(offset, 0, 100000) or not _integer(limit, 1, 200):
+        raise ValueError("Use a search string of up to 128 characters and a page size from 1 to 200.")
+    idx = _catalog_index(cache_dir)
+    needle = query.strip().casefold()
+    found = []
+    for kind in ("effect", "instrument"):
+        entries, _ = _catalog_family(kind, *idx)
+        for row in entries:
+            name, vendor, cid = row["name"].casefold(), row["vendor"].casefold(), row["class_id"].casefold()
+            if needle in f"{name} {vendor} {cid}":
+                rank = (0 if needle in (name, cid) else 1 if name.startswith(needle)
+                        else 2 if needle in name else 3)
+                found.append(((rank, name, vendor, cid, kind), kind, row))
+    found.sort(key=lambda item: item[0])
+    end = offset + limit
+    page = found[offset:end]
+    return {"source": "cubase_vst3_scan_cache", "blocklist_available": idx[-1],
+            "total_matches": len(found), "next_offset": end if end < len(found) else None,
+            "effects": [row for _, family, row in page if family == "effect"],
+            "instruments": [row for _, family, row in page if family == "instrument"]}
 
 
 BUILTIN_VENDOR = "Steinberg (Cubase built-in)"

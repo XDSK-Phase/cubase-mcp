@@ -79,7 +79,7 @@ template<class Read>
 static bool readOrdinaryPcmWave(uint64_t fileSize, Read read, WaveHeader& header) {
     header = {};
     neon_riff::Wave result{};
-    if (!neon_riff::read_pcm(fileSize, read, result)) return false;
+    if (!neon_riff::read_pcm(fileSize, read, result, true)) return false;
     header = {result.sample_rate, result.frames};
     return true;
 }
@@ -202,4 +202,3 @@ static PreparedClip prepare(const unsigned char* image, const std::wstring& path
     return out;
 }
 }
-

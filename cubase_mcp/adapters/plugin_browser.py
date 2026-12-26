@@ -255,6 +255,28 @@ def _ui_evidence(out, stage, reply):
         out["took_foreground"]=True
 
 
+def _wait_for_editor(session, opened: dict, editor, checkpoint) -> dict:
+    """The open response describes a slot. The poll describes a window, with no after field."""
+    late = {"no_new_visible_window_yet_call_inspect_plugin_editor", "editor_window_not_identified"}
+    if not editor or opened.get("error") not in late or opened.get("result_unknown"):
+        return opened
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if checkpoint is not None:
+            checkpoint()
+        time.sleep(0.25)
+        observed = session.call(f"inspect_plugin_editor:editor_receipt={editor}")
+        if str(observed.get("editor_receipt", editor)) != str(editor):
+            return {"ok": False, "error": "plugin_editor_receipt_changed", "result_unknown": True}
+        handle = (observed.get("window") or {}).get("handle")
+        if observed.get("ok") is True and handle not in (None, "", 0, "0"):
+            return observed
+        if observed.get("result_unknown") or observed.get("error") not in (*late, None, ""):
+            return observed
+        opened = dict(observed, ok=False, error="editor_window_not_identified")
+    return opened
+
+
 def load_by_browser(
     session: MailboxSession,
     project: Project,
@@ -339,21 +361,20 @@ def load_by_browser(
         out["open_request_id"] = str(opened.get("id"))
         out["editor_parked_offscreen"] = opened.get("parked_offscreen")
         editor = opened.get("editor_receipt")
-        # Build 58: JUCE/OpenGL plug-ins (e.g. Vital) can create their editor window slightly after writeEditGuarded(1.0).
-        # Poll inspect_plugin_editor:editor_receipt=N before giving up, and ALWAYS close any created editor_receipt on error!
-        if opened.get("ok") is not True and editor and opened.get("error") == "no_new_visible_window_yet_call_inspect_plugin_editor":
-            t_wait = time.monotonic() + 5.0
-            while time.monotonic() < t_wait:
-                if checkpoint is not None:
-                    checkpoint()
-                time.sleep(0.25)
-                polled = session.call(f"inspect_plugin_editor:editor_receipt={editor}")
-                if polled.get("ok") is True and (polled.get("after") or {}).get("editor_open") is True:
-                    opened = polled
-                    break
-                if polled.get("error") not in (None, "", "no_new_visible_window_yet_call_inspect_plugin_editor"):
-                    opened = polled
-                    break
+        if opened.get("blocking_editor"):
+            out["blocking_editor"] = opened["blocking_editor"]
+        if opened.get("ok") is not True and editor:
+            try:
+                opened = _wait_for_editor(session, opened, editor, checkpoint)
+            except Exception:
+                # Release only the receipt created by this open. Never close a blocking editor.
+                try:
+                    session.call(_close_wire(project, native_track, track_ref, cid, int(editor)), writes=True)
+                except (BridgeError, ValueError):
+                    pass
+                raise
+            _ui_evidence(out, "inspect_editor", opened)
+            out["editor_parked_offscreen"] = opened.get("parked_offscreen")
         if opened.get("ok") is not True or not editor:
             if opened.get("result_unknown") is True:
                 out["result_unknown"] = True

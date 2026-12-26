@@ -98,6 +98,10 @@ static Row inspect(void*channel,const char*key,RouteRead&memory,bool prepare=fal
   if((uintptr_t)menuInterface!=(list?list+0xc8:0)){r.status="prepared_provider_cache_identity_disagree";return r;}
  }
 
+ // Only the two immediate reads of this menu share page metadata.
+ // Preparation, the host callback and its guard are outside this scope.
+ // The option tree, item states and current destination are always read live.
+ NativeRegionCacheScope regions;
  r.menu=list;r.options=readRoutingBindingOptions(memory,r.binding,true);for(auto&q:r.options.items)r.itemStates.push_back(itemState(memory,q));
  auto second=readRoutingBindingOptions(memory,r.binding,true);int32_t after=0;uintptr_t afterVT=0,afterList=0;
  r.stable=nativeWindowContextRead((uintptr_t)p,&afterVT,8)&&afterVT==r.wrapperVT&&nativeWindowContextRead(r.binding+0x40,&after,4)&&after==r.current&&nativeWindowContextRead(r.binding+0x58,&afterList,8)&&afterList==list&&same(r.options,second);
@@ -117,40 +121,140 @@ static void emit(FILE*f,const Row&r,uintptr_t image){
 static void inspectMixerRoutingDestinations(FILE*f,void*channels,const char*op,unsigned long long requestId=0,const mixer_routing_provider::ScopedOwnedPluginReceiptPermit*receiptPermit=nullptr){
  bool prepare=op&&!strncmp(op,"prepare_mixer_routing_destinations:",35);char canonical[513]{};if(!op||strlen(op)>512){controlError(f,"invalid_mixer_routing_destination_request");return;}strcpy_s(canonical,op);if(prepare)memcpy(canonical,"inspect",7);
  using namespace mixer_routing_provider;unsigned pid=0,serial=0;unsigned long long root=0,epoch=0;char route[8]{};int sendSlot=-1,end=0;
- if(strlen(op)>512||sscanf(canonical,"inspect_mixer_routing_destinations:expected_pid=%u:expected_active_root=%llx:track_id=%llx-%u:route=%7[a-z]:slot=%d%n",&pid,&root,&epoch,&serial,route,&sendSlot,&end)!=6||op[end]||!pid||!root||!epoch||!serial||sendSlot<0||sendSlot>7||(strcmp(route,"input")&&strcmp(route,"output")&&strcmp(route,"send"))||(strcmp(route,"send")&&sendSlot)){controlError(f,"invalid_mixer_routing_destination_request");return;}
+ if(strlen(op)>512||sscanf(canonical,"inspect_mixer_routing_destinations:expected_pid=%u:expected_active_root=%llx:track_id=%llx-%u:route=%7[a-z]:slot=%d%n",&pid,&root,&epoch,&serial,route,&sendSlot,&end)!=6||op[end]||!pid||!root||!epoch||!serial||sendSlot<0||sendSlot>=bridgeSendSlotBound()||(strcmp(route,"input")&&strcmp(route,"output")&&strcmp(route,"send"))||(strcmp(route,"send")&&sendSlot)){controlError(f,"invalid_mixer_routing_destination_request");return;}
  if(pid!=GetCurrentProcessId()||epoch!=controlEpoch){controlError(f,"routing_destination_session_changed");return;}
  NativeProjectActivationRuntime runtime;auto first=runtime.snapshot();auto broker=runtime.brokerRoot();auto check=runtime.snapshot();
  if(!nativeActivationSameRegistry(first,check)||!runtime.brokerAvailable()||first.activeRoot!=root||broker!=root||first.busy||first.blocked){controlError(f,"routing_destination_active_project_changed");return;}
  ProjectRoles owner;if(!owner.acquire(root)){controlError(f,"routing_destination_formal_root_or_canonical_identity_mismatch");return;}BridgeUnknown*project=owner.root;void*channel=pluginResolveChannel(channels,serial);if(!channel){controlError(f,"routing_destination_channel_unavailable");return;}
  const char*historyError=nullptr;void*history=checkedProjectHistory(project,&historyError);using Entry=void*(*)(void*);using Busy=bool(*)(void*);
- if(!history){controlError(f,historyError?historyError:"routing_destination_history_unavailable");return;}if(bridge_edit::historyBusy(slot<Busy>(history,14)(history))){controlError(f,"routing_destination_history_busy");return;}void*top=bridge_edit::top<Entry>(history);
+ if(!history){controlError(f,historyError?historyError:"routing_destination_history_unavailable");return;}const bool takeGroup=history&&slot<Busy>(history,14)(history);
+ if(!history||bridge_edit::groupedBlocks(bridge_edit::historyBusy(takeGroup))){controlError(f,"routing_destination_history_busy");return;}void*top=takeGroup?nullptr:bridge_edit::top<Entry>(history);
  uintptr_t image=(uintptr_t)GetModuleHandleW(nullptr);auto*dos=(IMAGE_DOS_HEADER*)image;auto*nt=(IMAGE_NT_HEADERS64*)(image+dos->e_lfanew);RouteRead memory{copy,nullptr,image,nt->OptionalHeader.SizeOfImage,true};
  std::vector<Row>rows;const char*sendKeys[]={"outputBus","inputBus","bus","destination","target","sendDestination","routingTarget","effectType","routing","busName","sendBus","busID"};
  if(!strcmp(route,"send")){for(auto key:sendKeys){char scoped[64];sprintf_s(scoped,"Sends[%d]:%s",sendSlot,key);rows.push_back(inspect(channel,scoped,memory));}}
  else rows.push_back(inspect(channel,!strcmp(route,"input")?"inputBus":"outputBus",memory));
- bool preparationAttempted=false,preparationVerified=!prepare;std::string preparedKey,preparationError;project_part_repeat::Census midiBefore,midiAfter;
+ bool preparationAttempted=false,preparationVerified=!prepare;
+ unsigned witnessSerial=0;int witnessSlot=-1; bool witnessCalled=false,witnessStable=false;
+ struct WitnessCheck {unsigned serial;int slot;bool called,stable,matched;int selectableCurrent,found;};
+ std::vector<WitnessCheck> witnessChecks;
+ std::string deferred; std::vector<int32_t>witnessChoices;std::string preparedKey,preparationError;
  if(prepare){
   if(!pendingAllowed(receiptPermit))preparationError="finish_pending_receipts_before_UI_cache_prepare";
-  else{midiBefore=project_part_repeat::census(project,(const unsigned char*)image);if(!midiBefore.complete)preparationError=midiBefore.error?midiBefore.error:"complete_known_MIDI_snapshot_required_before_prepare";}
+
   std::vector<const Row*>unique;if(preparationError.empty())for(auto&r:rows)if(r.role&&r.currentKnown){bool duplicate=false;for(auto*old:unique)duplicate|=old->binding==r.binding;if(!duplicate)unique.push_back(&r);}
   if(preparationError.empty()&&unique.size()!=1)preparationError=unique.empty()?"no_supported_typed_routing_binding_to_prepare":"multiple_distinct_typed_routing_bindings_inspect_before_prepare";
   if(preparationError.empty()){
    Row expected=*unique[0];preparedKey=expected.key;
-   // Reuse this operation's complete read-only baseline. The final census below
-   // proves known MIDI preservation across Prepare and its typed postchecks;
-   // both guard calls still freshly verify owner/history/channel identity.
-   auto guard=[&]{auto now=runtime.snapshot();return pendingAllowed(receiptPermit)&&owner.current()&&nativeActivationSameRegistry(first,now)&&runtime.brokerMatches(root)&&checkedProjectHistory(project,&historyError)==history&&!bridge_edit::historyBusy(slot<Busy>(history,14)(history))&&bridge_edit::top<Entry>(history)==top&&pluginResolveChannel(channels,serial)==channel;};
-   Row prepared=inspect(channel,expected.key.c_str(),memory,true,&expected,guard,requestId);preparationAttempted=prepared.preparationAttempted;preparationVerified=prepared.preparationAttempted&&prepared.stable&&prepared.currentKnown&&prepared.current==expected.current&&prepared.binding==expected.binding&&prepared.display==expected.display;
-   if(!preparationVerified)preparationError=prepared.status;
-   midiAfter=project_part_repeat::census(project,(const unsigned char*)image);preparationVerified=preparationVerified&&project_part_repeat::same(midiBefore,midiAfter);
-   if(!preparationVerified&&preparationError.empty())preparationError="known_MIDI_payload_changed_after_prepare";
+   // Recheck the source and prepared binding, including pending operations; no MIDI traversal.
+   auto guard=[&]{auto now=runtime.snapshot();return pendingAllowed(receiptPermit)&&owner.current()&&nativeActivationSameRegistry(first,now)&&runtime.brokerMatches(root)&&checkedProjectHistory(project,&historyError)==history&&slot<Busy>(history,14)(history)==takeGroup&&pluginResolveChannel(channels,serial)==channel;};
+   // Cubase 15 can select another destination while preparing a send menu
+   // whose current sidechain receiver is temporarily disabled. Preview only
+   // an actually vacant sibling first. Its choices are never used as the
+   // requested slot's setting tokens. No speculative set/restore cycle.
+   if(!strcmp(route,"send")&&expected.current!=0){
+    deferred="no_free_send_for_safe_refresh";
+    const auto suffix=expected.key.find("]:");
+    // Prefer our own channel. A full rack can still be rerouted: a
+    // vacant send of a peer can prove that the old bus still exists.
+    // The target slot must itself offer any destination used to write.
+    const auto total=slot<int32_t(*)(void*)>(channels,10)(channels);
+    const int stop=total>=0&&total<=bridge_ceiling::kMixerChannels?total:0;
+    // A peer can be the receiver being checked. Its own feedback
+    // prevention omits the current destination. In that one ambiguous case
+    // look on a second distinct peer before deferring the refresh.
+    witnessChecks.reserve(2);
+    unsigned triedPeer=0;
+    for(int ci=-1;ci<stop;++ci){
+     if(witnessSlot>=0&&(!preparationError.empty()||deferred!="unconfirmed_on_peer_send"||triedPeer>=2))break;
+     auto* node=ci<0?channel:slot<void*(*)(void*,int32_t)>(channels,11)(channels,ci);
+     if(!node||(ci>=0&&node==channel))continue;
+     // Compare the same channel role. A peer cannot establish cycle
+     // eligibility for a group/FX bus, so never use it as a writer.
+     const char* ours=slot<const char*(*)(void*)>(channel,3)(channel);
+     const char* kind=slot<const char*(*)(void*)>(node,3)(node);
+     if(!ours||!kind||strcmp(ours,kind))continue;
+     const int index=handleFor(node);if(index<0)continue;
+     const unsigned candidateSerial=channelHandles[index].serial;
+     if(!candidateSerial||(ci>=0&&candidateSerial==witnessSerial))continue;
+     for(int i=0;suffix!=std::string::npos&&i<bridgeSendSlotBound();++i){
+     if(node==channel&&i==sendSlot)continue;
+     auto key=std::string("Sends[")+std::to_string(i)+expected.key.substr(suffix);
+     Row free=inspect(node,key.c_str(),memory);
+     if(!free.stable||!free.role||!free.provider||!free.currentKnown||free.current!=0||free.binding==expected.binding)continue;
+     if(ci>=0)++triedPeer;
+     auto witnessGuard=[&](){return guard()&&(node==channel||pluginResolveChannel(channels,candidateSerial)==node);};
+     Row test=inspect(node,key.c_str(),memory,true,&free,witnessGuard,requestId);
+     const bool called=test.preparationAttempted;
+     const bool preserved=called&&test.provider&&test.stable&&test.currentKnown&&test.current==0&&test.binding==free.binding&&test.display==free.display;
+     witnessChecks.push_back({candidateSerial,i,called,preserved,test.options.selectedMatched,-1,-1});
+     // Keep the legacy scalar fields attached to the last actual call. A
+     // declined second check must not erase a completed first preparation.
+     if(called||!witnessCalled){
+      witnessCalled=called;witnessStable=preserved;witnessSlot=i;witnessSerial=candidateSerial;
+     }
+     if(!preserved){
+      deferred="free_send_menu_unavailable";
+      if(called)preparationError="free_send_context_changed_inspect_no_retry";
+      break;
+     }
+     if(!test.options.available||test.options.truncated||test.itemStates.size()!=test.options.items.size()){
+      deferred="free_send_menu_incomplete";break;
+     }
+     // The no-bus ID (0) is also used by non-selectable separators.
+     // A matched raw tag alone cannot validate the unused witness slot.
+     bool complete=true;int found=0,selectableCurrent=0;
+     for(size_t j=0;j<test.options.items.size();++j){
+      const auto& st=test.itemStates[j];const auto& q=test.options.items[j];
+      if(!st.known){complete=false;continue;}
+      if(!st.selectable)continue;
+      if(!q.idKnown){complete=false;continue;}
+      witnessChoices.push_back(q.id);found+=int(q.id==expected.current);
+      selectableCurrent+=int(q.id==test.current);
+     }
+     if(complete){witnessChecks.back().selectableCurrent=selectableCurrent;witnessChecks.back().found=found;}
+     if(!complete||!test.options.selectedMatched||!selectableCurrent){witnessChoices.clear();deferred="free_send_menu_incomplete";}
+     else if(found>1){witnessChoices.clear();deferred="original_destination_ambiguous";}
+     else if(found==1)deferred.clear();
+     else deferred=ci<0?"original_destination_not_offered":"unconfirmed_on_peer_send";
+     // Peers can have different cycle constraints. Never use their menus
+     // to filter or manufacture choices on the requested channel.
+     if(ci>=0)witnessChoices.clear();
+     break;
+     }
+    }
+   }
+   if(deferred.empty()){
+    Row prepared=inspect(channel,expected.key.c_str(),memory,true,&expected,guard,requestId);
+    preparationAttempted=prepared.preparationAttempted;preparationVerified=prepared.preparationAttempted&&prepared.stable&&prepared.currentKnown&&prepared.current==expected.current&&prepared.binding==expected.binding&&prepared.display==expected.display;
+    if(!preparationVerified)preparationError=prepared.status;
+   }
    for(auto&r:rows)r=inspect(channel,r.key.c_str(),memory);
+   if(!deferred.empty()&&preparationError.empty()){
+    for(const auto&r:rows)if(r.key==expected.key)preparationVerified=guard()&&r.stable&&r.role&&r.provider&&r.currentKnown&&r.current==expected.current&&r.binding==expected.binding&&r.display==expected.display;
+    if(!preparationVerified)preparationError="original_send_changed_during_passive_observation";
+   }
   }
  }
- auto tail=runtime.snapshot();bool stable=owner.current()&&nativeActivationSameRegistry(first,tail)&&runtime.brokerMatches(root)&&checkedProjectHistory(project,&historyError)==history&&!bridge_edit::historyBusy(slot<Busy>(history,14)(history))&&bridge_edit::top<Entry>(history)==top;
+ auto tail=runtime.snapshot();bool stable=owner.current()&&nativeActivationSameRegistry(first,tail)&&runtime.brokerMatches(root)&&checkedProjectHistory(project,&historyError)==history&&pluginResolveChannel(channels,serial)==channel;
+ stable=stable&&slot<Busy>(history,14)(history)==takeGroup;
+ const bool historySame=stable&&!takeGroup&&bridge_edit::top<Entry>(history)==top;
  stable=stable&&preparationVerified&&(!prepare||pendingAllowed(receiptPermit));
- bool typed=false,cache=false,complete=stable;for(auto&r:rows)if(r.role){typed=true;cache|=r.options.available;complete&=r.stable&&r.options.available&&!r.options.truncated&&!r.options.items.empty()&&r.options.selectedMatched;for(auto&q:r.options.items)complete&=q.idKnown&&q.nameKnown&&q.submenuKnown;}
- fprintf(f,"\"read_only\":%s,\"UI_cache_preparation_requested\":%s,\"ui_cache_preparation_attempted\":%s,\"controlled_project_state_unchanged\":%s,\"known_MIDI_payload_snapshot_unchanged\":%s,\"prepared_parameter_key\":",prepare?"false":"true",prepare?"true":"false",preparationAttempted?"true":"false",preparationVerified?"true":"false",prepare&&preparationVerified?"true":"false");jsonString(f,preparedKey.empty()?nullptr:preparedKey.c_str());fprintf(f,",\"menu_preparation_called\":%s",preparationAttempted?"true":"false");fputs(",\"preparation_error\":",f);jsonString(f,preparationError.empty()?nullptr:preparationError.c_str());fputc(',',f);
- fprintf(f,"\"ok\":%s,\"active_root\":\"%llx\",\"track_id\":\"%llx-%u\",\"route\":",stable?"true":"false",root,epoch,serial);jsonString(f,route);fprintf(f,",\"slot\":%d,\"same_project_and_history_verified\":%s,\"typed_provider_found\":%s,\"cached_options_available\":%s,\"enumeration_complete\":%s,\"parameters\":[",sendSlot,stable?"true":"false",typed?"true":"false",cache?"true":"false",typed&&complete?"true":"false");
+ fprintf(f,"\"history_grouped\":%s,",takeGroup?"true":"false");
+ fprintf(f,"\"witness_channel_serial\":%u,\"guarded_send_menu_v1\":true,\"send_witness_slot\":%d,\"send_witness_called\":%s,\"send_witness_stable\":%s,\"refresh_deferred\":",witnessSerial,witnessSlot,witnessCalled?"true":"false",witnessStable?"true":"false");
+ jsonString(f,deferred.empty()?nullptr:deferred.c_str());
+ fputs(",\"send_witness_checks\":[",f);
+ for(size_t i=0;i<witnessChecks.size();++i){
+  const auto& w=witnessChecks[i];
+  fprintf(f,"%s{\"channel_serial\":%u,\"slot\":%d,\"called\":%s,\"stable\":%s,\"current_matched_in_cache\":%s",
+          i?",":"",w.serial,w.slot,w.called?"true":"false",w.stable?"true":"false",w.found<0?"null":w.matched?"true":"false");
+  if(w.found>=0)fprintf(f,",\"selectable_current_count\":%d,\"destination_match_count\":%d",w.selectableCurrent,w.found);
+  fputc('}',f);
+ }
+ fputs("],\"witness_selectable_ids\":[",f);
+ for(size_t wi=0;wi<witnessChoices.size();++wi)fprintf(f,"%s%d",wi?",":"",witnessChoices[wi]);
+ fputs("],",f);
+ bool typed=false,cache=false,complete=stable&&deferred.empty();for(auto&r:rows)if(r.role){typed=true;cache|=r.options.available;complete&=r.stable&&r.options.available&&!r.options.truncated&&!r.options.items.empty()&&r.options.selectedMatched;for(auto&q:r.options.items)complete&=q.idKnown&&q.nameKnown&&q.submenuKnown;}
+ fprintf(f,"\"read_only\":%s,\"UI_cache_preparation_requested\":%s,\"ui_cache_preparation_attempted\":%s,\"controlled_project_state_unchanged\":%s,\"known_MIDI_payload_snapshot_unchanged\":null,\"midi_census_performed\":false,\"owner_history_unchanged\":%s,\"prepared_parameter_key\":",prepare?"false":"true",prepare?"true":"false",(witnessCalled||preparationAttempted)?"true":"false",preparationVerified?"true":"false",takeGroup?"null":historySame?"true":"false");jsonString(f,preparedKey.empty()?nullptr:preparedKey.c_str());fprintf(f,",\"menu_preparation_called\":%s",preparationAttempted?"true":"false");fputs(",\"preparation_error\":",f);jsonString(f,preparationError.empty()?nullptr:preparationError.c_str());fputc(',',f);
+ fprintf(f,"\"ok\":%s,\"active_root\":\"%llx\",\"track_id\":\"%llx-%u\",\"route\":",stable?"true":"false",root,epoch,serial);jsonString(f,route);fprintf(f,",\"slot\":%d,\"same_project_and_history_verified\":%s,\"same_route_owner_verified\":%s,\"typed_provider_found\":%s,\"cached_options_available\":%s,\"enumeration_complete\":%s,\"parameters\":[",sendSlot,takeGroup?"null":historySame?"true":"false",stable?"true":"false",typed?"true":"false",cache?"true":"false",typed&&complete?"true":"false");
  for(size_t i=0;i<rows.size();++i){if(i)fputc(',',f);emit(f,rows[i],image);}fputs("],\"source\":\"owned_HostParameter_exact_VSTBusValue_formal_QI_menu_provider_cached_tree\",\"routing_setter_called\":false,\"project_writes\":0,\"destination_assignment_available\":false,\"empty_cache_means_zero_options\":false,\"raw_float_is_destination_id\":false,\"error\":",f);jsonString(f,stable?nullptr:"project_or_history_changed_during_read");fputc('}',f);
 }

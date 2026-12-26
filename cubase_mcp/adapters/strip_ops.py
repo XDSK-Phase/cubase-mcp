@@ -1,15 +1,16 @@
-"""Background-safe Cubase Channel Strip inspection, empty-slot module loading, and batch parameter editing."""
+"""Background-safe Cubase Channel Strip inspection, module loading and replacement, and batch parameter editing."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
 import math
+import re
 import struct
 import time
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
-from ..core.mailbox import BridgeError, MailboxSession
+from ..core.mailbox import BridgeError, MailboxSession, ModalDialogUp
 from ..core.plugins import _channel_address
 
 if TYPE_CHECKING:
@@ -187,6 +188,111 @@ def read_channel_strip(
     return ChannelStripState(channel_id=channel_id, modules=modules)
 
 
+_REPLACE_OPS = ("replace_nonempty_strip_module", "retain_nonempty_strip_module", "restore_nonempty_strip_module")
+
+
+def supports_strip_replacement(project: Project) -> bool:
+    return all(project.supports(op) for op in _REPLACE_OPS)
+
+
+def replace_strip_module(
+    session: MailboxSession, project: Project, channel_id: str, slot_index: int,
+    option: StripModuleOption, options: list[StripModuleOption],
+    checkpoint: Callable[[], None] | None = None,
+) -> dict:
+    """Use Cubase's direct selection. Never clear/load or replay a write of uncertain outcome."""
+    if type(slot_index) is not int or not 0 <= slot_index < _STRIP_SLOT_COUNT:
+        raise ValueError("Channel Strip slot_index must be 0..5.")
+    item = option["item_id"]
+    target = option.get("class_id")
+    if (type(item) is not int or not 1 <= item <= 2147483647 or not isinstance(target, str)
+            or re.fullmatch(r"[0-9a-fA-F]{32}", target) is None or int(target, 16) == 0):
+        raise ValueError("Choose a loaded-module option from this slot's menu. For removal use clear_module.")
+    native, _ = _channel_address(project, channel_id)
+    selector = f"{native}:section=Strips:slot={slot_index}"
+    result = dict(channel_id=channel_id, slot_index=slot_index, native_item_id=item,
+                  operation="replace_module", requested=option, status="incomplete", submitted=False)
+    if not supports_strip_replacement(project):
+        return dict(result, error="strip_replacement_unavailable_on_this_bridge",
+                    hint="Direct replace, retain and restore are required. The occupied slot was left intact.")
+    sel = session.call(f"inspect_strip_module_selection:{selector}")
+    before = sel.get("selected_class_id")
+    result["before"] = {
+        "class_id": before, "child_count": sel.get("child_count"),
+        "module_name": sel.get("actual_name") or next((o.get("label") for o in options
+            if before and (o.get("class_id") or "").upper() == str(before).upper()), None),
+    }
+    if sel.get("ok") is not True or sel.get("child_count") != 1 or not before:
+        return dict(result, error=sel.get("error") or "one_loaded_strip_module_required",
+                    hint="Read the slot again. Use load_empty_module for an empty slot.")
+    if str(before).upper() == target.upper():
+        return dict(result, status="no_change", after=result["before"], module_name=result["before"]["module_name"])
+    # Native replace and restore use an unprefixed channel selector. Only the
+    # retain verb takes expected_pid/root:track_id=... . Keep the mailbox lease
+    # through settlement. A pending predecessor is never ours to compensate.
+    try:
+        changed = session.call(f"replace_nonempty_strip_module:{selector}:native_item_id={item}",
+                               writes=True, checkpoint=checkpoint)
+    except BridgeError as exc:
+        return dict(result, error=str(exc), request_id=str(exc.request_id) if exc.request_id else None,
+                    outcome=exc.outcome, submitted=False if exc.outcome == "not_submitted" else None,
+                    result_unknown=exc.outcome == "unknown", automatic_retry_allowed=False)
+    result.update(request_id=str(changed["id"]), submitted=changed.get("formal_selection_submitted"),
+                  receipt_pending=changed.get("restore_receipt_available"))
+    for key in ("original_binary_bytes", "original_binary_sha256", "binary_archive_path", "selection_result",
+                "replacement_after_owned", "native_undo_verified", "project_persistence_verified", "DSP_audio_verified"):
+        if key in changed:
+            result[key] = changed[key]
+    if result["submitted"] is not True:
+        return dict(result, error=changed.get("error") or "strip_replacement_not_confirmed",
+                    result_unknown=result["submitted"] is None and changed.get("ok") is not False)
+    result["automatic_retry_allowed"] = False
+    if not (result["receipt_pending"] is True and changed.get("replacement_after_owned") is True):
+        return dict(result, error=changed.get("error") or "strip_replacement_ownership_unverified",
+                    result_unknown=True)
+    if changed.get("ok") is True:
+        try:
+            kept = session.call(f"retain_nonempty_strip_module:{project.wire}:track_id={selector}", writes=True)
+        except (BridgeError, ModalDialogUp) as exc:
+            return dict(result, error=str(exc), failed_stage="retain", result_unknown=True,
+                        retain_request_id=str(exc.request_id) if exc.request_id else None,
+                        receipt_pending=None if exc.outcome == "unknown" else True)
+        result.update(retain_request_id=str(kept["id"]), receipt_pending=kept.get("receipt_pending"))
+        after = kept.get("after") or {}
+        result["after"] = after
+        if (kept.get("ok") is True and kept.get("receipt_released") is True
+                and kept.get("effect_verified") is True and kept.get("receipt_pending") is False
+                and kept.get("slot") == slot_index and after.get("empty") is False
+                and str(after.get("selected_class_id")).upper() == target.upper()):
+            return dict(result, status="applied", module_name=option.get("label"), class_id=after["selected_class_id"],
+                        effect_verified=True, receipt_released=True, restore_receipt_available=False,
+                        archive_available=bool(changed.get("binary_archive_path")),
+                        history_note="The pending restore expired on retain. Archive metadata is evidence, not a verified Undo.")
+        result.update(error=kept.get("error") or "strip_retain_or_class_unverified", failed_stage="retain",
+                      result_unknown=True)
+        # Most refusals mean that the project, owner or binary has changed.
+        # Restore only a definitely pending unchanged receipt (journal failure).
+        if not (kept.get("error") == "strip_retain_journal_failed" and kept.get("receipt_pending") is True
+                and kept.get("receipt_released") is False and kept.get("result_unknown") is False):
+            return result
+    else:
+        result.update(error=changed.get("error") or "strip_replace_failed", failed_stage="replace")
+    # The native operation rechecks receipt kind, lease, target, CID and full
+    # before/after bytes. A failed restore is reported once, never retried.
+    try:
+        recovered = session.call(f"restore_nonempty_strip_module:{selector}", writes=True)
+    except (BridgeError, ModalDialogUp) as exc:
+        return dict(result, restore_error=str(exc), result_unknown=True,
+                    restore_request_id=str(exc.request_id) if exc.request_id else None,
+                    receipt_pending=None if exc.outcome == "unknown" else True)
+    restored = (recovered.get("original_full_component_state_restored") is True
+                and recovered.get("restore_receipt_available") is False)
+    result.update(restore_request_id=str(recovered["id"]), restored=restored,
+                  receipt_pending=recovered.get("restore_receipt_available"), result_unknown=not restored,
+                  outcome="restored" if restored else "unknown", restore_error=recovered.get("error"))
+    return result
+
+
 def load_empty_strip_slot(
     session: MailboxSession,
     project: Project,
@@ -202,13 +308,12 @@ def load_empty_strip_slot(
         raise ValueError("native_item_id must be an integer in 1..2147483647.")
     native, _ = _channel_address(project, channel_id)
 
-    # Refuse occupied slots upfront because replace_nonempty_strip_module has NO retain in 57f1!
+    # Older clients use this action specifically to avoid replacing a module.
     sel = session.call(f"inspect_strip_module_selection:{native}:section=Strips:slot={slot_index}")
     if sel.get("ok") is True and int(sel.get("child_count") or 0) > 0:
-        raise BridgeError(
-            f"Channel Strip slot {slot_index} is already occupied ({sel.get('actual_name')!r}). "
-            "Bridge build 57f1 only supports retained loading into EMPTY strip slots (replace_nonempty_strip_module lacks retain)."
-        )
+        follow = ("Use action='replace_module' to switch the module." if supports_strip_replacement(project)
+                  else "This bridge does not expose direct replacement with retain and restore.")
+        raise BridgeError(f"Channel Strip slot {slot_index} is occupied. {follow}")
 
     result: StripLoadResult = {
         "channel_id": channel_id,

@@ -24,6 +24,8 @@ ZERO_EFFECT_CODES = frozenset({"no_change_requested"})
 
 # (operation -> codes) whose raw reply an adapter needs: it retries, falls back or words a better message itself.
 ADAPTER_HANDLED: dict[str, frozenset[str]] = {
+    "set_transport_playback": frozenset({"transport_precondition_changed",
+                                         "transport_active_project_unavailable_or_changed"}),
     # audio_event_ops.explain_audio_edit_refusal words the volume-model refusals (deploy 33: fades are copied natively).
     "duplicate_audio_event": frozenset({"source_audio_duplicate_requires_exact_owned_empty_volume_curve_model"}),
     "split_audio_event": frozenset({"source_audio_split_requires_exact_owned_empty_volume_curve_model"}),
@@ -91,6 +93,14 @@ def is_prewrite_refusal(operation: str, reply: dict) -> bool:
     if not isinstance(reply, dict) or reply.get("ok") is not False or _holds_receipt(reply):
         return False
     code = reply.get("error")
+    if operation == "set_transport_playback" and code in ("transport_precondition_changed",
+                                                         "transport_active_project_unavailable_or_changed"):
+        # transport_quick refuses at dispatch before invoking the command. This
+        # native result uses accepted=false instead of a submission count.
+        return (reply.get("submitted") is False and reply.get("accepted") is False
+                and reply.get("submit_count",0) == 0 and not reply.get("result_unknown")
+                and not reply.get("effect_verified") and not reply.get("receipt_pending")
+                and not reply.get("write_attempted") and reply.get("outcome") != "unknown")
     if isinstance(code, str) and code in ZERO_EFFECT_CODES:
         return True
     return (isinstance(code, str) and code in load_registry().get(operation, {})) or attests_not_submitted(reply)
@@ -125,6 +135,16 @@ def refusal_for(operation: str, reply: dict) -> tuple[str, str] | None:
     code = reply.get("error") if isinstance(reply.get("error"), str) and reply.get("error") else "refused"
     if code in ZERO_EFFECT_CODES or code in ADAPTER_HANDLED.get(operation, ()):
         return None
+    if code in ("pending_mutation_before_split", "pending_mutation_before_track_color"):
+        kind = reply.get("blocked_by_kind")
+        rid = str(reply.get("blocked_by_request_id", ""))
+        detail = f" ({kind})" if isinstance(kind, str) and kind.isascii() and kind.isidentifier() else ""
+        if rid.isascii() and rid.isdecimal() and 0 < len(rid) <= 20:
+            return code, f"An earlier operation{detail} is still pending. Inspect project_history(request_id='{rid}') first."
+        return code, f"An earlier operation{detail} is still pending. Check the outstanding receipt first."
+    if code in ("split_host_busy", "native_mailbox_thread_and_resolved_pending_mutations_required",
+                "canonical_track_color_request_and_idle_host_required"):
+        return code, "Check the pending edits and the Cubase window. The host may still be busy."
     if operation == "set_project_track_color" and code in _COLOR_HINTS:
         return code, _COLOR_HINTS[code]
     row = load_registry().get(operation, {}).get(code)

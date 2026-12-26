@@ -90,7 +90,7 @@ bool owned(){return false;}
 bool sameActiveProject(const Request&){return true;}
 bool pendingOnly(int){return true;}
 bool categoryAccepts(const Snapshot&,const NativePluginUID&){return true;}
-bool capture(void*,const Request&,Snapshot& dst,const char*&,project_track_tree::TrackRoute&){dst=initial;return true;}
+bool capture(void*,const Request&,Snapshot& dst,const char*&,project_track_tree::TrackRoute&,bool){dst=initial;return true;}
 }
 #include "plugin-load-preparation.inc"
 #undef GetForegroundWindow
@@ -133,7 +133,7 @@ int main() {
     if(i==25){assert(!strcmp(writer.authorize(i,clear.c_str()),"plugin_intent_request_changed"));writer.finish();++denied;continue;}
     if(i==26){assert(!strcmp(writer.authorize(i,wire.c_str()),"plugin_write_ahead_not_durable"));writer.finish();++denied;continue;}
     assert(!writer.authorize(i,wire.c_str()));
-    Snapshot fresh=initial;auto foreground=fg;unsigned char options[2]{fixturePrefs[0],fixturePrefs[1]};
+    Snapshot fresh=initial;const auto previousForeground=fg;const auto previousPref=fixturePrefs[0];
     switch(i){
       case 5:fresh.empty=false;break;
       case 6:fresh.device++;break;
@@ -148,19 +148,21 @@ int main() {
       case 15:fresh.activation.componentActive=false;break;
       case 16:fresh.category++;break;
       case 17:fresh.channel=(void*)121;break;
-      case 18:options[0]++;break;
-      case 19:foreground=nullptr;break;
+      case 18:fixturePrefs[0]++;break;
+      case 19:fg=nullptr;break;
       case 20:tr.position=34;break;
       case 21:tr.recording=true;break;
       case 22:tr.playing=true;break;
       case 23:bridgeStopping=true;break;
       case 24:fresh.cid.value[0]='7';break;
     }
-    auto take=[&]{return takePrepared(i,q,q.action==Action::Clear?0:i,q.action==Action::Clear?"before_clear":"before_load",wanted,fresh,foreground,options);};
-    if(i<=4){assert(take());assert(!take());accepted++;}else{assert(!take());++denied;}
+    auto take=[&]{return takePrepared(i,q,q.action==Action::Clear?0:i,q.action==Action::Clear?"before_clear":"before_load",wanted,fresh);};
+    // Editor focus, preference changes, playback and seeks do not change the target.
+    if(i<=4||i==13||i==18||i==19||i==20||i==22){assert(take());assert(!take());accepted++;}else{assert(!take());++denied;}
+    fg=previousForeground;fixturePrefs[0]=previousPref;
     bridgeStopping=false;writer.finish();
  }
- assert(accepted==4&&denied==22);
+ assert(accepted==9&&denied==17);
  unsigned total=0,powerCalls=0;
  for(unsigned i=0;i<64;i++){
     using namespace p0_background_plugin_load_power;

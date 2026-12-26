@@ -1,4 +1,5 @@
 #include "bridge-collection-ceiling.hpp"
+#include "p0_channel_automation_profile.hpp"
 #include "native-event-iterator-generic.hpp"
 // Original offline candidate. Borrowed getters remain protected by retained nativeIdentity.
 // Requires existing BridgeUnknown, UID, OK, slot<T>, readableNative and automationLaneProfileVerified.
@@ -82,7 +83,15 @@ static bool automationResolveFormalSymbolPrimaryV9(BridgeUnknown*owner,BridgeUnk
  // Actual constructor stores this owner_access at primary+48. Verify role; do not
  // substitute the separate project native-record interface at its own +40.
  bool role=(uintptr_t)owner==(uintptr_t)primary+0x48;
- bool profile=role&&automationMethodRvaV2(primary,54,base,automation1530::formalSymbolWrapper)&&automationMethodRvaV2(primary,114,base,automation1530::formalSymbolDispatch);
+ // The legacy channel_volume reader must recognise exactly the same
+ // VCA pair as channel_lane. A different dispatch on an audio owner is
+ // still not a VCA. Retain the shared wrapper and owner checks above.
+ uintptr_t primaryTable=0,accessTable=0;
+ if(readableNative(primary,sizeof(primaryTable))) memcpy(&primaryTable,primary,sizeof(primaryTable));
+ if(readableNative(owner,sizeof(accessTable))) memcpy(&accessTable,owner,sizeof(accessTable));
+ const bool vca=primaryTable==base+p0_channel_automation::vcaPrimary && accessTable==base+p0_channel_automation::vcaAccess;
+ const auto dispatch=vca?p0_channel_automation::vcaFormalDispatch:automation1530::formalSymbolDispatch;
+ bool profile=role&&automationMethodRvaV2(primary,54,base,automation1530::formalSymbolWrapper)&&automationMethodRvaV2(primary,114,base,dispatch);
  if(!profile){primary->release();return false;}*out=primary;return true;
 }
 static AutomationFormalKeyV2 automationFindOwnerKeyV2(BridgeUnknown*owner,const char*formalSymbol,uintptr_t base){
@@ -235,11 +244,18 @@ static void pluginOwnerResolveForTarget(BridgeUnknown*g,int depth,uintptr_t base
  auto id=pluginLaneCanonical(pair.collection);if(!id){pluginOwnerCollectionFailure(s,g,depth,"target_collection_canonical_QI",cq,vt,m6,m7);return;}
  if(!s.collection){s.collection=pair.collection;pair.collection=nullptr;s.canonicalCollection=id;}else{if(id!=s.canonicalCollection)pluginOwnerCollectionFailure(s,g,depth,"target_collection_identity_conflict",cq,vt,m6,m7);id->release();}
 }
-static void pluginOwnerCollectionWalk(BridgeUnknown*g,int depth,uintptr_t base,PluginOwnerCollectionScan&s){
+static void pluginOwnerCollectionBranch(BridgeUnknown*g,int depth,uintptr_t base,PluginOwnerCollectionScan&s){
  if(!g)return;if(depth>(int)bridge_ceiling::kNestingDepth||s.walked>=(int)bridge_ceiling::kProjectNodes){s.truncated=true;s.truncationReason=depth>(int)bridge_ceiling::kNestingDepth?"owner_hierarchy_depth_budget":"owner_total_traversal_budget";return;}for(int i=0;i<depth;++i)if(s.ancestors[i]==g){s.cycle=true;return;}s.ancestors[depth]=g;++s.walked;
  pluginOwnerResolveForTarget(g,depth,base,s);if(s.failed)return;auto it=slot<BridgeUnknown*(*)(void*)>(g,28)(g);if(!it)return;if(depth==8){if(!slot<bool(*)(void*)>(it,4)(it)){s.truncated=true;s.truncationReason="owner_hierarchy_depth_budget";}it->release();return;}
  // Visit every iterator child; the existing complete-tree work/depth guards remain.
- bool ended=false;for(int i=0;;++i){if(slot<bool(*)(void*)>(it,4)(it)){ended=true;break;}auto raw=slot<BridgeUnknown*(*)(void*)>(it,3)(it);BridgeUnknown*child=nullptr;auto qr=raw?raw->query(genericEventID,(void**)&child):NO_INTERFACE;if(raw&&qr!=OK&&!child&&nativeIteratorRecoverStreamGeneric(g,raw,it,qr,(const unsigned char*)base,&child))qr=OK;if(qr!=OK||!child){if(child)child->release();pluginOwnerCollectionFailure(s,g,depth,"child_generic_QI",qr);break;}s.path[depth]=i;pluginOwnerCollectionWalk(child,depth+1,base,s);child->release();if(s.failed||s.truncated||s.cycle)break;}if(!ended&&!s.failed&&!s.cycle&&!s.truncated)ended=slot<bool(*)(void*)>(it,4)(it);if(!ended&&!s.failed&&!s.cycle)s.truncated=true;it->release();
+ bool ended=false;for(int i=0;;++i){if(slot<bool(*)(void*)>(it,4)(it)){ended=true;break;}auto raw=slot<BridgeUnknown*(*)(void*)>(it,3)(it);BridgeUnknown*child=nullptr;auto qr=raw?raw->query(genericEventID,(void**)&child):NO_INTERFACE;if(raw&&qr!=OK&&!child&&nativeIteratorRecoverStreamGeneric(g,raw,it,qr,(const unsigned char*)base,&child))qr=OK;if(qr!=OK||!child){if(child)child->release();pluginOwnerCollectionFailure(s,g,depth,"child_generic_QI",qr);break;}s.path[depth]=i;pluginOwnerCollectionBranch(child,depth+1,base,s);child->release();if(s.failed||s.truncated||s.cycle)break;}if(!ended&&!s.failed&&!s.cycle&&!s.truncated)ended=slot<bool(*)(void*)>(it,4)(it);if(!ended&&!s.failed&&!s.cycle)s.truncated=true;it->release();
+}
+// Inspect a complete owner tree in one bounded region-query scope. The
+// existing iterator, identity and uniqueness checks still run at every visit.
+// This scope never spans an edit, message pump, or the next comparison.
+static void pluginOwnerCollectionWalk(BridgeUnknown* g, int depth, uintptr_t base, PluginOwnerCollectionScan& scan) {
+ NativeRegionCacheScope regions;
+ pluginOwnerCollectionBranch(g, depth, base, scan);
 }
 static void pluginOwnerEmitFailure(FILE*f,const PluginOwnerCollectionScan&s,uintptr_t base){if(!s.failureStage){fputs("null",f);return;}fprintf(f,"{\"host_image_base\":\"%llx\",\"stage\":",(unsigned long long)base);jsonString(f,s.failureStage);fprintf(f,",\"QI_result\":%d,\"depth\":%d,\"path\":[",(int)s.failureQI,s.failureDepth);for(int i=0;i<s.failureDepth&&i<8;++i){if(i)fputc(',',f);fprintf(f,"%d",s.failurePath[i]);}fprintf(f,"],\"generic_VT\":\"%llx\",\"identity_VT\":\"%llx\",\"slot6\":\"%llx\",\"slot7\":\"%llx\",\"code_identity_kind\":\"absolute_session_code_tokens\"}",(unsigned long long)s.failureGenericVT,(unsigned long long)s.failureIdentityVT,(unsigned long long)s.failureSlot6,(unsigned long long)s.failureSlot7);(void)base;}
 static bool pluginOwnerCollectionComplete(const PluginOwnerCollectionScan&s){return !s.failed&&!s.truncated&&!s.cycle&&s.matches==1&&s.collection&&s.canonicalCollection;}

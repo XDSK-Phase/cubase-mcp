@@ -47,7 +47,8 @@ namespace p0_audio_event_properties{
  struct ProjectFrame {bool open(const Scope&){return issue!=2;}bool unchangedHistory(){return issue!=3;}};
  bool profile(uintptr_t){assert(inside==1);return issue!=8;}
  double linearGain(int){return 0.5;}
- void emitProperties(FILE*f,const audio_event_geometry::Audio&){assert(!inside);fputs("{\"gain\":0.5}",f);}
+ struct PropertyView {audio_event_geometry::Audio* direct;};
+ void emitProperties(FILE*f,const PropertyView& event,const ProjectFrame* frame){assert(frame && event.direct && !inside);fputs("{\"gain\":0.5}",f);}
 }
 namespace p0_audio_event_fades{
  bool profile(uintptr_t){assert(inside==1);return issue!=9;}

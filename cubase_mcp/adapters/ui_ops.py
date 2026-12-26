@@ -204,10 +204,20 @@ def classify(window: dict) -> tuple[str | None, list[dict]]:
     return None, []
 
 
+def _input_overlay(w: dict) -> bool:
+    if "system_overlay" in w:
+        return w["system_overlay"] is True
+    # Legacy 15 ui_windows includes class/thread/owner/controls but no overlay flag.
+    return (w.get("class") in ("UAC Input Indicator", "UAC_InputIndicatorOverlayWnd")
+            and w.get("ui_thread") is False and w.get("owner") in (0, "0")
+            and w.get("title") == "" and (w.get("standard_controls") or {}).get("buttons") == 0
+            and not w.get("buttons"))
+
+
 def dialogs(rows: list[dict]) -> list[dict]:
     out = []
     for w in rows:
-        if not w.get("visible") or not w.get("enabled"):
+        if _input_overlay(w) or not w.get("visible") or not w.get("enabled"):
             continue
         if not (w.get("likely_modal") or (w.get("owner") not in (None, "0"))):
             continue
@@ -490,7 +500,7 @@ def _lifecycle_windows(rows: list[dict], *, ignore_progress: bool = False) -> li
     """Include unlabelled modals and Windows file pickers, even if dialogs() cannot name their buttons."""
     found = []
     for w in rows:
-        if not w.get("visible"):
+        if _input_overlay(w) or not w.get("visible"):
             continue
         rule = classify(w)[0]
         if ignore_progress and load_progress.is_progress(w, opening=True):
@@ -855,9 +865,15 @@ UI_THREAD = frozenset({"File|Close", "File|Quit", "AddTrack|Chord", "AddTrack|Te
 
 
 def command_policy(category: str, command: str) -> str:
+    # R11 dispatches this handler even on a state query. Never probe it.
+    if category.split("\0", 1)[0].strip().casefold() == "mixconsole history":
+        return "unsafe_state_probe"
     pair = f"{category}|{command}"
     if pair in LIFECYCLE:
         return "lifecycle"
+    from ..core.command_denylist import classify
+    if pair not in UI_THREAD and (policy := classify(category, command)):
+        return policy
     if pair in SAFE_EXACT or category in SAFE_CATEGORIES:
         return "verified_safe"
     return "unverified"
@@ -868,7 +884,8 @@ def command_wire(category: str, command: str) -> str:
 
 
 def runs_on_ui_thread(category: str, command: str) -> bool:
-    return f"{category}|{command}" in UI_THREAD or category == "Window Zones"
+    return (f"{category}|{command}" in UI_THREAD or category == "Window Zones" or
+            command_policy(category, command) in ("native_edit", "dialog"))
 
 
 # ---- capture ----------------------------------------------------------------------------------------

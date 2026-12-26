@@ -63,7 +63,7 @@ struct Input {
             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         return file && fileIdentity(file.value, identity) && normalizedLocal(file.value, path) &&
             equalPath(path, filename) && neon_riff::read_pcm(bytes(),
-                [&](uint64_t at, void* dst, size_t n) { return readAt(at, dst, n); }, wave) && stable();
+                [&](uint64_t at, void* dst, size_t n) { return readAt(at, dst, n); }, wave, true) && stable();
     }
 };
 
@@ -163,4 +163,3 @@ static std::unique_ptr<Input> copyAudio(const Input& source, std::wstring folder
     return copy;
 }
 }
-

@@ -82,13 +82,45 @@ struct NativeEditInventory {
  plugin_recovery_disposition::Context context;
  bool ownerVerified=false;
 };
-static NativeEditInventory collectNativeEditInventory(NativeEditConflictDomain domain){
+// A known retained MIDI Part result may coexist with a mixer operation. Keep
+// the original receipt and its reference; project activation still sees ALL rows.
+namespace bridge_history_detail {
+static void* partEntry(const char*, uint64_t, BridgeUnknown*);
+static bool independentCommand(const char*);
+static bool unrelatedPart(const char*, bool);
+static const char*& currentCommand() { static thread_local const char* op = nullptr; return op; }
+struct CommandScope {
+ const char* old;
+ explicit CommandScope(const char* op) : old(currentCommand()) { currentCommand()=op; }
+ ~CommandScope(){currentCommand()=old;}
+};
+}
+namespace p0_background_plugin_load {
+static bool confirmedHistoryPeer(uint64_t id, unsigned matches,
+                                 const plugin_recovery_disposition::Context& current);
+}
+static NativeEditInventory collectNativeEditInventory(NativeEditConflictDomain domain,
+                                                        bool historyOnly = false){
  NativeEditInventory out;auto all=collectNativeActivationPending();
  auto root=currentProjectOwned();auto owner=root?pluginStandardIdentity(root):nullptr;
  out.context={controlEpoch,(uintptr_t)root,(uintptr_t)owner};
  out.ownerVerified=root&&owner&&controlEpoch;
  out.blockers.overflow=out.recoveries.overflow=all.overflow;
  for(unsigned i=0;i<all.count;++i){
+  if(out.ownerVerified&&!all.overflow&&plugin_recovery_disposition::independentEditDomain(domain)&&
+     bridge_history_detail::independentCommand(bridge_history_detail::currentCommand())&&
+     bridge_history_detail::partEntry(all.names[i],all.receiptIds[i],root))continue;
+  // A finished SetFx is a cleanup reference, not a pending history
+  // mutation. Never generalize this to a slot edit or to project activation.
+  if(historyOnly && domain==NativeEditConflictDomain::OrdinaryContent && out.ownerVerified &&
+     !all.overflow && !strcmp(all.names[i],"scoped_suppress_editor_load")){
+   unsigned peers=0;
+   for(unsigned j=0;j<all.count;++j) if(!strcmp(all.names[j],"scoped_suppress_editor_load"))++peers;
+   if(p0_background_plugin_load::confirmedHistoryPeer(all.receiptIds[i],peers,out.context)){
+    out.recoveries.add(true,all.names[i],all.receiptIds[i]);
+    continue;
+   }
+  }
   plugin_recovery_disposition::Record record;unsigned matches=0;
   if(!strcmp(all.names[i],"plugin_insert_retained_receipt")){
    for(auto&r:pluginReceipts)if(r.number==all.receiptIds[i]){++matches;record={plugin_recovery_disposition::Kind::Insert,r.number,r.epoch,(uintptr_t)r.project,r.channel!=nullptr,r.instance!=nullptr,r.loadVerifiedAndJournalCommitted,r.number!=0};}
@@ -113,7 +145,19 @@ static NativeActivationPending collectNativeEditPending(NativeEditConflictDomain
 // Preserve the existing ordinary-content API and wire disposition contract.
 using NativeOrdinaryEditInventory=NativeEditInventory;
 static NativeOrdinaryEditInventory collectNativeOrdinaryEditInventory(){return collectNativeEditInventory(NativeEditConflictDomain::OrdinaryContent);}
-static NativeActivationPending collectNativeOrdinaryEditPending(){return collectNativeEditPending(NativeEditConflictDomain::OrdinaryContent);}
+static NativeActivationPending collectNativeOrdinaryEditPending(){
+ return collectNativeEditInventory(NativeEditConflictDomain::OrdinaryContent,true).blockers;
+}
+static void emitProjectHistoryBlocker(FILE* f,const NativeActivationPending& p){
+ if(!f || !p.any())return;
+ fprintf(f,"\"pending_count\":%u,\"pending_overflow\":%s,",p.count,p.overflow?"true":"false");
+ if(p.count && p.names[0]){
+  const char* name=p.names[0];
+  if(strspn(name,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")==strlen(name))
+   fprintf(f,"\"blocked_by_kind\":\"%s\",",name);
+  if(p.receiptIds[0])fprintf(f,"\"blocked_by_request_id\":\"%llu\",",(unsigned long long)p.receiptIds[0]);
+ }
+}
 
 static bool noteExpressionFixtureForeignPending(){return collectNativeOrdinaryEditPending().any();}
 

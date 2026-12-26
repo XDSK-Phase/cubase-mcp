@@ -7,27 +7,40 @@
 #include <unordered_set>
 #include <algorithm>
 #include <memory>
+#include <cstdlib>
+#include <cerrno>
 namespace midi_tick {
 enum Kind : uint8_t { None = 0, Note = 1, CC = 2, Program = 3, Pressure = 4, PitchBend = 5, PolyPressure = 6, SysEx = 7, Other = 8 };
 static const char* kindName(int k) { static const char* n[] = {"none", "note", "cc", "program", "pressure", "pitch_bend", "poly_pressure", "sysex", "other"}; return k >= 0 && k <= 8 ? n[k] : "other"; }
 static int kindFromName(std::string_view s) { for (int k = 1; k <= 8; ++k) if (s == kindName(k)) return k; if (s == "pb") return PitchBend; if (s == "ctrl" || s == "controller") return CC; return 0; }
 // One stored event. local = stored native start (ticks, relative to the Part's context origin); length = stored native
 // length (Notes only). Seconds are derived (tempo map) and never take part in an equality.
+// -2 unreadable/unavailable, -1 no explicit native store, 0 linear, 1 bezier, 2 hold.
+struct Curve { int kind = -2; float xyw[3] = {}; };
+static bool equalCurve(const Curve& a,const Curve& b) {
+  return a.kind==b.kind && (a.kind!=1 || ! compat_pins::compare(a.xyw,b.xyw,sizeof a.xyw));
+}
+static bool curveFamily(int k) { return k==CC || k==PitchBend || k==Pressure || k==PolyPressure; }
 struct Row {
   uintptr_t id = 0; uint8_t kind = None; int8_t channel = -1; uint16_t word = 0; double norm = 0;
   double release = 0; int releaseByte = -1; double local = 0, length = 0; bool hasLength = false; bool expression = false;
   bool muted = false;   // R86 (build 52): main+0x30 bit 1 (pinned getter 0x31a5c10 `mov eax,[rcx+30h]; shr eax,1; and al,1`)
+  Curve curve;
+  // A linear frame presents projected project ticks to the existing planner.
+  // Keep the native storage as well so an untouched row is still bit-exact.
+  double linearLocal = 0, linearLength = 0;
 };
 static bool bitsEq(double a, double b) { return  compat_pins::compare(&a, &b, sizeof a) == 0; }
 static bool sameRow(const Row& a, const Row& b) {
-  return a.id == b.id && a.kind == b.kind && a.channel == b.channel && a.word == b.word && bitsEq(a.norm, b.norm) && bitsEq(a.release, b.release) &&
+  return bitsEq(a.linearLocal,b.linearLocal) && bitsEq(a.linearLength,b.linearLength) &&
+         equalCurve(a.curve, b.curve) && a.id == b.id && a.kind == b.kind && a.channel == b.channel && a.word == b.word && bitsEq(a.norm, b.norm) && bitsEq(a.release, b.release) &&
          a.releaseByte == b.releaseByte && bitsEq(a.local, b.local) && bitsEq(a.length, b.length) && a.hasLength == b.hasLength && a.expression == b.expression && a.muted == b.muted;
 }
 // Host-call counters: what the offline model asserts (host time cannot be measured offline).
 struct Calls { long long walks = 0, iterator = 0, query = 0, getter = 0, tempo = 0, stage = 0, resolve = 0, memoryReads = 0;
   void reset() { *this = Calls{}; } long long hostCalls() const { return iterator + query + getter + tempo + stage + resolve; } };
 static Calls& calls() { static Calls c; return c; }
-struct Frame { uintptr_t part = 0; double origin = 0; bool complete = false; const char* error = nullptr; std::vector<Row> rows; int expressionNotes = 0; };
+struct Frame { uintptr_t part = 0; double origin = 0; bool complete = false; const char* error = nullptr; std::vector<Row> rows; int expressionNotes = 0; bool linear = false; double linearOrigin = 0; };
 // One walk. Src: bool end(); void* next(); bool decode(void*, Row&). Each end()/next() is ONE host call.
 // D145. The before walk already proves ID uniqueness. Keep those ordinals
 // for this request only, never across a new host read or a subsequent edit.
@@ -65,16 +78,31 @@ struct Filter {
   }
 };
 // ---- mixed edit request ----
-enum class Op : uint8_t { InsertNote, InsertCC, Delete, Move, Length, Velocity, Value, Number, Channel, Release, InsertFamily };
+enum class Op : uint8_t { InsertNote, InsertCC, Delete, Move, Length, Velocity, Value, Number, Channel, Release, InsertFamily, CurveShape };
 // build 53: InsertFamily carries `kind` (Program / Pressure / PitchBend / PolyPressure); a = value (Program number,
 // pressure 0..127, bend 0..16383) or, for Poly Pressure, the key with b = pressure.
-struct Edit { Op op; uintptr_t id = 0; position_wire::Pos pos, len; int a = 0, b = 0, ch = -1, rel = -1; uint8_t kind = None; };
+struct Edit { Op op; uintptr_t id = 0; position_wire::Pos pos, len; int a = 0, b = 0, ch = -1, rel = -1; uint8_t kind = None; Curve curve; };
 static bool isInsert(Op op) { return op == Op::InsertNote || op == Op::InsertCC || op == Op::InsertFamily; }
 // build 53 (live d52: a pure value edit on a family-only Part was refused by the tick-mapping witness): only rows that
 // place an event in time (insert, move, length) need the Part's tick->seconds mapping proven; value / number / channel /
 // velocity / release / delete rows are compared in the stored payload and never converted.
 template <class E> static bool needsTimeMapping(const std::vector<E>& edits) { for (const auto& e : edits) if (isInsert(e.op) || e.op == Op::Move || e.op == Op::Length) return true; return false; }
-struct Request { uintptr_t partId = 0; std::vector<int> partPath; std::vector<Edit> edits; const char* error = nullptr; };
+// Snapshot stamp for computed lane operations. Includes every lane, not notes;
+// movement, value, interpolation, removal or a new point invalidate an old plan.
+static uintptr_t laneRevision(const Frame& f) {
+  uint64_t h=14695981039346656037ULL;
+  auto add=[&](const auto& x){const auto* p=(const unsigned char*)&x;
+    for(size_t k=0;k<sizeof x;++k) {h^=p[k];h*=1099511628211ULL;} };
+  add(f.part); add(f.origin);
+  if (f.linear) { add(f.linear); add(f.linearOrigin); }
+  for (const auto& r:f.rows) if(curveFamily(r.kind)||r.kind==Program) {
+    add(r.id); add(r.kind); add(r.channel); add(r.word); add(r.norm); add(r.local); add(r.muted);
+    if (f.linear) add(r.linearLocal);
+    add(r.curve.kind); add(r.curve.xyw);
+  }
+  return (uintptr_t)(h?h:1);
+}
+struct Request { uintptr_t partId = 0, laneStamp = 0; std::vector<int> partPath; std::vector<Edit> edits; const char* error = nullptr; };
 static bool parseHex(std::string_view s, uintptr_t& v) { if (s.empty() || s.size() > 16) return false; v = 0; for (char c : s) { int h = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; if (h < 0) return false; v = (v << 4) | (uintptr_t)h; } return v != 0; }
 static bool parseSmall(std::string_view s, int lo, int hi, int& v) { long long x = 0; if (!position_wire::parseInt(s, x) || x < lo || x > hi) return false; v = (int)x; return true; }
 static std::vector<std::string_view> split(std::string_view s, char c) { std::vector<std::string_view> o; size_t b = 0; for (size_t i = 0; i <= s.size(); ++i) if (i == s.size() || s[i] == c) { o.push_back(s.substr(b, i - b)); b = i + 1; } return o; }
@@ -89,6 +117,7 @@ static bool parseRequest(std::string_view wire, Request& r) {
   const size_t at = wire.find(":rows="); if (at == std::string_view::npos) return no("rows_section_required");
   for (auto sec : split(wire.substr(0, at), ':')) {
     if (sec.substr(0, 8) == "part_id=") { if (!parseHex(sec.substr(8), r.partId)) return no("invalid_part_id"); }
+    else if (sec.substr(0, 9) == "lane_rev=") { if (r.laneStamp || !parseHex(sec.substr(9),r.laneStamp)) return no("invalid_lane_revision"); }
     else if (sec.substr(0, 10) == "part_path=") { for (auto p : split(sec.substr(10), '.')) { int v = 0; if (!parseSmall(p, 0, 1 << 24, v)) return no("invalid_part_path"); r.partPath.push_back(v); } }
     else return no("unknown_section");
   }
@@ -129,7 +158,20 @@ static bool parseRequest(std::string_view wire, Request& r) {
     }
     if (c.size() < 2 || !parseHex(c[1], e.id)) return no("row_event_id_invalid");
     unsigned bit = 0;
-    if (c[0] == "del") { if (c.size() != 2) return no("delete_row_shape"); e.op = Op::Delete; bit = 1; }
+    if (c[0] == "curve") {
+      if (c.size()!=4 && c.size()!=7) return no("curve_row_shape");
+      e.op = Op::CurveShape; bit = 256; e.kind = (uint8_t)kindFromName(c[2]);
+      if (!curveFamily(e.kind)) return no("curve_requires_cc_pitch_bend_pressure_or_poly_pressure");
+      e.curve.kind = c[3]=="linear" ? 0 : c[3]=="bezier" ? 1 : c[3]=="hold" ? 2 : -1;
+      if (e.curve.kind<0 || c.size()!=(e.curve.kind==1 ? 7u : 4u)) return no("curve_or_coordinates_invalid");
+      if (e.curve.kind==1) for (size_t j=0;j<3;++j) {
+        std::string field(c[4+j]); char* end=nullptr; errno=0;
+        float f=std::strtof(field.c_str(),&end);
+        if (errno || !std::isfinite(f) || end==field.c_str() || end!=field.c_str()+field.size()) return no("curve_coordinates_must_be_finite");
+        e.curve.xyw[j]=f;
+      }
+    }
+    else if (c[0] == "del") { if (c.size() != 2) return no("delete_row_shape"); e.op = Op::Delete; bit = 1; }
     else {
       if (c.size() != 3) return no("edit_row_shape");
       if (c[0] == "move") { e.op = Op::Move; bit = 2; if (!position_wire::parse(c[2], e.pos)) return no("move_position_invalid"); }
@@ -151,7 +193,7 @@ static bool parseRequest(std::string_view wire, Request& r) {
 static double encode7(int v) { return v <= 64 ? v * (1.0 / 128.0) : (v - 64) * (1.0 / 126.0) + .5; }
 static double encode14(int v) { return v <= 8192 ? v * (1.0 / 16384.0) : (v - 8192) * (1.0 / 16382.0) + 0.5; }   // = midiPitchBend14Normalized
 // Expected after-state, built from the before frame and RESOLVED edits (positions already in native ticks).
-struct Resolved { Op op; uintptr_t id = 0; double local = 0, length = 0; int a = 0, b = 0, ch = -1, rel = -1; uint8_t kind = None; };
+struct Resolved { Op op; uintptr_t id = 0; double local = 0, length = 0; int a = 0, b = 0, ch = -1, rel = -1; uint8_t kind = None; Curve curve; };
 struct Expected { std::unordered_map<uintptr_t, Row> existing; std::unordered_set<uintptr_t> deleted, touched; std::vector<Row> inserted; const char* error = nullptr; };
 static bool expect(const Frame& before, const std::vector<Resolved>& edits, Expected& x) {
   auto no = [&](const char* e) { x.error = e; return false; };
@@ -185,6 +227,10 @@ static bool expect(const Frame& before, const std::vector<Resolved>& edits, Expe
         return no("value_requires_cc_program_pressure_poly_or_pitch_bend");
       case Op::Number: if (r.kind != Note && r.kind != CC && r.kind != PolyPressure) return no("number_requires_note_cc_or_poly_pressure"); r.word = (uint16_t)e.a; break;
       case Op::Channel: if (r.kind == SysEx || r.kind == Other) return no("channel_requires_channel_voice_event"); r.channel = (int8_t)e.ch; break;   // build 52: family channel
+      case Op::CurveShape:
+        if (r.kind!=e.kind || !curveFamily(r.kind)) return no("curve_row_family_changed");
+        if (r.curve.kind<0) return no(r.curve.kind==-1 ? "curve_target_requires_explicit_native_owner_for_undo" : "native_curve_unavailable");
+        r.curve=e.curve; break;
       case Op::Release: if (r.kind != Note) return no("release_requires_note"); r.releaseByte = e.rel; r.release = encode7(e.rel); break;
       default: return no("unexpected_row_operation");
     }
@@ -202,7 +248,7 @@ static bool rowMatches(const Row& want, const Row& got, bool* exact) {
             want.muted == got.muted;
   if (exact && ok && !ex) *exact = false; return ok;
 }
-struct Verdict { bool ok = false; const char* error = nullptr; int changed = 0, inserted = 0, deleted = 0; bool ticksExact = true; std::vector<uintptr_t> newIds; };
+struct Verdict { bool ok = false; const char* error = nullptr; int changed = 0, inserted = 0, deleted = 0; bool ticksExact = true; std::vector<uintptr_t> newIds, inputIds; bool orderedIds=true; };
 // ONE pass over the after array (hash lookups), O(n + k).
 // Pure inserts leave old rows bit-exact. Refer to the immutable preimage
 // and its duplicate-checked ordinals rather than cloning every existing row.
@@ -214,6 +260,7 @@ static Verdict verify(const Frame& after, const Expected& x, const Frame* pristi
       !x.existing.empty() || !x.deleted.empty() || !x.touched.empty())) return no("insert_preimage_incomplete");
   const auto retained = pristine ? pristine->rows.size() : x.existing.size();
   if (after.rows.size() != retained + x.inserted.size()) return no("event_count_differs_from_expected");
+  v.inputIds.resize(x.inserted.size());
   std::vector<char> used(x.inserted.size(), 0); size_t seenExisting = 0;
   auto bucketKey = [](const Row& r) { return ((unsigned long long)r.kind << 56) ^ ((unsigned long long)r.word << 40) ^ ((unsigned long long)(uint8_t)r.channel << 32) ^ (unsigned long long)(long long)std::llround(r.local); };
   std::unordered_multimap<unsigned long long, size_t> buckets; buckets.reserve(x.inserted.size());
@@ -229,14 +276,24 @@ static Verdict verify(const Frame& after, const Expected& x, const Frame* pristi
     auto it = x.existing.find(g.id);
     if (it != x.existing.end()) { ++seenExisting;
       if (!x.touched.count(g.id)) { if (!sameRow(it->second, g)) return no("untouched_event_changed"); continue; }   // R86: bit-exact
-      if (!rowMatches(it->second, g, &v.ticksExact)) return no("event_differs_from_expected_state");
+      if (!equalCurve(it->second.curve,g.curve) || !rowMatches(it->second, g, &v.ticksExact)) return no("event_differs_from_expected_state");
       if (g.local < 0 && it->second.local >= 0) return no("stored_tick_before_part_origin");   // R83
       continue; }
     if (x.deleted.count(g.id)) return no("deleted_event_still_present");
     }
     bool found = false;
     auto range = buckets.equal_range(bucketKey(g));
-    for (auto b = range.first; b != range.second; ++b) { size_t k = b->second; if (used[k]) continue; bool ex = true; Row w = x.inserted[k]; w.id = g.id; w.expression = g.expression; if (rowMatches(w, g, &ex)) { used[k] = 1; found = true; if (!ex) v.ticksExact = false; break; } }
+    // Cubase enumerates in time order. Prefer the exact factory object and report input order
+    // separately. If the host rebuilt indistinguishable duplicates, do not guess their identity.
+    size_t match=0, matches=0; bool exact=true;
+    for (auto b=range.first; b!=range.second; ++b) {
+      size_t k=b->second; if (used[k]) continue;
+      const Row& w=x.inserted[k]; bool ex=true;
+      if (!rowMatches(w,g,&ex)) continue;
+      ++matches; match=k; exact=ex;
+      if (w.id==g.id) { matches=1; break; }
+    }
+    if (matches) { if (matches>1) v.orderedIds=false; used[match]=1; found=true; v.inputIds[match]=g.id; if(!exact) v.ticksExact=false; }
     if (!found) return no("unexpected_new_event");
     if (g.local < 0) return no("stored_tick_before_part_origin");   // R83: an insert never lands before the Part start
     v.newIds.push_back(g.id);
@@ -246,14 +303,14 @@ static Verdict verify(const Frame& after, const Expected& x, const Frame* pristi
 }
 // Equality for Undo receipts: same ids, same tick-domain fields.
 static bool framesEqual(const Frame& a, const Frame& b) {
-  if (!a.complete || !b.complete || a.rows.size() != b.rows.size() || !bitsEq(a.origin, b.origin)) return false;
+  if (a.linear!=b.linear || !bitsEq(a.linearOrigin,b.linearOrigin) || !a.complete || !b.complete || a.rows.size() != b.rows.size() || !bitsEq(a.origin, b.origin)) return false;
   std::unordered_map<uintptr_t, const Row*> m; m.reserve(a.rows.size()); for (const auto& r : a.rows) m.emplace(r.id, &r);
   for (const auto& r : b.rows) { auto it = m.find(r.id); if (it == m.end() || !sameRow(*it->second, r)) return false; } return true;
 }
 // Undo of an insert gives back objects with NEW ids would not happen (Undo removes the inserted ones); Undo of a delete
 // re-attaches the SAME objects (host keeps them in the command). Content equality ignoring ids for re-created events:
 static bool framesEqualContent(const Frame& a, const Frame& b) {
-  if (!a.complete || !b.complete || a.rows.size() != b.rows.size()) return false;
+  if (a.linear!=b.linear || !bitsEq(a.linearOrigin,b.linearOrigin) || !a.complete || !b.complete || a.rows.size() != b.rows.size()) return false;
   auto key = [](const Row& r) { Row k = r; k.id = 0; return k; };
   std::vector<Row> x, y; x.reserve(a.rows.size()); y.reserve(b.rows.size()); for (auto& r : a.rows) x.push_back(key(r)); for (auto& r : b.rows) y.push_back(key(r));
   auto less = [](const Row& p, const Row& q) { if (p.kind != q.kind) return p.kind < q.kind; if (p.local != q.local) return p.local < q.local; if (p.word != q.word) return p.word < q.word;

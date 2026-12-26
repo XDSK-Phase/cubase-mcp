@@ -6,15 +6,41 @@ This document records the automated checks and controlled reference measurements
 
 ---
 
-## Automated Verification Summary
+## 2.0.0 release checks
 
-| Component | Verified Checks | Scope & Boundaries |
+| Component | Result | Scope |
 | --- | --- | --- |
-| **Python Package & Stdio Contract** | Clean venv wheel build + `pip check` on Python 3.14 (Windows x64); live stdio `tools/list` matches [tools.full.json](tools.full.json) (`core`: 49, `full`: 81, `maintenance`: 84); standard entrypoint does not register audio listening tools | Other Python versions (3.12 / 3.13) and third-party MCP UI clients should be tested per environment |
-| **Python Unit & Round-Trip Suite** | **347 unit tests** passing (`tests/`); live stdio round-trips passing for temporary multi-track SMF (`midi_roundtrip.py`), Vital `85ms` preset edit (`synth_roundtrip.py`), and track-free `init` synth workflows (56 stdio calls across Serum 2, Phase Plant, Vital, Spire, and NEXUS) | Unit tests use synthetic fixtures; live plugin audio, licensing, and user libraries depend on the target machine |
-| **Native Bridge (`CodexMultiBridge.dll`)** | MSVC x64 release build (`build_id`: `580fc50bdfcf5aca`, 899 inputs / 370 components); **9 offline C++ test suites** passing (1,788 digest pins, mailbox path checks, batched audio copy, phrase metadata, receipt archiving, paging, volume & plugin WAL journals, target identity, drag yielding, and 11 synthetic audio detail scenarios) | Locally built DLL hashes vary per compile; install/uninstall scripts validate ownership receipts against `%CommonProgramFiles%\Steinberg\Shared Components` |
-| **Offline Synth Host (`extensions/synth-host`)** | MSVC x64 release build (`PatchDesk.exe`, `Wire.exe`, `NexusGraph.exe`); **3/3 CTest** manifest SHA-256 & argument-guard checks passing; isolated VST3 envelope & Init verification performed against Serum 2, Vital, Phase Plant, Spire, and NEXUS | Requires user-supplied VST 3 SDK and licensed third-party plugins; free-running synth oscillators do not guarantee byte-identical repeated renders |
-| **Real-Time Audio Feedback (`extensions/codex-listen`)** | **37 offline Python tests** passing (incomplete phrases, manual takeover, tool gating, loudness-matched A/B pairing) + VST3 `validator.exe` check | Real ASIO hardware, bus routing, and live audio continuity vary by interface and buffer size |
+| Source checkout | 580 Python tests passed. All 37 optional listening tests passed separately. | Windows x64, Python 3.14. The listening suite uses synthetic audio and a mock mailbox. |
+| Wheel | All 233 packaged client files matched the source and the installed files. `pip check` passed. 568 tests ran against the installed package with the test fixtures and example scripts available. | The 10 inventory tests and two native dispatch checks ran in the source checkout. Do not add these numbers to the source total. |
+| Stdio | The wheel returned 49 core, 81 full and 84 maintenance tools. [Published schemas](tools.full.json) and the tool table were checked against the registered tools. MIDI file round trip and the synthetic Vital 85 ms edit passed. | No DAW or licensed plug-in needed for these examples. |
+| Native bridge | MSVC x64 release build `c503deea8bd70683`, 900 source inputs and 370 components. All ten offline C++ test programs passed with compiler warnings. | A local DLL was temporarily loaded in Cubase Pro 15.0.30.287. Installer ownership changes and physical ASIO continuity were outside this test. |
+| Recovery | An offline survey scanned 6,220 saved results from 69 tools across development builds. It located a historical two-step undo hint for an entry folded to one. A separate real stdio client log showed three results and no unmatched starts. Removing the last line of a copy identified the unmatched third call. | These are targeted consistency checks. They cannot determine the outcome of an unobserved command. |
+
+### Live checks on disposable projects
+
+- **Save and undo.** During development, importing a second WAV, undoing the import, moving the first event and saving could leave the project unusable. After the fix, the test project reopened with the first event only. Saving a copy after a fader, MIDI or plug-in edit kept unsaved changes on the source. These scenarios ran on earlier candidates in the 2.0 series.
+- **Large project.** The final public bridge opened a test copy with 60 tracks, 1,203 audio events and 24 MIDI parts. Updating 1,196 events across 13 tracks, repeating the same values, undoing and checking the original values all passed. A separate test changed a target between deletion pages. The first 55 deletions remained confirmed and the remaining 75 targets were reported unsent. The intervening edit survived.
+- **Punch.** A review of the two 1.3 release tags confirmed that they read pre-roll and post-roll into the Punch fields. The warning was tested with synthetic 1.3 replies. The final client also preserved all 58 native position snapshots replayed from two 2.0 bridge builds. This comparison did not exercise every recording mode.
+- **Inserts.** In a ten-slot rack the final bridge moved an insert from slot 0 to 9 during playback, with nine distinct move and retain pairs. A stale order was rejected. The returned inverse restored the rack. A later independent fader edit still succeeded. The two stopped forward calls took 2.04 and 1.98 seconds, with longest observed window waits of 236 and 117 ms.
+- **Cooperation.** Two clients saw the same project entry. The second client undid it and the first observed it on the Redo side. In a separate keyboard test during development, starting playback after the first file left that file intact, deferred the next file and allowed a later read and fader edit. A stale Stop did not take over playback.
+- **Blind production exercises.** Five independent sessions used different tasks across development builds. The last added eight tracks to a project with 60 tracks, 28 MIDI parts and 1,202 audio events. It checked 364 notes, 640 CC events, 68 pitch bends, 108 percussion events and 193 automation points. Across 85 ordinary requests the sampled window wait was 67 ms at P95 and 495 ms at its longest. Four synchronous export requests produced seven files, with a maximum observed window wait of 1.57 seconds. The final bridge was checked separately on the cases above.
+
+### Timing comparisons during development
+
+These pairs compare particular revisions of a single path. The units are milliseconds. Window waits use `WM_NULL` and measure responsiveness of the message loop. They cannot establish physical audio continuity or predict every user's drag latency.
+
+| Operation | Baseline | After | Measure |
+| --- | ---: | ---: | --- |
+| Gain and mute on 256 events | 525.55 | 189.50 | Median tool call across eight runs per variant |
+| Same event edit | 343.16 | 75.86 | Longest observed window wait |
+| Read the first eight notes with mute flags from a 2,048-note part | 2,621.5 | 103.5 | Median tool call in an interleaved comparison |
+| Prepare a send menu | 391 | 135 and 140 | Median call for two runs of the revised path on the same saved test project |
+
+Cold plug-in initialization and synchronous rendering can still stall the UI. Unusual WAV encodings, every shared MIDI copy, every recording state, third-party presets, physical audio drivers and other Cubase builds were not exhaustively tested. The [test guide](TESTING.md) describes how to reproduce selected cases locally.
+
+## Earlier extension checks
+
+The synth host previously passed three CTest checks for manifests and argument guards, plus isolated envelope and Init checks on Serum 2, Vital, Phase Plant, Spire and NEXUS. The listening VST3 previously passed a validator run. Those plug-in checks were not repeated for every 2.0 candidate.
 
 ---
 
@@ -31,7 +57,7 @@ Both modes preserve request metadata and exception `event_details`, and downstre
 
 ---
 
-## Reference Large-Project Pagination Benchmark
+## Earlier large-project pagination benchmark (1.3 series)
 
 Controlled single-machine comparison on a synthetic **Cubase Pro 15.0.30** project with **50 tracks and 1,200 audio events**, executing 13 sequential stdio reads (`cubase_status`, `project_overview`, full 10-page traversal at `limit=128`, repeated head/tail pages, and single-event detail read) before and after scoped pagination (`D98` vs. `D99`):
 

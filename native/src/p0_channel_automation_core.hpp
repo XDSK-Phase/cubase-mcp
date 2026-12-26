@@ -3,8 +3,28 @@
 #include <cstdio>
 #include <cstring>
 #include <string_view>
+#include "mixer-send-count.hpp"
 
 namespace p0_channel_automation {
+
+// R1-N1: "send<N>_level", N = 0 .. bridgeSendSlotBound()-1, one or two decimal digits, no leading
+// zero. On the 15 profile (bound 8) this accepts exactly send0_level..send7_level, as the D156
+// single-digit rule did; send8_level..send15_level and every longer form stay refused there.
+inline bool sendLevelIndex(std::string_view name, int& index) {
+    if (name.size() < 11 || name.size() > 12 || name.substr(0, 4) != "send") return false;
+    const size_t digits = name.size() - 10;
+    if (name.substr(4 + digits) != "_level") return false;
+    int value = 0;
+    for (size_t i = 0; i < digits; ++i) {
+        const char c = name[4 + i];
+        if (c < '0' || c > '9') return false;
+        value = value * 10 + (c - '0');
+    }
+    if (digits == 2 && name[4] == '0') return false;
+    if (value >= bridgeSendSlotBound()) return false;
+    index = value;
+    return true;
+}
 
 enum class ParameterFamily { Channel, Panner, Send };
 struct Parameter {
@@ -19,9 +39,8 @@ inline bool selectParameter(std::string_view name, Parameter& out) {
     if (name == "volume") out = {ParameterFamily::Channel, "volume", 0x401, 0x988};
     else if (name == "mute") out = {ParameterFamily::Channel, "mute", 0x403, 0x870};
     else if (name == "pan") out = {ParameterFamily::Panner, "panX", 0x1069, 0xab8};
-    else if (name.size() == 11 && name.substr(0, 4) == "send" && name.substr(5) == "_level" &&
-             name[4] >= '0' && name[4] <= '7')
-        out = {ParameterFamily::Send, "volume", 0x1001, 0x300, name[4] - '0'};
+    else if (int send = -1; sendLevelIndex(name, send))
+        out = {ParameterFamily::Send, "volume", 0x1001, 0x300, send};
     else return false;
     return true;
 }

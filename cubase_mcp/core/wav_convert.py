@@ -1,4 +1,4 @@
-"""Convert a WAV to what Cubase's headless import accepts: PCM 24-bit, mono/stereo, at the project's sample rate.
+"""Convert a WAV to what Cubase's headless import accepts: PCM 24-bit or wide PCM/float, mono/stereo, at the project's sample rate.
 
 Deploy 28 (blind r36c): the headless import never converts (the native handler refuses any convert flag and any rate
 other than the project's, before writing anything), so a sample the search offered could not be used. The MCP converts
@@ -46,14 +46,20 @@ def read_wav_header(path: str | os.PathLike) -> dict:
                 if len(raw) < 16:
                     raise WavFormatError("fmt chunk too short")
                 code, channels, rate, _byte_rate, align, bits = struct.unpack_from("<HHIIHH", raw)
-                if code == _EXTENSIBLE and len(raw) >= 26:
-                    code = struct.unpack_from("<H", raw, 24)[0]  # first two bytes of the sub-format GUID
+                if code == _EXTENSIBLE:
+                    if (len(raw) < 40 or struct.unpack_from("<H", raw, 16)[0] < 22
+                            or raw[26:] != bytes.fromhex("000000001000800000aa00389b71")):
+                        raise WavFormatError("unsupported WAV subformat")
+                    code = struct.unpack_from("<H", raw, 24)[0]
                 fmt = {"format": "pcm" if code == _PCM else "float" if code == _FLOAT else f"code_{code}",
                        "channels": channels, "sample_rate": rate, "bits": bits, "block_align": align}
             elif tag == b"data":
                 if fmt is None:
                     raise WavFormatError("data chunk before fmt chunk")
-                return {**fmt, "data_offset": body, "data_bytes": min(length, size - body)}
+                if (not fmt["sample_rate"] or not fmt["block_align"] or not length
+                        or length > size - body or length % fmt["block_align"]):
+                    raise WavFormatError("truncated or misaligned WAV data")
+                return {**fmt, "data_offset": body, "data_bytes": length}
             pos = body + length + (length & 1)
     raise WavFormatError("missing fmt or data chunk")
 
@@ -112,8 +118,8 @@ def _blocks(src, h, frames, np, resample):
                     yield converted[j:j + _BLOCK]
 
 
-def _write_blocks(dest, chunks, rate, ch, np):
-    align = ch * 3
+def _write_blocks(dest, chunks, rate, ch, np, *, fmt=_PCM, bits=24):
+    align = ch * (bits // 8)
     tmp = dest.with_name(dest.name + ".part")
     peak, frames = 0.0, 0
     f = tmp.open("xb")  # never remove another conversion's temporary file
@@ -123,13 +129,23 @@ def _write_blocks(dest, chunks, rate, ch, np):
             for x in chunks:
                 frames += len(x)
                 peak = max(peak, float(np.max(np.abs(x))))
-                f.write(_pcm24(x, np))
+                if not np.isfinite(x).all():
+                    raise WavFormatError("non-finite WAV samples")
+                if fmt == _FLOAT:
+                    encoded = x.astype("<f4" if bits == 32 else "<f8")
+                    if not np.isfinite(encoded).all():
+                        raise WavFormatError("converted samples exceed floating point range")
+                    f.write(encoded.tobytes())
+                elif bits == 32:
+                    f.write(np.clip(np.rint(x * 2147483648.0), -2147483648, 2147483647).astype("<i4").tobytes())
+                else:
+                    f.write(_pcm24(x, np))
             length = frames * align
             if length & 1:
                 f.write(b"\x00")
             f.seek(0)
             f.write(b"RIFF" + struct.pack("<I", 36 + length + (length & 1)) + b"WAVE"
-                    + b"fmt " + struct.pack("<IHHIIHH", 16, _PCM, ch, rate, rate * align, align, 24)
+                    + b"fmt " + struct.pack("<IHHIIHH", 16, fmt, ch, rate, rate * align, align, bits)
                     + b"data" + struct.pack("<I", length))
         # A manual import can claim the same name during a long conversion.
         # Do not replace that file. The caller can resolve a fresh destination.
@@ -152,8 +168,8 @@ def free_path(folder: Path, stem: str, suffix: str = ".wav") -> Path:
     return cand
 
 
-def convert_wav(src: str | os.PathLike, dest_folder: str | os.PathLike, *, rate: int | None = None) -> dict:
-    """Write a 24-bit PCM copy of `src` (at `rate` when given) into dest_folder; returns what was done.
+def convert_wav(src: str | os.PathLike, dest_folder: str | os.PathLike, *, rate: int | None = None, wide: bool = False) -> dict:
+    """Write a bridge-compatible copy of `src` (at `rate` when given) into dest_folder; returns what was done.
 
     Mono/stereo only (Cubase's headless import takes no more channels). Raises WavFormatError/ImportError with a plain
     reason; nothing is left behind on failure."""
@@ -182,14 +198,19 @@ def convert_wav(src: str | os.PathLike, dest_folder: str | os.PathLike, *, rate:
             resample = (resample_poly, to_rate // g, h["sample_rate"] // g)
     folder = Path(dest_folder)
     folder.mkdir(parents=True, exist_ok=True)
-    tag = f"{to_rate // 1000 if to_rate % 1000 == 0 else round(to_rate / 1000, 1)}k 24bit"
+    fmt = _FLOAT if wide and h["format"] == "float" else _PCM
+    bits = h["bits"] if wide and h["bits"] >= 32 else 24
+    encoding = "float" if fmt == _FLOAT else "pcm"
+    tag = f"{to_rate // 1000 if to_rate % 1000 == 0 else round(to_rate / 1000, 1)}k {bits}bit"
+    if fmt == _FLOAT:
+        tag += " float"
     dest = free_path(folder, f"{src.stem} ({tag})")
     chunks = _blocks(src, h, frames, np, resample)
     try:
-        frames, peak = _write_blocks(dest, chunks, to_rate, h["channels"], np)
+        frames, peak = _write_blocks(dest, chunks, to_rate, h["channels"], np, fmt=fmt, bits=bits)
     finally:
         chunks.close()
     return {"file": str(dest), "from": {"sample_rate": h["sample_rate"], "bits": h["bits"], "format": h["format"],
                                         "channels": h["channels"]},
-            "to": {"sample_rate": to_rate, "bits": 24, "format": "pcm", "channels": h["channels"]},
-            "frames": frames, "clipped": peak > 1.0}
+            "to": {"sample_rate": to_rate, "bits": bits, "format": encoding, "channels": h["channels"]},
+            "frames": frames, "clipped": fmt == _PCM and peak > 1.0, "pre_encode_peak": peak}

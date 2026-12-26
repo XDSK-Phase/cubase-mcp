@@ -88,10 +88,11 @@ static bool profile(uintptr_t image) {
     if (!match(image + 0x3463050, right_locator_reader)) return false;
     static constexpr const auto& cycle_reader = ::compat_pins::tokens.k788;
     if (!match(image + 0x3452bb0, cycle_reader)) return false;
+    // The punch range and the pre/post-roll duration are separate controls.
     static constexpr const auto& punch_in_reader = ::compat_pins::tokens.k789;
-    if (!match(image + 0x3463070, punch_in_reader)) return false;
+    if (!match(image + 0x3463350, punch_in_reader)) return false;
     static constexpr const auto& punch_out_reader = ::compat_pins::tokens.k790;
-    if (!match(image + 0x34630e0, punch_out_reader)) return false;
+    if (!match(image + 0x34633c0, punch_out_reader)) return false;
     if (!match(image + parameterBitGetter, parameterBitCode)) return false;
     static constexpr const auto& seconds_descriptor = ::compat_pins::tokens.k76;
     if (!match(image + 0x75eefc8, seconds_descriptor)) return false;
@@ -125,8 +126,8 @@ static bool profile(uintptr_t image) {
         {0x6252b70, 13, 0x3463030},
         {0x6252b70, 14, 0x3463050},
         {0x6252b70, 16, 0x3452bb0},
-        {0x6252b70, 17, 0x3463070},
-        {0x6252b70, 21, 0x34630e0},
+        {0x6252b70, 36, 0x3463350},
+        {0x6252b70, 38, 0x34633c0},
         {0x607c380, 7, 0x25ffa70},
         {parameterTable, 28, parameterBitGetter},
         {0x65912a0, 1, 0x45019a0},

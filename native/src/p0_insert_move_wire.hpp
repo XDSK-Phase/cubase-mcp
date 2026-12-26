@@ -8,7 +8,7 @@
 
 namespace p0_insert_move_wire {
 using p0_insert_move_permutation::Frame;
-enum class Action { Empty, Reorder, Retain, Undo, Reconcile };
+enum class Action { Empty, Reorder, Retain, Undo, Reconcile, Inspect };
 struct Request {
     unsigned pid=0,serial=0;
     uintptr_t root=0,epoch=0;
@@ -46,10 +46,11 @@ inline bool parse(const char* body,Action a,Request& r) {
     std::string_view w(body),v;
     if(!field(w,"expected_pid=",v) || !number(v,r.pid,10) || !r.pid ||
        !field(w,"expected_root=",v) || !number(v,r.root,16) || !r.root ||
-       !field(w,"track_id=",v)) return false;
+       !field(w,"track_id=",v,a==Action::Inspect)) return false;
     const auto dash=v.find('-');
     if(dash==v.npos || !number(v.substr(0,dash),r.epoch,16) || !r.epoch ||
        !number(v.substr(dash+1),r.serial,10) || !r.serial) return false;
+    if(a==Action::Inspect) {r.from=0;return true;}
     if(!field(w,"from_slot=",v) || !number(v,r.from,10) || r.from<0 || r.from>15 ||
        !field(w,"to_slot=",v) || !number(v,r.to,10) || r.to<0 || r.to>15 || r.to==r.from ||
        !field(w,"expected_instances=",v,!resolution(a)) || !frame(v,r.expected)) return false;
@@ -68,11 +69,7 @@ inline bool project(const Frame& before, int from,int to,bool occupied,bool sour
         after[to]=before[from];
         return true;
     }
-    // 2R deliberately rejects a full rack even though the native helper can
-    // create a vacancy by detaching the source first. Recovery requires a hole.
-    bool hasVacancy=false;
-    for(auto e:before) if(!e) hasVacancy=true;
-    if(!hasVacancy)return false;
+    // Detaching the source creates a vacancy, even on a completely full rack.
     int hole=from;
     if(!sourceAnchor) {
         // Stock generic vacancy arm searches right first, including a source
@@ -91,4 +88,3 @@ inline bool project(const Frame& before, int from,int to,bool occupied,bool sour
     return true;
 }
 } // namespace p0_insert_move_wire
-

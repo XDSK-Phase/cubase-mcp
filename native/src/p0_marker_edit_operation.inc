@@ -307,12 +307,22 @@ static void run(FILE* f, unsigned long long requestId, const char* wire, Action 
     const char* error=nullptr;
     void* history=checkedProjectHistory(project.get(),&error);
     if (!history || !partLengthHistoryTransitionBinary(history)) {refuse(f,"native_marker_history_required");return;}
-    auto* prior=bridge_edit::top<Entry>(history);
-    auto* redo=bridge_edit::redo<Entry>(history);
+    // The take owns its group. Never retain its top, even if it closes mid-submit.
+    const bool takeOpen=slot<Flag>(history,14)(history)!=0;
+    if (bridge_edit::groupedBlocks(takeOpen)) {refuse(f,"marker_history_busy");return;}
+    auto* prior=takeOpen ? nullptr : bridge_edit::top<Entry>(history);
+    auto* redo=takeOpen ? nullptr : bridge_edit::redo<Entry>(history);
+    auto stillInTake=[&](BridgeUnknown* root) {
+        return takeOpen && bridge_edit::recordingWrite() && tnSame(root,history) &&
+               partLengthHistoryTransitionBinary(history) && slot<Flag>(history,14)(history)!=0;
+    };
+    auto ready=[&]() {
+        return takeOpen ? stillInTake(project.get()) : exactHistory(project.get(),history,prior,redo,true);
+    };
     Ref heldPrior(prior ? partLengthRetainHistoryEntry(prior) : nullptr);
     Frame before;
     Bound bound;
-    if ((prior && !heldPrior) || !exactHistory(project.get(),history,prior,redo,true) ||
+    if ((prior && !heldPrior) || !ready() ||
         !p0_marker_inspect::capture(project.get(),image,before) || !bind(project.get(),image,r,bound)) {
         refuse(f,"complete_marker_track_frame_and_native_context_required");return;
     }
@@ -363,7 +373,7 @@ static void run(FILE* f, unsigned long long requestId, const char* wire, Action 
         slot<Mode>(edit.get(),3)(edit.get(),0)!=OK || !midiNoteTimeEditModeZero(edit.get(),image) ||
         !stage(action,desired,priorMarker,bound,edit.get(),image,resultRef) ||
         !p0_marker_inspect::capture(project.get(),image,check) || check!=before ||
-        !exactHistory(project.get(),history,prior,redo,true) || !midiNoteTimeEditModeZero(edit.get(),image)) {
+        !ready() || !midiNoteTimeEditModeZero(edit.get(),image)) {
         refuse(f,"marker_stage_or_before_state_unverified");return;
     }
     if (action==Action::Create) track->markers.back().ref=desired.ref=resultRef;
@@ -377,13 +387,14 @@ static void run(FILE* f, unsigned long long requestId, const char* wire, Action 
     held.before=std::move(before);
     swprintf_s(held.label,L"Codex marker edit %u %llu",r.identity.pid,requestId);
     bridge_edit::submit(edit.get(),held.project.get(),held.label);
-    if (tnSame(held.project.get(),history) && !bridge_edit::historyBusy(slot<Flag>(history,14)(history))) {
+    if (!takeOpen && tnSame(held.project.get(),history) && !bridge_edit::historyBusy(slot<Flag>(history,14)(history))) {
         auto top=bridge_edit::top<Entry>(history);
         if (top && top!=prior && ownedHistoryLabel(top,held.label))
             held.entry.reset(partLengthRetainHistoryEntry(top));
     }
     held.read=tnSame(held.project.get(),history) && p0_marker_inspect::capture(held.project.get(),image,held.after);
-    held.verified=held.entry && held.read && changeVerified(std::move(wanted),held.after,r.track,desired,action);
+    if (takeOpen && !stillInTake(held.project.get())) held.read=false;
+    held.verified=(takeOpen || held.entry) && held.read && changeVerified(std::move(wanted),held.after,r.track,desired,action);
     fprintf(f,"\"ok\":%s,\"submitted\":true,\"effect_verified\":%s,\"independent_readback\":%s,"
               "\"undo_available\":%s,\"mutation_request_id\":%llu,\"event_ref\":\"%llx\",\"marker_id\":%d",
         held.verified?"true":"false",held.verified?"true":"false",held.read?"true":"false",
@@ -397,6 +408,10 @@ static void run(FILE* f, unsigned long long requestId, const char* wire, Action 
                 if (it->cycle) fprintf(f,",\"end_seconds\":%.17g",it->end);
             }
         }
+    }
+    if (takeOpen) {
+        bridge_edit::takeReplyFields(f,held.verified,held.read && held.before==held.after,true,false);
+        held={}; // No owned entry, no undo/retain authority. Unknown effects require inspection.
     }
     fprintf(f,"%s}",
         // L3 (build 46a): say which origin bars/beats were converted from (the ruler bar offset is not applied)

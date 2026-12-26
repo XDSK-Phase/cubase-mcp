@@ -219,7 +219,8 @@ static void setMixerFieldRaw(FILE* f, void* channels, unsigned long long request
         }
         const float write = readRelated(channel, "writeEnable");
         const float read = isAutomationWrite(req) ? readRelated(channel, "readEnable") : NAN;
-        return automationGuard(req, write, read, false) && current();
+        const bool sameW=isAutomationWrite(req)||write==before.write||(!std::isfinite(write)&&!std::isfinite(before.write));
+        return sameW && automationGuard(req, write, read, false) && current();
     };
     struct SubmitOps {
         BridgeUnknown* p;
@@ -244,6 +245,8 @@ static void setMixerFieldRaw(FILE* f, void* channels, unsigned long long request
     Observation after;
     const bool stable = observe(after) && noConflictingEdits();
     const bool accepted = stable && after.raw == req.value && automationGuard(req, after.write, after.read, true);
+    if (!isAutomationWrite(req) && before.write==1.0f)
+        fputs("\"automation_write_on\":true,\"automation_may_be_written\":true,",f);
     fprintf(journal, "{\"request\":%llu,\"kind\":\"mixer_field_raw\",\"phase\":\"complete\",\"accepted\":%s,\"context_stable\":%s,\"after\":",
             requestId, accepted ? "true" : "false", stable ? "true" : "false");
     emitObservation(journal, req, after);

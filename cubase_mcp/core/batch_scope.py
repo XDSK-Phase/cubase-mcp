@@ -78,6 +78,10 @@ class Scope:
     census: int = 0
     exchanges: int = 0       # real Cubase exchanges made inside this batch
     writes: int = 0
+    # These are evidence, not cached data. A failed comparison must not
+    # reset them and make the operation eligible to run on another project.
+    live_context: bool = False
+    failure_census: tuple[int, dict] | None = None
     per_call: bool = False   # d44: one tool call's read cache only (the project is not held here)
     build52: bool = False    # host.active_project: the bridge is build 52 (CACHEABLE_52 applies)
     resume_project_id: str | None = None  # survives invalidation after a handoff
@@ -241,6 +245,25 @@ def forget(op: str) -> None:
             scope.audio_paths.clear()
         for command in [c for c in scope.reads if c.partition(":")[0] == op]:
             del scope.reads[command]
+
+
+def begin_tool() -> None:
+    """A fader, button or selection can move between batch steps without an MCP write.
+
+    Reuse the frame for every resolution and control read in this step only.
+    Invalidation here never calls the host or tears down the project scope.
+    """
+    scope = _SCOPE.get()
+    if scope is None or not scope.reads:
+        return
+    volatile = ("inspect_mixer_channel_state", "inspect_mixer_field_raw",
+                "inspect_project_track_row_selection", "transport_status", "inspect_native_project_path",
+                "inspect_channel_automation_lane", "preview_channel_automation_points",
+                "inspect_existing_automation_points", "preview_plugin_automation_points",
+                "inspect_mixer_automation_parameter_bindings", "inspect_instrument_load")
+    for wire in tuple(scope.reads):
+        if wire.partition(":")[0] in volatile:
+            del scope.reads[wire]
 
 
 def note_failure() -> None:

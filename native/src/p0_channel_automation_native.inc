@@ -66,7 +66,8 @@ static bool bindParameter(void* channels, const Scope& target, Binding& out, uin
     const auto pair = [&](uintptr_t primary, uintptr_t access) {
         return vtable(out.channelOwner.get(), image + primary) && ownerView(channelAccess.get(), out.channelOwner.get(), image, access);
     };
-    const bool bus = pair(groupPrimary, groupAccess) || pair(fxPrimary, fxAccess) || pair(vcaPrimary, vcaAccess) ||
+    const bool vca = pair(vcaPrimary, vcaAccess);
+    const bool bus = pair(groupPrimary, groupAccess) || pair(fxPrimary, fxAccess) || vca ||
                      pair(samplerPrimary, samplerAccess);
     if ((!audio && !instrument && !bus) || out.channel != channelAccess.get()) return false;
 
@@ -76,8 +77,13 @@ static bool bindParameter(void* channels, const Scope& target, Binding& out, uin
         out.ownerAccess = std::move(channelAccess);
         out.owner = query(out.ownerAccess.get(), unknownID);
         strcpy_s(mixerKey, field.symbol);
+        // Only accept the VCA-specific table for the VCA owner.
+        // exactFormalMember below still requires a unique matching key
+        // and symbol, and the live getter must return the same member.
+        error = "channel_automation_unqualified_formal_dispatch";
+        const auto formal = vca ? vcaFormalDispatch : automation1530::formalSymbolDispatch;
         if (!automationMethodRvaV2(out.ownerAccess.get(), 6, image, automation1530::ownerKey) ||
-            !automationMethodRvaV2(out.owner.get(), 114, image, automation1530::formalSymbolDispatch)) return false;
+            !automationMethodRvaV2(out.owner.get(), 114, image, formal)) return false;
     } else if (field.family == ParameterFamily::Send) {
         // Existing Mixer lookup names a physical indexed child rather than a
         // send bus name or the ordinal of an enabled send.
@@ -174,8 +180,12 @@ static void emitChannelCaptureTiming(FILE* f) {
             nativeVirtualQueryCount - t.vq0, nativeVirtualQueryHits - t.vh0, vqMs);
 }
 struct LaneWalkMemoScope {
-    NativeRegionCacheScope regions;  // deploy 24: same read-only stretch; suspended by endLaneWalkMemo()
-    LaneWalkMemoScope() { laneWalkMemo.clear(); laneWalkMemo.enabled = true; laneWalkMemo.walks = laneWalkMemo.reuses = 0;
+    // Commands which can submit use one local read scope per guarded
+    // snapshot. The directory memo never outlives the original preview.
+    std::unique_ptr<NativeRegionCacheScope> regions;
+    explicit LaneWalkMemoScope(bool preview=true) {
+        if(preview) regions=std::make_unique<NativeRegionCacheScope>();
+        laneWalkMemo.clear(); laneWalkMemo.enabled = true; laneWalkMemo.walks = laneWalkMemo.reuses = 0;
         channelCaptureTiming = ChannelCaptureTiming{}; channelCaptureTiming.vq0 = nativeVirtualQueryCount;
         channelCaptureTiming.vqt0 = nativeVirtualQueryTicks; channelCaptureTiming.vh0 = nativeVirtualQueryHits; }
     ~LaneWalkMemoScope() { endLaneWalkMemo(); }

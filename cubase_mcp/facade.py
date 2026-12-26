@@ -34,6 +34,7 @@ from .core.batch_result import batch_status
 from .adapters.audio_event_ops import (
     AudioEditAction,
     create_audio_crossfade,
+    remove_audio_crossfade,
     delete_audio_events,
     duplicate_audio_event,
     duplicate_audio_event_chunks,
@@ -65,6 +66,8 @@ from .adapters.mixdown_status import observe_mixdown_status, validate_token
 from .adapters.automation_ops import (
     ChannelAutoCurveShape,
     ChannelAutoKey,
+    check_channel_revision,
+    refresh_channel_frame,
     ChannelAutoPointOp,
     VolumePointInsert,
     add_volume_automation_points,
@@ -173,7 +176,7 @@ from .adapters.strip_ops import (
     clear_strip_slot,
     edit_strip_parameters,
     eq_alias_route,
-    load_empty_strip_slot,
+    load_empty_strip_slot, replace_strip_module,
     read_channel_strip,
     read_strip_module_options,
 )
@@ -225,6 +228,8 @@ from .core.arrangement import read_arrangement, read_audio_starts, read_with_gri
 from .core.audio_import import import_local_wav
 from .core.automation import (
     AutomationPointEdit,
+    AutomationRevisionChanged,
+    report_revision_conflict,
     PluginAutomationPointEdit,
     PluginAutomationPointInsert,
     add_plugin_automation_points,
@@ -315,7 +320,7 @@ _RECIPIENT_REFUSALS = frozenset({"explicit_Project_route_priority_or_sole_regist
 # parked-cursor value == the requested value).
 _SHAPE_NOTE = ("curve_shape on a point shapes the segment that STARTS at that point (bezier verified audible). "
                "Raw shape_kind=1 covers both step and linear. Use curve_shape when available. "
-               "plugin lanes do not keep step/hold.")
+               "Continuous step/hold uses support points by default because native steps may reopen as linear.")
 _VALUE_CONVENTION = {
     "plugin_parameter": "normalized 0..1 is the plugin parameter's own normalized value, exactly what Cubase plays.",
     "volume": "db (0.0 = unity) or linear_gain (1.0 = unity): the fader value Cubase plays.",
@@ -512,29 +517,130 @@ def _bar_beat_key(position) -> tuple[float, float, float] | None:
     return None if pos is None else (float(pos.bar), float(pos.beat), float(pos.beat_tick))
 
 
-def _emulate_plugin_steps(rows: list[tuple], gap: float = 10.0) -> tuple[list[tuple], dict]:
-    """rows: (tick, normalized, shape, bezier). A 'step'/'hold' point becomes 'linear' plus a hold point (same value)
-    `gap` ticks before the next requested point, so the value jumps there - what Cubase keeps on plugin lanes."""
-    rows = sorted(rows, key=lambda r: r[0])
-    out, holds, last_open = [], [], []
-    for i, (tick, value, shape, bez, *source) in enumerate(rows):
-        if shape not in ("step", "hold"):
-            out.append((tick, value, shape, bez, *source))
+def _step_support(session, project, times, starts, existing):
+    """Plan in project seconds. Never look past a closer point already on the lane."""
+    from bisect import bisect_right
+    all_times = sorted([*times, *existing])
+    counts = Counter(all_times)
+    existing = set(existing)
+    note = {"requested_shape": "step/hold", "mode": "persistent", "segments": [],
+            "applied_as": "equal value until a short linear transition (up to 10 ticks)",
+            "reason": "Native continuous steps can reopen as linear. Use step_mode='native' for the original command."}
+    supports = {}
+    tempo = None
+    for sec in starts:
+        if counts[sec] != 1:
+            raise ValueError("Step start coincides with another point. Use a unique position or step_mode='native'.")
+        idx = bisect_right(all_times, sec)
+        segment = {"start_seconds": sec}
+        note["segments"].append(segment)
+        if idx == len(all_times):
+            segment["open_end"] = True
+            note["last_point_note"] = "No later point exists. A later insertion may create a ramp."
             continue
-        out.append((tick, value, "linear", None, *source))
-        nxt = rows[i + 1][0] if i + 1 < len(rows) else None
-        if nxt is not None and nxt - gap > tick:
-            out.append((nxt - gap, value, "linear", None))
-            holds.append(nxt - gap)
-        elif nxt is None:
-            last_open.append(tick)
-    note = {"requested_shape": "step/hold", "applied_as": "linear point + hold point just before the next point (jump)",
-            "hold_points_added_at_ticks": holds,
-            "reason": "Cubase plays and saves plugin-lane step/hold segments as ramps (measured), so the jump is built from points."}
-    if last_open:
-        note["last_point_note"] = ("The last step/hold point has no later point in this request; the segment after it "
-                                   "ramps to the next existing point, if any. Add a point to end the hold.")
-    return sorted(out, key=lambda r: r[0]), note
+        nxt = all_times[idx]
+        if tempo is None:
+            _, tempo = read_grid_and_tempo(session, project)
+            if tempo is None:
+                raise BridgeError("Cubase did not provide the tempo needed for a hold. Use step_mode='native'.")
+        a, b = tempo.seconds_to_tick(sec), tempo.seconds_to_tick(nxt)
+        tick = max(round(b - 10), math.ceil(a + (b - a) / 2))
+        # Rounding near the end of a very short interval can collide with the next point.
+        if tick >= b:
+            tick = math.floor(b - 1e-6)
+        hold = tempo.tick_to_seconds(tick) if tick > a else sec
+        segment.update(next_seconds=nxt, next_existing=nxt in existing)
+        if not (sec + 1e-8 < hold < nxt - 1e-8):
+            segment["no_space"] = True
+            note["warning"] = "No distinct interior tick. This short transition remains a ramp."
+            continue
+        segment.update(hold_point_tick=tick, hold_seconds=hold)
+        supports[sec] = hold
+    planned = [seg for seg in note["segments"] if "hold_point_tick" in seg]
+    if planned:
+        # The tempo model estimates the interior tick. Confirm placement with Cubase's own mapper.
+        canonical = map_musical_positions_to_seconds(session, project,
+                    [ProjectTick(project_tick=seg["hold_point_tick"]) for seg in planned])
+        for seg, actual in zip(planned, canonical, strict=True):
+            if not seg["start_seconds"] + 1e-8 < actual < seg["next_seconds"] - 1e-8:
+                raise BridgeError("The mapped hold would overlap another point. Read the lane and tempo before retrying.")
+            supports[seg["start_seconds"]] = seg["hold_seconds"] = actual
+    note["hold_points_planned_at_ticks"] = [row["hold_point_tick"] for row in planned]
+    return supports, note
+
+
+def _step_receipt(out, note):
+    if note:
+        out["shape_emulation"] = note
+        if out.get("status") == "applied" and "hold_points_planned_at_ticks" in note:
+            # Use the native result we already have. A planned position alone is not a readback.
+            note["point_batches"] = out.get("operation_count")
+            fresh = out.get("added_points") or {}
+            candidates = list(fresh.items()) if fresh else [
+                (p.get("id"), p) for p in out.get("added", ()) if isinstance(p, dict)]
+            by_time = {}
+            for pid, point in candidates:
+                sec = point.get("context_scalar_time", point.get("project_seconds"))
+                if pid is not None and sec is not None:
+                    by_time.setdefault(sec, []).append((pid, point))
+            ticks = []
+            for seg in note["segments"]:
+                if "hold_seconds" not in seg:
+                    continue
+                matches = by_time.get(seg["hold_seconds"], ())
+                if len(matches) != 1:
+                    seg["position_confirmed"] = False
+                    continue
+                pid, row = matches[0]
+                tick = row.get("project_tick")
+                seg.update(hold_point_id=pid, actual_tick=tick, position_confirmed=tick == seg["hold_point_tick"])
+                for key in ("normalized", "linear_gain", "native_float_value"):
+                    if row.get(key) is not None:
+                        seg["actual_value"] = row[key]
+                        seg["value_key"] = key
+                        break
+                if tick is not None:
+                    ticks.append(tick)
+            if ticks:
+                note["hold_points_added_at_ticks"] = ticks
+            if ticks != note["hold_points_planned_at_ticks"]:
+                note["placement_note"] = "Write applied. Some support positions differ or were not reported. Do not resubmit."
+                out.update(automatic_retry_allowed=False, retryable=False)
+    return out
+
+
+def _channel_hold(session, project, channel, key, point_id, expected, checkpoint):
+    prev = preview_channel_lane(session, project, channel, key)
+    if not prev:
+        raise BridgeError("An existing automation lane preview is required for a hold. Use step_mode='native'.")
+    snap = prev["snapshot"]
+    check_channel_revision(session, project, channel, key, snap, expected)
+    lane = lane_from_preview(channel, key, prev)
+    rows = lane["points"]
+    src = next((p for p in rows if p.get("point_id") == point_id), None)
+    if not src:
+        raise ValueError(f"No point {point_id!r} on this automation lane.")
+    sec = src["context_scalar_time"]
+    supports, note = _step_support(session, project, [], [sec], [p["context_scalar_time"] for p in rows])
+    result = {"status": "no_change", "point_id": point_id, "channel_id": channel,
+              "parameter_key": key, "frame": snap["frame"], "revision": lane.get("revision")}
+    if not supports:
+        return _step_receipt(result, note)
+    seg = note["segments"][0]
+    nxt = next(p for p in rows if p["context_scalar_time"] == seg["next_seconds"])
+    if src.get("curve_shape") not in ("linear", "step"):
+        raise ValueError("This point's outgoing curve cannot be flattened in one edit. Use step_mode='native'.")
+    if src.get("native_float_value") is not None and src["native_float_value"] == nxt.get("native_float_value"):
+        return {**result, "note": "The next point has the same value. No support point needed."}
+    value = {"normalized": src["native_float_value"]} if key == "pan" else {"linear_gain": src.get("linear_gain")}
+    op = ChannelAutoPointOp(action="add", seconds=supports[sec], **value)
+    out = mutate_channel_automation_points(session, project, channel, key, [op], first_preview=prev,
+                                          expected_revision=snap["frame"], checkpoint=checkpoint, capture_additions=True)
+    _step_receipt(out, note)
+    out.pop("added_points", None)
+    out.pop("addition_provenance", None)
+    out["point_id"] = point_id
+    return out
 
 
 # Project id -> channel ids exported in this server session ("*" = an output channel, i.e. every channel rendered).
@@ -592,6 +698,58 @@ def _measured(row: dict) -> bool:
     return row.get("availability") == "live" or row.get("measurement") == "meter_cache_steady"
 
 
+def _meter_coverage(out: dict, target: str | None, offset: int, limit: int) -> None:
+    """Report the page already sampled. Never start a second pass to get more rows."""
+    table = out.get("channel_meters") if isinstance(out.get("channel_meters"), dict) else out
+    total = table.get("channel_count")
+    rows = table.get("channels")
+    if type(total) is not int or total < 0 or not isinstance(rows, list):
+        return
+    missing = sum(1 for r in rows if (r.get("clip") is None if out.get("compact") else not _measured(r)))
+    out.update(channel_count=total, returned_count=len(rows), unavailable_count=missing, next_offset=None)
+    if target is not None:
+        return  # single-channel queries ignore offset and limit in Cubase
+    out.update(offset=offset, limit=limit)
+    if out.get("channel_set_changed"):
+        out["page_note"] = "Channel membership changed during sampling. Refresh from offset 0 for current pages."
+    elif rows and offset + len(rows) < total:
+        out["next_offset"] = offset + len(rows)
+
+
+def _merge_meter_samples(snapshots, first_ch, ch_res):
+    """Fold each sampled row once. Keep the last page in its own order."""
+    def key(row):
+        return str(row.get("track_id") or row.get("channel"))
+
+    prev = {key(r):r for r in first_ch.get("channels") or () if isinstance(r, dict)}
+    peaks, clips = {}, set()
+    for page, *_ in snapshots:
+        for r in (page or {}).get("channels") or ():
+            if not isinstance(r, dict):
+                continue
+            ident = key(r)
+            db = r.get("peak_db")
+            if isinstance(db, (int, float)) and (ident not in peaks or db > peaks[ident]):
+                peaks[ident] = db
+            if r.get("clip"):
+                clips.add(ident)
+    merged, moved = [], False
+    for r in ch_res.get("channels") or ():
+        if not isinstance(r, dict):
+            continue
+        ident, row = key(r), dict(r)
+        before = prev.get(ident)
+        if before and (before.get("peak") != row.get("peak") or before.get("level") != row.get("level")):
+            moved = True
+        if ident in peaks:
+            row["peak_db"] = peaks[ident]
+        if ident in clips:
+            row["clip"] = True
+        merged.append(row)
+    ch_res["channels"] = merged
+    return moved
+
+
 def compact_meters(out: dict) -> dict:
     """Deploy 29 (blind g2: a full meter read overflowed a play-measure-stop script): the few numbers a mix check needs."""
     def r1(v):
@@ -599,11 +757,17 @@ def compact_meters(out: dict) -> dict:
     ch = out.get("channel_meters") if "channel_meters" in out else (out if isinstance(out.get("channels"), list) else None)
     ml = out.get("master_loudness") if "master_loudness" in out else (out if "momentary_lufs" in out else None)
     res: dict[str, Any] = {"compact": True}
+    if out.get("project_id"):
+        res["project_id"] = out["project_id"]
     unavailable: dict[str, Any] = {}
     if isinstance(ch, dict):
         rows = [r for r in ch.get("channels") or [] if isinstance(r, dict)]
+        if type(ch.get("channel_count")) is int:
+            res["channel_count"] = ch["channel_count"]
         # Pass 4 (blind g6): a verdict only from a measurement - a row that is not live has no peak and no clip value.
         res["channels"] = [{"channel": r.get("name") or r.get("channel_name") or r.get("channel") or r.get("track_id"),
+                            **({"channel_id": r["channel_id"]} if r.get("channel_id") else {}),
+                            **({"track_id": r["track_id"]} if r.get("track_id") and (r.get("name") or r.get("channel_name")) else {}),
                             "level_db": r1(r.get("level_db")), "peak_db": r1(r.get("peak_db")),
                             "clip": bool(r.get("clip")) if _measured(r) else None,
                             **({"measurement": r["measurement"]} if r.get("measurement") else {}),
@@ -643,7 +807,7 @@ NO_LIVE_METER_HINT = ("Group, FX and input channels have no live meter on this C
                       "play_seconds=...): an offline render of that channel, exact LUFS and true peak.")
 
 
-def name_meter_rows(out: dict, names: dict[str, str]) -> list[str]:
+def name_meter_rows(out: dict, names: dict[str, str], prefix: str = "") -> list[str]:
     """Blind d6: meter rows carried only native ids ('12137c386818-106'). Each row gets its MixConsole name (the id
     stays as channel_id); a group/FX row (native 'unqualified_channel') says so. Returns those rows' names."""
     unmetered: list[str] = []
@@ -652,9 +816,11 @@ def name_meter_rows(out: dict, names: dict[str, str]) -> list[str]:
         for r in rows or []:
             if not isinstance(r, dict):
                 continue
-            native = str(r.get("track_id") or r.get("channel") or "")
+            native = str(r.get("channel_id") or r.get("track_id") or r.get("channel") or "").removeprefix(prefix)
             if native in names:
-                r["channel_id"] = r.get("channel_id") or native
+                r["channel_id"] = prefix + native
+                if prefix:
+                    r["native_id"] = native
                 r["channel"] = names[native]
             if "unqualified_channel" in (r.get("meter_unavailable"), r.get("availability_reason")):
                 if "meter_unavailable" in r:
@@ -729,6 +895,14 @@ def audition_summary(snaps: list[dict]) -> dict:
             if stale:
                 any_stale = True
     out: dict[str, Any] = {"compact": True, "snapshots": len(snaps)}
+    pages = [(s["channel_count"], tuple(r.get("channel") for r in s.get("channels") or ()))
+             for s in snaps if type(s.get("channel_count")) is int]
+    if pages:
+        out["channel_count"] = pages[-1][0]
+        if any(p != pages[-1] for p in pages):
+            out["channel_set_changed"] = True
+        if not peaks:
+            out["channels"] = []
     if peaks:
         out["channels"] = list(peaks.values())
         measured = [r for r in peaks.values() if r["clip"] is not None]
@@ -783,11 +957,20 @@ def _parameter_ref(value: Any) -> int | str:
     return value.strip() if isinstance(value, str) else value
 
 
-def resolve_parameter_name(name: str, published: dict[int, dict]) -> tuple[int, str]:
+def resolve_parameter_name(name: str, published: dict[int, dict], *, exact_only=False) -> tuple[int, str]:
     """(parameter_id, title) for a parameter NAME: exact title (case-insensitive), else '<unit_name> <title>' or
     the one title containing it. Blind r36c / d11: disambiguates duplicate titles using unit_name."""
     want = re.sub(r"\s+", " ", name).strip().casefold()
-    rows = [(pid, str(row.get("title") or ""), str(row.get("unit_name") or "")) for pid, row in published.items()]
+    source = getattr(published, "rows", None)
+    if source is not None:
+        rows = [(row["parameter_id"], str(row.get("title") or ""), str(row.get("unit_name") or ""))
+                for row in source]
+    else:
+        rows = [(pid, str(row.get("title") or ""), str(row.get("unit_name") or "")) for pid, row in published.items()]
+    def missing_if_partial():
+        if getattr(published, "holes", ()):
+            raise ValueError(f"Nothing was written: parameter_not_identifiable_in_partial_controller_table for {name!r}. "
+                             f"{len(published.holes)} SDK row(s) unreadable. Use a listed readable ID.")
     exact = [(pid, t, u) for pid, t, u in rows if re.sub(r"\s+", " ", t).strip().casefold() == want]
     if not exact and want:
         norm_want = re.sub(r"[\s/>|:]+", " ", want).strip()
@@ -795,6 +978,9 @@ def resolve_parameter_name(name: str, published: dict[int, dict]) -> tuple[int, 
             (pid, t, u) for pid, t, u in rows
             if u and re.sub(r"[\s/>|:]+", " ", f"{u} {t}").strip().casefold() == norm_want
         ]
+    if exact_only and (not exact or not want):
+        missing_if_partial()
+        raise ValueError(f"No exact automation parameter title {name!r}. Use the numeric parameter_id or unit/title.")
     hits = exact or [
         (pid, t, u) for pid, t, u in rows
         if want and (want in t.casefold() or (u and want in f"{u} {t}".casefold()))
@@ -804,7 +990,18 @@ def resolve_parameter_name(name: str, published: dict[int, dict]) -> tuple[int, 
         cw = " ".join(canonical(want).split())
         hits = ([(pid, t, u) for pid, t, u in rows if " ".join(canonical(t).split()) == cw]
                 or [(pid, t, u) for pid, t, u in rows if cw in " ".join(canonical(f"{u} {t}" if u else t).split())])
-    if len(hits) == 1:
+    if hits and len({pid for pid, _, _ in hits}) == 1:
+        # A hole can hide an exact match. Never bind e.g. "Cutoff" to
+        # "Cutoff CV" by substring when a controller row failed to load.
+        if not exact and getattr(published, "holes", ()):
+            candidate, title, _ = hits[0]
+            raise ValueError(f"Nothing was written: parameter_not_identifiable_in_partial_controller_table for "
+                             f"{name!r}. Partial match {title!r} (id {candidate}). Use its full title or ID if intended.")
+        candidate = hits[0][0]
+        if (candidate in getattr(published, "duplicates", ()) or
+                published[candidate].get("parameter_error") == "duplicate_parameter_id_in_controller"):
+            raise ValueError(f"Nothing was written: duplicate_parameter_id_in_controller for {candidate} ({name!r}). "
+                             "Other IDs remain usable.")
         return hits[0][0], hits[0][1]
     if len(hits) > 1:
         shown = ", ".join(
@@ -814,6 +1011,7 @@ def resolve_parameter_name(name: str, published: dict[int, dict]) -> tuple[int, 
         raise ValueError(f"Nothing was written: parameter name {name!r} matches {len(hits)} parameters: {shown}"
                          f"{' ...' if len(hits) > 8 else ''}. Pass the numeric parameter_id (or '<unit_name> / <title>').")
     import difflib
+    missing_if_partial()
     close = difflib.get_close_matches(want, {t.casefold(): t for _, t, _ in rows}, n=5, cutoff=0.5)
     titles = {t.casefold(): (pid, t) for pid, t, _ in rows}
     shown = ", ".join(f"{titles[c][1]!r} (id {titles[c][0]})" for c in close)
@@ -1318,7 +1516,7 @@ from .core.midi_lane_edits import (
 )
 from .core.midi_lanes import MidiLaneKind, read_midi_lanes
 from .core.midi_values import read_event_payload
-from .core import track_delete as tdel
+from .core import track_delete as tdel, removal_receipt
 from .adapters import removal_reads as _removal
 from .core.mixer import MixerState, parse_mixer_state, raw_of as mixer_raw_of, read_mixer_state as _read_mixer_state_raw
 from .core.mixer_sends import edit_mixer_send, mixer_send
@@ -1439,6 +1637,7 @@ class AgentNoteInput(BaseModel):
     duration_beats: float | None = Field(default=None, gt=0, description="Duration in quarter-note beats (e.g. 1.0=quarter, 0.5=eighth, 4.0=4/4 bar).")
     duration_ticks: Tick | None = Field(default=None, gt=0, description="Duration in native ticks (alternative to duration_beats or end).")
     end: PositionSpec | None = Field(default=None, description="Exclusive musical end position (alternative to duration_beats/duration_ticks).")
+    release_velocity: int | None = Field(default=None, ge=0, le=127, description="Note-off velocity 0..127.")
     velocity: int | None = Field(default=None, ge=1, le=127, description="Note-on velocity 1..127. Omit to use default_velocity (100).")
     channel: int | None = Field(default=None, ge=1, le=16, description="MIDI channel 1..16. Omit to use default_channel (1).")
 
@@ -1467,6 +1666,7 @@ class AgentNoteEditInput(BaseModel):
 
     id: str = Field(description="Existing note ID from midi_read_notes.")
     pitch: int | str | None = Field(default=None, description="MIDI 0..127, Cubase C3=60 or scientific sci:C4=60.")
+    release_velocity: int | None = Field(default=None, ge=0, le=127, description="Note-off velocity 0..127.")
     velocity: int | None = Field(default=None, ge=1, le=127, description="New note-on velocity 1..127.")
     start: PositionSpec | None = Field(default=None, description="New start musical position.")
     duration: str | Tick | None = Field(default=None, description=_NOTE_LENGTH_HELP)
@@ -1484,32 +1684,58 @@ class AgentNoteEditInput(BaseModel):
             raise ValueError("Specify at most one of duration, duration_beats, duration_ticks, or end.")
         if self.duration is not None:
             _note_length(self.duration)
-        if not dur_specs and all(x is None for x in (self.pitch, self.velocity, self.start, self.muted)):
+        if not dur_specs and all(x is None for x in (self.pitch, self.velocity, self.release_velocity, self.start, self.muted)):
             raise ValueError("Specify at least one field to change (pitch, velocity, start, duration/end, or muted).")
         return self
 
 
-class AgentControlInput(BaseModel):
+class MidiReplaceRange(BaseModel):
+    """Delete existing events on just the incoming controller/channel pairs in [start,end)."""
+    model_config = ConfigDict(extra="forbid")
+    start: AutomationPositionSpec
+    end: AutomationPositionSpec
+
+
+class _MidiCurve(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    curve: CurveKind | None = Field(default=None, description="Native linear, hold or bezier. Omit for Cubase's default.")
+    curve_shape: CurveKind | None = Field(default=None, description="Alias for curve.")
+    bezier_xyw: tuple[float, float, float] | None = Field(default=None, description="Bezier (x,y,w), default [0.25,0.75,1].")
+
+    @model_validator(mode="after")
+    def _shape(self):
+        if self.curve and self.curve_shape and self.curve != self.curve_shape:
+            raise ValueError("curve and curve_shape disagree.")
+        object.__setattr__(self,"curve",self.curve or self.curve_shape)
+        if self.curve and getattr(self,"kind",None)=="program_change":
+            raise ValueError("Program Change has no interpolation curve.")
+        if self.curve=="bezier" and self.bezier_xyw is None:
+            object.__setattr__(self,"bezier_xyw",_DEFAULT_BEZIER_XYW)
+        if self.bezier_xyw is not None and (self.curve!="bezier" or not all(
+                math.isfinite(v) and abs(v)<=3.4028234663852886e38 for v in self.bezier_xyw)):
+            raise ValueError("bezier_xyw requires curve=bezier and finite native values.")
+        return self
+
+
+class AgentControlInput(_MidiCurve):
     """One MIDI Control Change point to insert."""
 
     model_config = ConfigDict(extra="forbid")
 
     controller: int = Field(ge=0, le=127, description="MIDI CC number (e.g. 1=Mod, 11=Expression, 64=Sustain, 74=Cutoff).")
     value: int = Field(ge=0, le=127, description="7-bit CC value 0..127.")
-    position: PositionSpec = Field(description="Musical position bar.beat.16th.tick ('3.2.3.0').")
+    position: AutomationPositionSpec = Field(description="Musical position, project_tick, or project seconds (number or '2.5s').")
     channel: int | None = Field(default=None, ge=1, le=16, description="MIDI channel 1..16. Omit to use default_channel (1).")
 
 
-class AgentControlEditInput(BaseModel):
+class AgentControlEditInput(_MidiCurve):
     """Edit an existing MIDI CC point's value, position, and/or curve shape."""
 
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(description="Existing CC point ID from midi_read_controls.")
     value: int | None = Field(default=None, ge=0, le=127, description="New 7-bit CC value 0..127.")
-    position: PositionSpec | None = Field(default=None, description="New musical position to move this CC point to.")
-    curve: CurveKind | None = Field(default=None, description="New curve shape: 'linear', 'hold', or 'bezier'.")
-    bezier_xyw: tuple[float, float, float] | None = Field(default=None, description="Required (x, y, w) when curve='bezier'.")
+    position: AutomationPositionSpec | None = Field(default=None, description="New musical position to move this CC point to.")
     expected_value: int | None = Field(default=None, ge=0, le=127, description="Refuse the edit unless the current value equals this.")
     expected_project_tick: Tick | None = Field(default=None, description="Refuse the edit unless the current project_tick equals this.")
 
@@ -1524,13 +1750,13 @@ class AgentControlEditInput(BaseModel):
         return self
 
 
-class AgentLaneAddInput(BaseModel):
+class AgentLaneAddInput(_MidiCurve):
     """One non-CC MIDI lane point to add (Pitch Bend, Program Change, Pressure)."""
 
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["pitch_bend", "program_change", "channel_pressure", "poly_pressure"]
-    position: PositionSpec = Field(description="Musical position bar.beat.16th.tick ('3.2.3.0').")
+    position: AutomationPositionSpec = Field(description="Musical position, project_tick, or project seconds (number or '2.5s').")
     channel: int | None = Field(default=None, ge=1, le=16, description="MIDI channel 1..16 (defaults to default_channel=1).")
     value: int | None = Field(default=None, ge=0, le=16383, description="For pitch_bend: unsigned 14-bit 0..16383 (center 8192).")
     signed_value: int | None = Field(default=None, ge=-8192, le=8191, description="Alternative for pitch_bend: signed -8192..8191 (center 0).")
@@ -1539,7 +1765,7 @@ class AgentLaneAddInput(BaseModel):
     note_number: int | str | None = Field(default=None, description="For poly_pressure: MIDI key 0..127 or note name ('C3').")
 
 
-class AgentLaneEditInput(BaseModel):
+class AgentLaneEditInput(_MidiCurve):
     """Edit an existing non-CC MIDI lane event (value, position, channel, poly key, or curve)."""
 
     model_config = ConfigDict(extra="forbid")
@@ -1548,11 +1774,9 @@ class AgentLaneEditInput(BaseModel):
     value: int | None = Field(default=None, ge=0, le=16383, description="New value (0..16383 pitch_bend, 0..127 program/pressure).")
     signed_pitch_bend: int | None = Field(default=None, ge=-8192, le=8191, description="Alternative signed value for pitch_bend (-8192..8191).")
     sysex_hex: str | None = Field(default=None, description="For sysex: full hex message starting with f0 and ending with f7.")
-    position: PositionSpec | None = Field(default=None, description="New musical position.")
+    position: AutomationPositionSpec | None = Field(default=None, description="New musical position.")
     channel: int | None = Field(default=None, ge=1, le=16, description="New MIDI channel 1..16 (not applicable to sysex).")
     note_number: int | str | None = Field(default=None, description="For poly_pressure: new MIDI key 0..127 or note name.")
-    curve: CurveKind | None = Field(default=None, description="New curve shape ('linear', 'hold', 'bezier') for PB/pressure.")
-    bezier_xyw: tuple[float, float, float] | None = Field(default=None, description="Required (x, y, w) when curve='bezier'.")
 
 
 class AgentMixerEditInput(BaseModel):
@@ -1565,7 +1789,7 @@ class AgentMixerEditInput(BaseModel):
     solo: bool | None = Field(default=None)
     solo_linked_effects: Literal["mute", "mute_and_solo"] = Field(
         default="mute_and_solo",
-        description="Allowed native Solo links.",
+        description="Native solo links. Legacy mute is an alias; all affected switches are reported.",
     )
     record_enable: bool | None = Field(default=None)
     monitor: bool | None = Field(default=None)
@@ -1696,9 +1920,22 @@ class AgentAutomationPointInput(BaseModel):
 
 
 class AgentStripParamInput(BaseModel):
-    """One Channel Strip parameter change."""
+    """Channel strip parameter. Accept normalized or plain aliases as well as value + mode."""
 
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _value_mode_alias(cls, row):
+        if not isinstance(row, dict):
+            return row
+        aliases = [key for key in ("normalized", "plain") if key in row]
+        if not aliases:
+            return row
+        if len(aliases) != 1 or "value" in row or "mode" in row:
+            raise ValueError("Use exactly one of normalized, plain or value + mode.")
+        key = aliases[0]
+        return {**{k: v for k, v in row.items() if k != key}, "mode": key, "value": row[key]}
 
     parameter_id: int = Field(ge=0, description="Parameter ID from channel_strip_read(include_parameters=true).")
     value: float = Field(description="Target value (0.0..1.0 when mode='normalized', or native plain value when mode='plain').")
@@ -1761,6 +1998,12 @@ def snap_seconds_to_native_tick(seconds: float, tempo, map_tick: Callable[[int],
 # Tracks Cubase renamed to the loaded instrument's name and that could not be renamed back:
 # (project_id, old name casefolded) -> (track_id, current name). Used only to explain lookups.
 _CUBASE_RENAMED_TRACKS: dict[tuple[str, str], tuple[str, str]] = {}
+_MIDI_TRACK_AUTOMATION = (
+    "Ordinary MIDI track {track!r} has no audio mixer channel. This bridge cannot identify its native MIDI "
+    "Volume/Pan automation owner. For Part events use midi_add_controls with CC7 (volume) or CC10 (pan). "
+    "For audio gain or pan, find the destination with midi_routing_read and explicitly choose its instrument "
+    "mixer channel. Neither operation edits the MIDI track's own automation."
+)
 _MIXER_CHANNEL_ID = re.compile(r"^(?:[1-9][0-9]*\.){2}[0-9a-f]+\.[0-9a-f]+-[0-9]+$")
 
 
@@ -1807,9 +2050,21 @@ def _wav_signal_summary(path: Path, max_bytes: int | None = None) -> dict | None
         "basis": basis,
     }
     if silent:
-        out["peak"] = 0.0
-    elif (timbre := analyze_wav_timbre(path)) is not None:
+        # The full zero scan already proves both levels. JSON has no -infinity.
+        rate = hdr["sample_rate"]
+        tail = min(hdr["frames"], max(1, round(rate / 4)))
+        out.update(peak=0.0, sample_peak_dbfs=None, peak_frames=hdr["frames"],
+                   peak_scope="all_samples_all_channels", tail_frames=tail,
+                   tail_seconds=round(tail / rate, 6), tail_rms_dbfs=None)
+    else:
+        from .core.wav_levels import export_levels
+        try:
+            out.update(export_levels(path, hdr))
+        except (ImportError, ValueError, OSError, MemoryError, ArithmeticError):
+            out["levels_unavailable"] = True
+    if not silent and (timbre := analyze_wav_timbre(path)) is not None:
         out["timbre"] = timbre
+        out["timbre_window_seconds"] = min(hdr["duration_seconds"], 15.0)
         if timbre.get("silent"):
             out["timbre_note"] = "No measurable signal in the sampled analysis. Full-file check found nonzero samples."
     return out
@@ -1938,8 +2193,58 @@ def _wav_import_why_not(path: str) -> str | None:
     except ValueError as exc:
         m = re.search(r"importable headlessly: (.+?)\. Cubase", str(exc))
         why = m.group(1).replace("format code 3 is not integer PCM", "32-bit float samples") if m else None
-        return f"This WAV cannot be imported directly ({why}); only 16/24-bit PCM mono or stereo WAVs load." if why else str(exc)
+        return f"Legacy WAV import limitation ({why}). New bridges also accept mono/stereo PCM32 and float32/64. audio_import can convert supported encodings." if why else str(exc)
     return None
+
+
+def mixdown_cancel_observation(studio, job_id: int | None, project_id: str | None, status_token: str | None,
+                                *, observation_only: bool = False) -> dict | None:
+    """Never queue a cancellation behind a synchronous writer.
+
+    The timeout handle is a start request ID, not the small native job counter.
+    The mapping must agree on the corresponding field and the exact project.
+    A None return permits only the normal serialized terminal query.
+    """
+    from .adapters.export_ops import PENDING_EXPORTS
+    from .adapters.mixdown_status import studio_observation
+    if type(job_id) is not int or job_id <= 0:
+        raise ValueError("mixdown_cancel requires a positive job_id.")
+    if (project_id is None) != (status_token is None):
+        raise ValueError("Scoped mixdown_cancel requires exact project_id, status_token and positive job_id.")
+    request_handle = job_id >= PENDING_JOB_MIN
+    pending = PENDING_EXPORTS.get(job_id) if request_handle else None
+    if pending is not None:
+        if project_id not in (None, pending.project_id) or status_token not in (None, pending.status_token):
+            raise ValueError("Use this export's exact job_id, project_id and status_token.")
+        project_id, status_token = pending.project_id, pending.status_token
+    expected = getattr(studio.mailbox, "expected_project_id", None)
+    if project_id is not None and expected is not None and expected != project_id:
+        raise BridgeError("The export observation must use the attached project's exact ID.")
+    if project_id is not None:
+        observed = observe_mixdown_status(project_id, status_token)
+    else:
+        observed = studio_observation(studio, None, None)
+        if (not request_handle and not observation_only
+                and observed.get("failure") == "no_unique_active_export_in_this_session"):
+            return None
+    match = (str(observed.get("request_id")) == str(job_id) if request_handle else
+             type(observed.get("job_id")) is int and observed["job_id"] == job_id)
+    match = match and project_id in (None, observed.get("project_id")) and expected in (None, observed.get("project_id"))
+    out = dict(ok=False, cancel_applied=False, in_flight_cancel_supported=False, observation_only=True,
+               project_id=project_id, job_id=job_id, status="unknown", busy=None, cleanup_performed=False,
+               error="no_matching_live_export_observation",
+               next="No cancellation was sent. Check this export's status or poll its original handle.")
+    if match:
+        busy = observed.get("busy")
+        out.update(status=observed["status"], busy=busy, request_id=observed.get("request_id"),
+                   project_id=observed.get("project_id"), native_job_id=observed.get("job_id"),
+                   error="running_mixdown_cancel_not_supported" if busy else "mixdown_finished_poll_for_terminal_result",
+                   next=("Cubase is rendering synchronously. To interrupt it, use Cancel in Cubase's export window. "
+                         "Wait for the original result before retrying." if busy else
+                         "The synchronous call has finished. Check its original result or poll this job."))
+    if pending is not None:
+        out["poll_args"] = {"action": "mixdown_poll", "job_id": job_id}
+    return out
 
 
 class CubaseStudio:
@@ -2036,6 +2341,9 @@ class CubaseStudio:
                 results = plan.run()
             except PlanFallback as exc:
                 return {"fallback": str(exc)}
+            if plan.pending:
+                return {"results": results, "plan": plan.summary, **plan.pending, "status": "incomplete",
+                        "error": "A receipt may be pending. Read the gate before resuming. Do not replay this group."}
             return {"results": results, "plan": plan.summary}
 
     def fold_scope_history(self, scope: Any) -> dict | None:
@@ -2051,14 +2359,62 @@ class CubaseStudio:
         except Exception as exc:  # noqa: BLE001 - the edits stand; only the grouping is reported
             return {"ok": False, "entries": len(plan["entries"]), "error": str(exc)}
         extra = {"after": plan["after"]} if plan.get("after") else {}
-        return {"entries": len(plan["entries"]), **extra, **_txn.fold_result(scope, reply)}
+        source = [(e, tuple(scope.entry_txns.get(e, ()))) for e in plan["entries"]]
+        result = _txn.fold_result(scope, reply, getattr(self.mailbox, "history_index", None))
+        tdel.link_removal_folds(getattr(self, "_track_removals", None), source, reply, scope)
+        return {"entries": len(plan["entries"]), **extra, **result}
+
+    def _observe_open(self, *, owner=None, request_id=None):
+        """One request-scoped observation. Never send a main command or race another client's watcher."""
+        from contextlib import nullcontext
+        from .core import open_progress
+        if getattr(self.mailbox, "root", None) is None:
+            return None
+        root = Path(self.mailbox.root)
+        job = open_progress.pending(root)
+        if not job or (request_id is not None and job.request_id != request_id):
+            return None
+        try:
+            if job.pid not in list_cubase_processes():
+                return None
+        except OSError:
+            return None
+        ui = open_progress.cached_status(root, job)
+        sample = "recent_ui_status"
+        try:
+            # During the original call only the owner may probe. A later process can do so once
+            # the client lock has been released, including when the first client was terminated.
+            with (nullcontext(owner) if owner is not None else self.mailbox.session(blocking=False)):
+                if (root / "bridge-ui-response.json").exists() and not (root / "bridge-ui-request.txt").exists():
+                    ui = self._ui_lane(.18).call("ui_status")
+                    sample = "ui_status"
+                    if not job.host(ui):
+                        return None
+        except (OSError, BridgeError, TypeError):
+            pass
+        try:
+            windows = external_census(job.pid)
+        except OSError:
+            windows = []
+        if open_progress.pending(root) != job:
+            return None  # a reply or a newer request landed during the observation
+        return open_progress.observation(root, job, ui, windows, sample=sample)
 
     @_pressure.observed
     def status(self, *, probe_timeout: float | None = None) -> dict:
         """Check bridge connectivity, Cubase PID, build ID, advertised capabilities, open projects, and actionable diagnostics."""
+        from .core import open_progress
         mailbox_path = Path(self.mailbox.root)
+        pending_open = self._observe_open()
+        if pending_open and (pending_open["reason"] != "project_open_unconfirmed"
+                             or (mailbox_path / "bridge-request.txt").exists()):
+            return pending_open
         try:
             with self.mailbox.session() as session:
+                last_open, late = open_progress.latest(mailbox_path)
+                if pending_open and hasattr(session, "probe_deadline"):
+                    # Legacy hosts with no UI lane can still confirm an active document.
+                    session.probe_deadline = time.monotonic() + 1.5
                 if probe_timeout is not None and hasattr(session, "timeout"):
                     session.timeout = float(probe_timeout)
                 raw_status, gate = status_and_gate(session)  # g7: one read_batch exchange on build 44+
@@ -2097,6 +2453,7 @@ class CubaseStudio:
                     "instrument_preset_load": "instrument_preset_state" in ops,
                     "channel_strip_read": "inspect_strip_module_selection" in ops,
                     "channel_strip_edit": "apply_strip_parameter_group_keep" in ops and "load_empty_strip_module" in ops,
+                    "strip_slot_replace": {"replace_nonempty_strip_module", "retain_nonempty_strip_module", "restore_nonempty_strip_module"} <= ops,
                     "strip_slot_clear": {"clear_strip_module", "retain_strip_module_clear", "undo_strip_module_clear"} <= ops,
                     "automation_volume_and_plugin": "edit_existing_automation_points" in ops and "edit_plugin_automation_points" in ops,
                     "instrument_plugin_automation": {"inspect_plugin_automation_lanes", "edit_plugin_automation_points",
@@ -2115,6 +2472,7 @@ class CubaseStudio:
                     "audio_event_properties": {"inspect_audio_event_properties", "edit_audio_event_properties", "retain_audio_event_properties"} <= ops,
                     "audio_event_fades": {"inspect_audio_event_fades", "edit_audio_event_fades", "retain_audio_event_fades"} <= ops,
                     "audio_crossfade": {"create_crossfade", "retain_crossfade", "undo_crossfade"} <= ops,
+                    "audio_remove_crossfade": "remove_crossfade" in ops,
                     "audio_event_duplicate": {"duplicate_audio_event", "retain_duplicate_audio_event"} <= ops,
                     "audio_event_split": {"split_audio_event", "retain_split_audio_event"} <= ops,
                     "headless_wav_import": {"import_wav_to_track_headless", "retain_wav_import", "undo_wav_import", "reconcile_wav_import"} <= ops,
@@ -2169,6 +2527,7 @@ class CubaseStudio:
                     "active_project": has_project,
                     "project_id": project_id,
                     "document_status": doc_state,
+                    "document_status_basis": "file_path",
                     "document_path": doc_path,
                     "open_project_count": len(open_projects),
                     "open_projects": open_projects,
@@ -2179,6 +2538,19 @@ class CubaseStudio:
                                           "are audio_event_edit(action=...); audio_event_delete is audio_events_delete."),
                     "native_operation_count": len(ops),
                 }
+                if (last_open and raw.get("pid") == last_open.pid
+                        and (not last_open.thread or raw.get("thread") == last_open.thread)):
+                    target = isinstance(doc_path, str) and os.path.normcase(doc_path) == os.path.normcase(last_open.path)
+                    verified = bool(target and late.get("ok") is True and late.get("active") is True
+                                    and late.get("project_root_token") == root)
+                    out_status["project_open"] = {
+                        **last_open.fields(), "state": "active" if target else "unconfirmed",
+                        "status": "applied" if verified else "incomplete",
+                        "target_active": target if isinstance(doc_path, str) else None,
+                        "verified_by": "active_document_path" if target else None,
+                        "native_ok": late.get("ok"), "native_error": late.get("error")}
+                if type(raw.get("id")) is int and (not last_open or raw["id"] > last_open.request_id):
+                    open_progress.settle(mailbox_path)
                 if not has_project:
                     out_status["actionable_hint"] = (
                         "Cubase 15 is connected at the Hub with no active project. "
@@ -2202,13 +2574,16 @@ class CubaseStudio:
                         )
                 return out_status
         except (BridgeError, OSError) as exc:
+            if pending_open:
+                return {**pending_open, "probe_error": str(exc)}
             # Never crash blindly on offline/timeout — return structured diagnostics so LLMs stop blind retries!
             mailbox_exists = mailbox_path.is_dir()
             req_file = mailbox_path / "bridge-request.txt"
             pending_req = None
             if req_file.is_file():
                 try:
-                    raw_req = req_file.read_text(encoding="ascii", errors="replace").strip().split(maxsplit=1)
+                    with req_file.open("rb") as stream:
+                        raw_req = stream.read(22).decode("ascii", "replace").split(maxsplit=1)
                     if raw_req and raw_req[0].isdigit():
                         pending_req = raw_req[0]
                 except OSError:
@@ -2222,7 +2597,12 @@ class CubaseStudio:
                 ui_lane_state = self._ui_status_quiet()
                 modal_detail = self._modal_dialogs(pids[0])
                 blockers += [d["title"] for d in modal_detail if d["title"] not in blockers]
-            if not mailbox_exists:
+            from .adapters.host_version import disconnected_image, mismatch_hint
+            image = disconnected_image(pids) if not ui_lane_state else {}
+            mismatch = mismatch_hint(image)
+            if mismatch:
+                hint = mismatch
+            elif not mailbox_exists:
                 hint = "Mailbox directory does not exist; pass --mailbox or set CUBASE_BRIDGE_ROOT."
             elif not pids:
                 hint = (
@@ -2241,7 +2621,9 @@ class CubaseStudio:
                 )
             return {
                 "connected": False,
-                "reason": str(exc),
+                "reason": "unsupported_host_image" if mismatch else str(exc),
+                **image,
+                **({"probe_error": str(exc), "retryable": False} if mismatch else {}),
                 "request_id": str(exc.request_id) if isinstance(exc, BridgeError) and exc.request_id is not None else None,
                 "mailbox": str(self.mailbox.root),
                 "mailbox_exists": mailbox_exists,
@@ -2486,6 +2868,9 @@ class CubaseStudio:
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
         """Background-safely switch to an open project (target_root) OR open & activate a .cpr file directly (open_path, Ticket 5 cfbb+)."""
+        pending = self._observe_open()
+        if pending:
+            return {**pending, "open_dispatched": False, "error": pending["actionable_hint"]}
         self._close_cached_browsers()
         from_path = None
         if open_path is None and isinstance(target_root, str) and (
@@ -2603,10 +2988,8 @@ class CubaseStudio:
                                 "result_unknown": exc.outcome != "not_submitted", "native_error": str(exc),
                                 "automatic_retry_allowed": False,
                                 "error": watched.get("error") or "Check the project state after the window closes."}
-                    if watched.get("answered"):
-                        confirmed = self._confirm_open(session, int(gate["pid"]), open_path, watched["answered"], exc)
-                        if confirmed is not None:
-                            return confirmed
+                    if exc.outcome == "unknown" and exc.request_id is not None:
+                        return self._confirm_open(session, int(gate["pid"]), open_path, watched.get("answered", []), exc)
                     blockers = detect_blocking_dialogs(inspect_process_windows(list_cubase_processes()))
                     blockers += [d["title"] or d["buttons"] for d in self._modal_dialogs(int(gate["pid"])) if d["title"] not in blockers]
                     if not blockers:
@@ -2637,10 +3020,10 @@ class CubaseStudio:
                         opened["newer_backup_hint"] = (
                             "Cubase reported a newer backup (.bak in the project's 'Auto Saves' folder). The saved .cpr was "
                             "opened instead; to use the backup, copy it to a new .cpr name and open that copy.")
-                    if opened.get("status") != "opened":
+                    if (opened.get("status") != "opened" and opened.get("open_dispatched") is not False
+                            and opened.get("error") in (None, "opened_project_not_active", "opened_project_not_in_registry")):
                         confirmed = self._confirm_open(session, int(gate["pid"]), open_path, watched["answered"], None)
-                        if confirmed is not None:
-                            return confirmed
+                        return {**opened, "native_error": opened.get("error"), **confirmed}
                 return _with_switch_id_notice(opened)
             assert target_root is not None
             switched = dict(activate_project(session, int(gate["pid"]), target_root, cur_root, checkpoint))
@@ -2660,6 +3043,7 @@ class CubaseStudio:
         self,
         *,
         identity_only: bool = False,
+        brief: bool = False,
         include_mixer: bool = True,
         include_inserts: bool = True,
     ) -> dict:
@@ -2679,7 +3063,8 @@ class CubaseStudio:
 
             fast = project.supports("inspect_overview_track_rows") and project.supports("inspect_overview_mixer_state")
             for attempt in range(2):
-                snapshot, changed = self._read_project_overview(session, project, include_mixer, include_inserts, fast)
+                snapshot, changed = self._read_project_overview(
+                    session, project, include_mixer and not brief, include_inserts and not brief, fast, brief=brief)
                 if not changed:
                     return snapshot
             snapshot["snapshot_consistency"] = "project_history_changed_during_read"
@@ -2715,7 +3100,7 @@ class CubaseStudio:
         return checked(session, f"inspect_overview_track_rows:{scope}")
 
     def _read_project_overview(self, session, project, include_mixer: bool, include_inserts: bool,
-                               fast: bool) -> tuple[dict, bool]:
+                               fast: bool, *, brief: bool = False) -> tuple[dict, bool]:
         before = None
         transport_frame = None
         if fast:
@@ -2754,6 +3139,10 @@ class CubaseStudio:
                       else read_native_transport(session))
             transport_info = {**tstate}
             self._annotate_seconds(transport_info, tstate["position_seconds"], grid, tempo)
+            if brief:
+                transport_info["locators_and_punch"] = read_native_transport_positions(session, project)
+        except ModalDialogUp:
+            raise
         except BridgeError:
             pass
 
@@ -2801,17 +3190,18 @@ class CubaseStudio:
         if fast:
             rows = self._overview_track_rows(session, project, include_mixer)
         parts = midi_parts(rows, project)
-        selection = selected_parts(session, parts)
         links = rows.get("overview_mixer_links")
 
-        # Assemble unified tracks with native track <-> mixer channel join!
+        # Reuse the track catalogue for classes without a typed family. Do not join by display name.
+        from .core.track_delete import MIXER_CHANNEL_KIND, RVA_KIND
         nodes = rows.get("tree") or []
         tracks_by_ref = {node["event_ref"]: node for node in nodes if node.get("formal_track_compatible")}
         selected_refs = set(rows.get("selected_track_refs") or [])
         tracks_out: list[dict] = []
         for ref, node in tracks_by_ref.items():
             track_id = f"{project.id}.{ref}"
-            kind = node.get("native_class_family")
+            family = node.get("native_class_family")
+            kind = family or RVA_KIND.get(node.get("native_class_rva"), family)
             entry: dict[str, Any] = {
                 "id": track_id,
                 "name": node.get("name"),
@@ -2821,9 +3211,9 @@ class CubaseStudio:
             parent_ref = node.get("parent_event_ref")
             if parent_ref in tracks_by_ref:
                 entry["parent_track_id"] = f"{project.id}.{parent_ref}"
-            if include_mixer and isinstance(kind, str) and kind.startswith(
+            if include_mixer and ((isinstance(kind, str) and kind.startswith(
                 ("native_audio_track_event", "native_instrument_track_event")
-            ):
+            )) or (isinstance(links, dict) and links.get(ref))):
                 native_id = links.get(ref) if isinstance(links, dict) else None
                 ch_id = f"{project.id}.{native_id}" if isinstance(native_id, str) else None
                 if ch_id:
@@ -2839,6 +3229,10 @@ class CubaseStudio:
                             _TRACK_CHANNEL_JOIN[(project.id, ref)] = ch_id
                 if ch_id and ch_id in mixer_by_id:
                     ch = mixer_by_id[ch_id]
+                    if ch.get("role") in MIXER_CHANNEL_KIND:
+                        entry["channel_role"] = ch["role"]
+                        if not family:
+                            entry["kind"] = MIXER_CHANNEL_KIND[ch["role"]]
                     entry["channel_id"] = ch_id
                     entry["mixer"] = {
                         "volume_db": ch["volume_db"],
@@ -2890,15 +3284,49 @@ class CubaseStudio:
             if ch["id"] not in linked_ch_ids
         ]
 
+        compact = {}
+        if brief:
+            from .core.overview_summary import brief_tracks
+            compact = brief_tracks(session, project, nodes, tracks_out, grid, tempo)
+            try:
+                marker_tracks = read_marker_tracks(session, project)["tracks"]
+                for track in marker_tracks:
+                    for mk in track["markers"]:
+                        if type(mk.get("start_seconds")) in (int, float):
+                            self._annotate_seconds(mk, mk["start_seconds"], grid, tempo)
+                compact["marker_tracks"] = marker_tracks
+            except ModalDialogUp:
+                raise
+            except BridgeError as exc:
+                compact.update(marker_tracks=None, markers_error=str(exc))
+        from .core.host import selected_clips
+        audio_ids = {a["id"] for a in audio_items}
+        native_audio = {r["native_primary_ref"]: f"{project.id}.{r['event_ref']}" for r in nodes
+                        if r.get("native_primary_ref") and f"{project.id}.{r.get('event_ref')}" in audio_ids}
+        try:
+            selection, audio_selection = selected_clips(session, parts, native_audio, project)
+        except ModalDialogUp:
+            raise
+        except BridgeError as exc:
+            if parts or exc.outcome == "unknown":
+                raise
+            selection, audio_selection = [], None
+        if len(native_audio) != len(audio_ids):
+            audio_selection = None
+        # The legacy status reports a path, even while edits are unsaved.
+        # Get the dirty flag at the end of this inventory, in the history read.
+        doc_info.update(path_state=doc_info["status"], status_basis="file_path")
+        closing, dirty = self._overview_close(session, project, fast)
+        doc_info.update(dirty)
         history_changed = False
         if fast:
-            closing = checked(session, "inspect_project_history_tops")
             if closing.get("root") != project.root:
                 raise BridgeError("The active project changed during project_overview. Read the active project again.")
             revision_keys = ("undo_entry", "redo_entry", "undo_state", "redo_state", "inhibited_or_active_group")
             history_changed = any(closing.get(key) != before.get(key) for key in revision_keys)
 
-        return {
+        selected_audio = set(audio_selection or [])
+        result = {
             "project": {"id": project.id, "name": project_name, "build_id": project.build_id, "document": doc_info},
             "grid": grid.describe() if grid is not None else None,
             "tempo": tempo.describe(grid) if tempo is not None else None,
@@ -2914,9 +3342,23 @@ class CubaseStudio:
             ],
             "audio_items": audio_items,
             "selected_part_ids": selection,
+            "selected_audio_item_ids": audio_selection,
+            "selected_audio_event_ids": ([a["id"] for a in audio_items if a["kind"] == "audio_event" and a["id"] in selected_audio]
+                                          if audio_selection is not None else None),
+            "selected_audio_part_ids": ([a["id"] for a in audio_items if a["kind"] == "audio_part" and a["id"] in selected_audio]
+                                         if audio_selection is not None else None),
+            "selected_track_ids": ([t["id"] for t in tracks_out if t.get("selected")]
+                                   if rows.get("selected_set_complete") is True else None),
             **({"insert_inventory_error": insert_inventory_error} if insert_inventory_error is not None else {}),
             "middle_c_convention": "C3 = MIDI 60 (Cubase)",
-        }, history_changed
+        }
+        if fast and not history_changed and not closing.get("inhibited_or_active_group"):
+            result["history_observation"] = {key: closing.get(key) for key in ("undo_entry", "redo_entry")}
+        if brief:
+            for key in ("parts", "audio_items", "mixer_buses_and_unlinked_channels", "channel_configuration_hint"):
+                result.pop(key, None)
+            result.update(brief=True, **compact)
+        return result, history_changed
 
     def arrangement_read(self, tracks: list[str] | None = None, offset: int = 0, limit: int = 32) -> dict:
         """Read paginated clips with Cubase's four display fields and the unrounded source coordinates."""
@@ -2962,15 +3404,48 @@ class CubaseStudio:
                 enriched_items.append(row)
             return {**page, "items": enriched_items}, grid
 
+    @staticmethod
+    def _document_modified(session, project) -> dict:
+        if not project.supports("inspect_project_modified"):
+            return {"modified": None, "modified_source": "unsupported"}
+        state = session.call(f"inspect_project_modified:{project.wire}", defer=False)
+        return CubaseStudio._modified_observation(project, state)
+
+    @staticmethod
+    def _modified_observation(project, state) -> dict:
+        if (state.get("ok") is True and state.get("read_only") is True
+                and state.get("project_root") == project.root and type(state.get("modified")) is bool):
+            return {"modified": state["modified"], "modified_source": state.get("modified_source")}
+        return {"modified": None, "modified_source": state.get("error") or "unavailable"}
+
+    @staticmethod
+    def _overview_close(session, project, fast):
+        if fast and project.supports("read_batch") and project.supports("inspect_project_modified"):
+            from .core.transaction import encode_read_batch
+            batch = session.call(encode_read_batch([
+                "inspect_project_history_tops", f"inspect_project_modified:{project.wire}"]), defer=False)
+            rows = batch.get("items")
+            if (batch.get("read_batch") is True and isinstance(rows, list) and len(rows) == 2
+                    and all(isinstance(item, dict) for item in rows) and rows[0].get("ok") is True):
+                return rows[0], CubaseStudio._modified_observation(project, rows[1])
+        closing = checked(session, "inspect_project_history_tops") if fast else None
+        return closing, CubaseStudio._document_modified(session, project)
+
     def project_history(self, request_id: str | None = None) -> dict:
         """Read project undo/redo availability and optionally inspect a recorded write request ID."""
         if request_id is not None:
+            from .core.history_entries import observe_request_position
             status = self.mailbox.request_status(request_id)
+            observe_request_position(self.mailbox, status)
             return {"request_status": status}
         with self.mailbox.session() as session:
             project = active_project(session)
-            hist = read_project_history(session)
-            return {"project_id": project.id, **hist}
+            hist = read_project_history(session, details=True)
+            from .core import mixer_history
+            state = self._document_modified(session, project)
+            if project.supports(mixer_history.OP):
+                state["mixconsole_history"] = mixer_history.inspect(session, project)
+            return {"project_id": project.id, **hist, **state}
 
     def project_save(
         self,
@@ -2984,9 +3459,9 @@ class CubaseStudio:
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
         """Save the current project, save a copy, or preserve an Auto Save backup."""
-        if mode == "save":
+        if mode in ("save", "headless_save"):
             if name is not None or target_path is not None or after_utc is not None:
-                raise ValueError("mode='save' updates the active file. Use save_copy + name, "
+                raise ValueError(f"mode='{mode}' updates the active file. Use save_copy + name, "
                                  "headless_save_copy + target_path, or preserve_auto_save for backups.")
             mode = "headless_save"
         if mode == "preserve_auto_save":
@@ -3095,7 +3570,10 @@ class CubaseStudio:
                 try:
                     copied = save_project_copy_native(session, project, str(destination), checkpoint)
                 except BridgeError as exc:
-                    legacy_result.update(status="not_submitted" if exc.outcome == "not_submitted" else "unconfirmed", error=str(exc))
+                    legacy_result.update(status="not_submitted" if exc.outcome == "not_submitted" else "unconfirmed",
+                                         error=str(exc), target_path=str(destination), outcome=exc.outcome)
+                    if exc.outcome != "not_submitted":
+                        legacy_result.update(result_unknown=True, automatic_retry_allowed=False, retryable=False)
                     if exc.request_id is not None:
                         legacy_result["submit_request_id"] = str(exc.request_id)
                     return legacy_result
@@ -3104,11 +3582,15 @@ class CubaseStudio:
                     return legacy_result
                 fingerprint = project_file_fingerprint(destination, require_cpr_header=False)
                 facts = copied.get("copy")
-                if (copied.get("dirty_preserved") is not True or copied.get("dialog_path_used") is not False
+                preserved = copied.get("dirty_preserved")
+                if preserved is None and copied.get("modified_before_source") == "arrangement_flag_only":
+                    preserved = copied.get("arrangement_flag_preserved")
+                if (preserved is not True or copied.get("dialog_path_used") is not False
                         or fingerprint is None or not isinstance(facts, dict)
                         or facts.get("cpr_container_valid") is not True
                         or fingerprint != (facts.get("bytes"), facts.get("sha256"))):
-                    legacy_result["error"] = "The native save reported success, but its no-dialog copy and file fingerprint were not verified."
+                    legacy_result.update(automatic_retry_allowed=False, retryable=False, result_unknown=True,
+                                         error="The native save reported success, but its no-dialog copy and file fingerprint were not verified.")
                     return legacy_result
                 legacy_result.update(status="saved", file_bytes=fingerprint[0], sha256=fingerprint[1])
                 return legacy_result
@@ -3165,11 +3647,14 @@ class CubaseStudio:
         """Control Cubase playback, cursor navigation (musical bar:beat or seconds), locators, markers, cycle, and metronome."""
         with self.mailbox.session() as session:
             if action == "status":
-                # Use the same project-bound observation as transport_read,
-                # without reading locators or markers this action never returns.
-                from .core.host import transport_context
-                project, frame, grid_frame = transport_context(session)
+                # In a batch, use the existing locator sample to guard a later Stop.
+                # A standalone status read needs neither locators nor markers.
+                from .core.host import transport_frames
+                watching = _cooperation.current() is not None
+                project, frame, grid_frame, locators = transport_frames(session, with_positions=watching)
                 out = {"action": action, "status": "observed", **read_native_transport(session, frame=frame)}
+                if watching and out.get("playing") and not out.get("recording"):
+                    read_native_transport_positions(session, project, frame=locators)
                 grid, tempo = read_grid_and_tempo(session, project, time_grid_frame=grid_frame)
                 self._annotate_seconds(out, out["position_seconds"], grid, tempo)
                 return out
@@ -3204,7 +3689,8 @@ class CubaseStudio:
                 targets = dict(zip(("seconds", "left_seconds", "right_seconds"),
                                    (raw if raw is not None or spec is None else next(mapped) for spec, raw in pairs)))
                 res = set_transport_seconds(session, project, action, checkpoint=checkpoint, **targets)
-                if res.get("status") == "refused" and "record" not in str(res.get("error") or "").lower():
+                if (res.get("status") == "refused" and res.get("automatic_retry_allowed") is not False
+                        and "record" not in str(res.get("error") or "").lower()):
                     if (hasattr(project, "supports") and project.supports("set_transport_playback")
                             and project.supports("inspect_transport_playback")):
                         from .adapters.transport_ops import playback_move_fallback
@@ -3322,11 +3808,15 @@ class CubaseStudio:
                              "marker_type='position' (no end).")
         with self.mailbox.session() as session:
             project = active_project(session)
-            if getattr(project, "wire", None):
-                from .core.batch_scope import prefetch
-                prefetch(session, "inspect_time_grid", f"inspect_marker_tracks:{project.wire}")
-            grid, tempo = read_grid_and_tempo(session, project)
-            mt = read_marker_tracks(session, project)
+            binding = getattr(_batch_scope.current(), "marker_binding", None)
+            if binding:
+                mt, grid, tempo = binding  # already read for a marker:<name> position in this call
+            else:
+                if getattr(project, "wire", None):
+                    from .core.batch_scope import prefetch
+                    prefetch(session, "inspect_time_grid", f"inspect_marker_tracks:{project.wire}")
+                grid, tempo = read_grid_and_tempo(session, project)
+                mt = read_marker_tracks(session, project)
             for tr in mt["tracks"]:
                 for mk in tr["markers"]:
                     if type(mk.get("start_seconds")) in (int, float):
@@ -3643,16 +4133,28 @@ class CubaseStudio:
         *,
         tracks: list[str] | None = None,
         parts: list[str] | None = None,
+        audio_events: list[str] | None = None,
+        audio_parts: list[str] | None = None,
+        add: bool = False,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
-        """Set native Project track and/or MIDI Part selection, reporting observed membership separately."""
-        from .adapters.track_ops import _selection_ids
+        """Select rows and clips. A new Part selection replaces existing clips on audio-capable bridges."""
+        from .adapters.track_ops import _selection_ids, resolve_audio_events, select_project_clips
 
-        if tracks is None and parts is None:
-            raise ValueError("Provide tracks (list of track IDs/names) and/or parts (list of MIDI part IDs/names).")
+        audio_requested = audio_events is not None or audio_parts is not None
+        if tracks is None and parts is None and not audio_requested:
+            raise ValueError("Provide tracks, parts, audio_events or audio_parts.")
+        if type(add) is not bool:
+            raise ValueError("add must be a boolean.")
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows_wire = track_rows_wire(project, "midi")
+            # Replace at the object level exactly once. A group may also
+            # select audio. Do not clear audio before submitting this request.
+            if (not audio_requested and parts and not add and project.supports("set_project_clip_selection")
+                    and project.supports("clip_selection_audio_parts_v1")):
+                audio_requested = True
+                audio_events = []
+            rows_wire = track_rows_wire(project, "all" if audio_requested else "midi")
             with _batch_scope.fresh_reads():
                 rows = checked(session, rows_wire)
             selected_track_refs = rows.get("selected_track_refs")
@@ -3662,12 +4164,18 @@ class CubaseStudio:
             # Resolve both inputs before changing either selection. Names and IDs may refer to the same object.
             target_track_refs = None if tracks is None else list(dict.fromkeys(
                 self._resolve_track_id(project, rows, track).removeprefix(f"{project.id}.") for track in tracks))
-            all_parts = midi_parts(rows, project) if parts is not None else []
+            if add and target_track_refs is not None:
+                target_track_refs = list(dict.fromkeys(selected_track_refs + target_track_refs))
+            all_parts = midi_parts(rows, project) if parts is not None or audio_requested else []
+            if audio_requested:
+                event_rows, requested_events = resolve_audio_events(project, rows, audio_events, audio_parts)
             target_parts = None if parts is None else list({p.ref: p for p in (
                 self._resolve_part(session, project, all_parts, name) for name in parts)}.values())
             owner_hint = next((part.node["parent_event_ref"] for part in target_parts or all_parts
                                if isinstance(part.node.get("parent_event_ref"), str)
                                and HEX_HANDLE.fullmatch(part.node["parent_event_ref"])), None)
+            if audio_requested and event_rows:
+                owner_hint = event_rows[requested_events[0] if requested_events else next(iter(event_rows))]["parent_event_ref"]
             anchor = target_track_refs or selected_track_refs or ([owner_hint] if owner_hint else None)
             hwnd = resolve_project_hwnd(session, project,
                                         current_track_refs=selected_track_refs, target_track_refs=anchor)
@@ -3698,7 +4206,32 @@ class CubaseStudio:
                 out["track_selection"] = t_res
                 if not t_res.get("selection_complete") and not t_res.get("result_unknown"):
                     read_tracks(t_res)
-            if target_parts is not None:
+            if audio_requested:
+                if t_res is not None and t_res["status"] == "incomplete":
+                    clips = dict(status="incomplete", selection_complete=False, submitted=False,
+                                 selected_audio_event_ids=None, selected_part_ids=None, exact_audio_only=False,
+                                 error="Clip selection skipped after incomplete track selection.")
+                else:
+                    try:
+                        clips = select_project_clips(session, project, all_parts, target_parts, event_rows,
+                                                     requested_events, hwnd=hwnd, add=add, checkpoint=checkpoint)
+                    except BridgeError as exc:
+                        clips = dict(status="incomplete", selection_complete=False, submitted=False,
+                                     selected_audio_event_ids=None, selected_part_ids=None,
+                                     exact_audio_only=False, error=str(exc))
+                    if (t_res and clips.get("track_selection_preserved") is not True
+                            and clips.get("submitted") is not False and not clips.get("result_unknown")):
+                        read_tracks(t_res)
+                clips.setdefault("selected_audio_part_ids", None)
+                clips.setdefault("selected_audio_item_ids", None)
+                out["audio_selection"] = clips
+                if target_parts is not None:
+                    out["part_selection"] = {k: clips[k] for k in (
+                        "project_id", "status", "request_id", "requested_part_ids", "selected_part_ids",
+                        "selection_complete", "selection_source", "submitted", "result_unknown", "error",
+                        "exact_selection", "selection_expanded_by_host", "additional_selected_part_ids",
+                        "selection_note") if k in clips}
+            elif target_parts is not None:
                 # Track selection itself may move the Part selection. Take the expected set *after* it.
                 p_res = {"project_id": project.id, "requested_part_ids": [p.id for p in target_parts],
                          "selected_part_ids": None, "selection_complete": False, "status": "incomplete"}
@@ -3713,8 +4246,11 @@ class CubaseStudio:
                         p_res.update(submitted=False, error="The current MIDI Part selection is unavailable.")
                     else:
                         current_refs = [part.removeprefix(f"{project.id}.") for part in current]
+                        if add:
+                            ids = set(current)
+                            target_parts = [p for p in all_parts if p.id in ids] + target_parts
                         p_res = select_project_midi_parts(session, project, current_refs, target_parts,
-                                                         hwnd=hwnd, checkpoint=checkpoint)
+                                                         hwnd=hwnd, checkpoint=checkpoint, accept_expansion=True)
                         if not p_res["selection_complete"] and not p_res.get("result_unknown"):
                             observed = selected_parts(session, all_parts)
                             p_res.update(selected_part_ids=observed, selection_complete=observed is not None,
@@ -3730,7 +4266,7 @@ class CubaseStudio:
                         and not p_res.get("result_unknown") and not p_res.get("read_error")):
                     read_tracks(t_res)
                 out["part_selection"] = p_res
-            states = {out[k]["status"] for k in ("track_selection", "part_selection") if k in out}
+            states = {out[k]["status"] for k in ("track_selection", "part_selection", "audio_selection") if k in out}
             out["status"] = "incomplete" if "incomplete" in states else "applied" if "applied" in states else "no_change"
             return out
 
@@ -3830,14 +4366,15 @@ class CubaseStudio:
 
     def _delete_channel_map(self, session: MailboxSession, project: Project, tree: list[dict],
                             kinds: dict[str, str], channels: list[dict],
-                            only_refs: set[str] | None = None) -> dict[str, dict]:
+                            only_refs: set[str] | None = None, *, joined=None) -> dict[str, dict]:
         """track ref -> mixer channel row. Audio/Instrument through the native track->channel identity; channel
         tracks (Group/FX/VCA) and Sampler tracks by their unique (name, role) in the mixer."""
         tracks = tdel.track_nodes(tree)
         by_id = {ch["id"]: ch for ch in channels}
-        out: dict[str, dict] = {}
+        out = {ref: row for ref, row in (joined or {}).items()
+               if (only_refs is None or ref in only_refs) and tdel.TRACK_CHANNEL_ROLE.get(kinds.get(ref)) == row.get("role")}
         ai_refs = [ref for ref, kind in kinds.items()
-                   if kind in ("audio", "instrument") and (only_refs is None or ref in only_refs)]
+                   if kind in ("audio", "instrument") and ref not in out and (only_refs is None or ref in only_refs)]
         if _removal.enabled(session):
             resolved = _removal.channel_ids(session, project, ai_refs)
         else:
@@ -3853,7 +4390,7 @@ class CubaseStudio:
         for ref, kind in kinds.items():
             if only_refs is not None and ref not in only_refs:
                 continue
-            if ref not in resolved and kind in tdel.TRACK_CHANNEL_ROLE:
+            if ref not in out and ref not in resolved and kind in tdel.TRACK_CHANNEL_ROLE:
                 role = tdel.TRACK_CHANNEL_ROLE[kind]
                 hits = by_role_name.get((role, tracks[ref].get("name")), ())
                 if len(hits) == 1:
@@ -3872,10 +4409,11 @@ class CubaseStudio:
                 try:
                     cur = read_routing(view, project, ch["id"], "output").get("current")
                     output = cur.get("name") if isinstance(cur, dict) else None
+                    output_id = cur.get("id") if isinstance(cur, dict) else None
                 except BridgeError:
-                    output = None
+                    output = output_id = None
                 native = ch["id"].removeprefix(f"{project.id}.")
-                out[ch["id"]] = {"name": ch.get("name"), "output": output,
+                out[ch["id"]] = {"name": ch.get("name"), "output": output, "output_id": output_id,
                                  "sends": [s for s in sends.get(native, []) if s["destination"] not in ("无总线", "No Bus")]}
         return out
 
@@ -3920,24 +4458,27 @@ class CubaseStudio:
         if hasattr(session, "timeout"):
             session.timeout = max(float(session.timeout), 30.0)
         rows_wire = f"{TRACK_ROWS}:{project.wire}"
-        opening = _removal.packet(session, project, [rows_wire, _removal.MIXER])
-        rows = checked(opening, rows_wire)
+        opening_wire = (f"inspect_overview_track_rows:{project.wire}:mixer=1"
+                        if project.supports("overview_bus_links_v1") else rows_wire)
+        opening = _removal.packet(session, project, [opening_wire, _removal.MIXER])
+        rows = checked(opening, opening_wire)
         tree = [n for n in rows.get("tree") or [] if isinstance(n, dict)]
         targets = self._removal_refs(project, rows, tracks)
         # Deploy 33 (build 32): Cubase edits while playing; only recording is refused (by the DLL, per op).
         frame = opening.call(_removal.MIXER)
         channels = list(parse_mixer_state(frame, project)["channels"])
-        kinds = tdel.classify(tree, channels)
+        joined = tdel.joined_channels(project.id, tree, rows.get("overview_mixer_links"), channels)
+        kinds = tdel.classify(tree, channels, joined)
         tracks_by_ref = tdel.track_nodes(tree)
         scope = tdel.scope_refs(tree, targets)
-        channel_of = self._delete_channel_map(session, project, tree, kinds, channels, only_refs=scope)
+        channel_of = self._delete_channel_map(session, project, tree, kinds, channels, only_refs=scope, joined=joined)
         scoped = {channel_of[r]["id"] for r in scope if r in channel_of}
         inserts: dict[str, list[dict]] = {}
         instruments: dict[str, dict] = {}
         automation: dict[str, Any] = {}
         incomplete_inventory: list[str] = []
         unresolved = [f"{project.id}.{ref}" for ref, kind in kinds.items()
-                      if ref in scope and kind in ("audio", "instrument") and ref not in channel_of]
+                      if ref in scope and kind in tdel.TRACK_CHANNEL_ROLE and ref not in channel_of]
         if scoped and _removal.enabled(session):
             focus = [ch for ch in channels if ch["id"] in scoped]
             inserts, instruments, automation, incomplete_inventory = _removal.contents(session, project, focus)
@@ -4075,7 +4616,8 @@ class CubaseStudio:
             if err in _RECIPIENT_REFUSALS:
                 err = (f"{err}: Cubase's Project window is not its active window (a MixConsole, editor or plug-in window "
                        "was used last) and it could not be made active from inside Cubase. Nothing was deleted.")
-            out.update(error=err, selection_restored=res.get("selection_restored"), native=res.get("native"))
+            out.update(error=err, undo_steps=0 if res.get("submitted") is False else None,
+                       selection_restored=res.get("selection_restored"), native=res.get("native"))
             return out
         # Independent re-read (Cubase may finish settling the view just after the command returns).
         removed_refs = sorted({x for r in submitted for x in (r.get("removed_refs") or [])}) or sorted(scope)
@@ -4102,10 +4644,8 @@ class CubaseStudio:
         mixer_check = tdel.channel_diff(channels, channels_after, expected_channels)
         tops_after = read_history_tops(after)
         entries = len(submitted)
-        history_ok = (tops_after["undo_entry"] not in (None, "0", tops_before["undo_entry"])
-                      and tops_after["redo_entry"] in (None, "0")
-                      and submitted[-1].get("undo_entry_after") in (None, tops_after["undo_entry"])
-                      and all(a.get("undo_entry_after") == b.get("undo_entry_before") for a, b in zip(submitted, submitted[1:])))
+        undo_steps = tdel.history_steps(tops_before, submitted, tops_after)
+        history_ok = undo_steps is not None
         tempo_same = None if tempo_before is None else tempo_before == self._tempo_fingerprint(after, project)
         _removal.check_fallback(after)
         rerouted = []
@@ -4115,9 +4655,18 @@ class CubaseStudio:
             after_routing = self._delete_routing(session, project, affected_channels, frame_after, set())
             for cid, before in affected.items():
                 now = after_routing.get(cid, {})
+                if tdel.same_route(before, now):
+                    continue
                 rerouted.append({"channel_id": cid, "name": before["name"],
+                                 "output_id_before": before.get("output_id"), "output_id_after": now.get("output_id"),
                                  "output_before": before["output"], "output_after": now.get("output"),
                                  "sends_before": before["sends"], "sends_after": now.get("sends")})
+        if rows_after.get("selected_set_complete") is True:
+            selected = rows_after.get("selected_track_refs") or []
+            out["selected_track_ids"] = [f"{project.id}.{r}" for r in selected]
+            wanted = set(cur_refs).difference(removed_refs, vanishable)
+            if wanted:
+                out["selection_preserved"] = set(selected) == wanted
         removed_names = [{"track_id": f"{project.id}.{r}", "name": tracks_by_ref[r].get("name"), "kind": kinds.get(r, "other")}
                          for r in removed_refs if r in tracks_by_ref]
         _forget_channel_ids({channel_of[r]["id"] for r in gone_scope if r in channel_of})
@@ -4125,12 +4674,13 @@ class CubaseStudio:
         out.update(
             status="applied" if verified else "unverified",
             removed=removed_names,
+            undo_steps=undo_steps,
             verification={"native_effect_verified": all(r["status"] == "applied" for r in submitted),
-                          "tree_reread": check, "mixer_channels": mixer_check, "history_entries_added": entries,
+                          "tree_reread": check, "mixer_channels": mixer_check, "history_entries_added": undo_steps,
                           "one_new_history_entry_per_level": history_ok, "tempo_map_unchanged": tempo_same},
             routing_changes=rerouted,
             undo=({"tool": "undo_edit", "scope": "track_removal", "request_id": out["request_id"],
-                   "note": "Undoes exactly this delete through Cubase's history (" + str(entries) + " step(s)) and "
+                   "note": "Undoes exactly this delete through Cubase's history (" + str(undo_steps) + " step(s)) and "
                            "re-reads the tracks; restored tracks may get new IDs."} if history_ok else None),
         )
         unproven = [r for r in submitted if r["status"] != "applied"]
@@ -4141,8 +4691,8 @@ class CubaseStudio:
                 "Cubase moved the selection to a neighbouring Folder track after the removal, which changes that "
                 "Folder's selected flag; the native strict comparison counts that as a difference. Tracks, channels "
                 "and history were verified independently above.")
-        if bus_names and not affected:
-            out["routing_note"] = "No other channel routed or sent to the deleted Group/FX channel(s)."
+        if bus_names and not rerouted:
+            out["routing_note"] = "No output or send changes were observed on surviving channels."
         if any(kinds.get(r) == "vca" for r in gone_scope):
             out["vca_note"] = "Channels linked to a deleted VCA fader are released by Cubase; links are not readable here."
         if not verified:
@@ -4153,10 +4703,21 @@ class CubaseStudio:
             self._track_removals[str(out["request_id"])] = {
                 "project_id": project.id, "undo_before": tops_before["undo_entry"], "undo_after": tops_after["undo_entry"],
                 "steps": entries, "redo_after_full_undo": submitted[0].get("undo_entry_after"),
+                "undo_tops": [row.get("undo_entry_after") for row in reversed(submitted)],
+                "undo_owners": [str(row.get("request_id")) if (row.get("native") or {}).get("fold_entry_registered")
+                                else None for row in reversed(submitted)],
+                "survivors": set(tdel.track_nodes(tree_after)) if check.get("verified") else None,
                 "signature": tdel.signature(tree, kinds),
                 "channels": sorted(((c.get("name"), c.get("role")) for c in channels), key=str),
                 "removed": removed_names,
             }
+            if verified and project.supports("step_project_history"):
+                deleted = set(removed_refs)
+                positions = [i for i, ref in enumerate(tracks_by_ref) if ref in deleted]
+                record = self._track_removals[str(out["request_id"])]
+                if not removal_receipt.remember(getattr(self.mailbox, "journal", None),
+                                                out["request_id"], record, positions):
+                    out["undo_note"] = "Keep this client open for this deletion receipt."
         return out
 
     def _activate_project_window(self, hwnd: str) -> dict:
@@ -4184,46 +4745,74 @@ class CubaseStudio:
     def undo_track_removal(self, request_id: str, checkpoint: Callable[[], None] | None = None) -> dict:
         """Undo one tracks_delete through Edit|Undo, proven by history tokens and a structural re-read."""
         rec = self._track_removals.get(str(request_id))
-        if rec is None:
-            raise ValueError("No tracks_delete with this request_id in this server session. Use undo_edit(scope='project_undo') "
-                             "to undo Cubase's last step instead.")
+        recovered = rec is None
+        def refuse(reason, message):
+            return {"status": "refused", "reason": reason, "error": "Nothing was undone. " + message,
+                    "scope": "track_removal", "request_id": str(request_id), "undo_called": False, "written": False}
+        if recovered:
+            rec = removal_receipt.recall(getattr(self.mailbox, "journal", None), request_id)
+            if rec is None:
+                return refuse("deletion_receipt_unavailable",
+                              "No independent deletion receipt for this ID. Check the parent batch or project_history.")
         with self.mailbox.session() as session:
             project = active_project(session)
+            if recovered and not project.supports("step_project_history"):
+                return refuse("owner_check_unavailable", "This bridge cannot confirm the original history owner.")
             if project.id != rec["project_id"]:
-                raise BridgeError("The active project is not the one the tracks were deleted from; switch back first.")
+                return refuse("different_project_session", "The deletion belongs to another project session.")
             tops = read_history_tops(session)
             if tops["undo_entry"] != rec["undo_after"]:
-                raise ValueError("Nothing was undone: Cubase's history moved on after this delete (later edits sit on "
-                                 "top). Undo those first, or use undo_edit(scope='project_undo') step by step.")
+                return refuse("history_moved", "A different step is now on top. Inspect project_history.")
             dispatched: dict = {}
-            for _ in range(int(rec.get("steps", 1))):
-                dispatched = dispatch_project_undo_redo(session, "undo", checkpoint)
+            for i in range(int(rec.get("steps", 1))):
+                recorded = rec.get("undo_tops", [])
+                expected = rec["undo_after"] if i == 0 else recorded[i] if i < len(recorded) else None
+                if not expected or expected == "0":
+                    dispatched = {"status": "refused", "written": False,
+                                  "error": "Missing recorded history entry for this level. No further Undo sent."}
+                    break
+                owners = rec.get("undo_owners", ())
+                owner = owners[i] if i < len(owners) else None
+                dispatched = dispatch_project_undo_redo(session, "undo", checkpoint, project=project,
+                                                        expected_entry=expected, owner=owner)
+                if dispatched.get("status") != "applied":
+                    break
                 time.sleep(0.15)
             restored, tree, kinds = False, [], {}
             for _ in range(16):
                 tops = read_history_tops(session)
-                rows = checked(session, f"{TRACK_ROWS}:{project.wire}")
+                wire = (f"inspect_overview_track_rows:{project.wire}:mixer=1"
+                        if project.supports("overview_bus_links_v1") else f"{TRACK_ROWS}:{project.wire}")
+                rows = checked(session, wire)
                 tree = [n for n in rows.get("tree") or [] if isinstance(n, dict)]
                 channels = list(read_mixer_state(session, project)["channels"])
-                kinds = tdel.classify(tree, channels)
+                kinds = tdel.classify(tree, channels, tdel.joined_channels(
+                    project.id, tree, rows.get("overview_mixer_links"), channels))
                 redo_expected = rec.get("redo_after_full_undo") or rec["undo_after"]
-                restored = (tops["undo_entry"] == rec["undo_before"] and tops["redo_entry"] == redo_expected
-                            and tdel.signature(tree, kinds) == rec["signature"]
-                            and sorted(((c.get("name"), c.get("role")) for c in channels), key=str) == rec["channels"])
-                if restored:
+                signature = tdel.signature(tree, kinds)
+                channel_roles = sorted(((c.get("name"), c.get("role")) for c in channels), key=str)
+                layout_ok = (removal_receipt.digest(signature, channel_roles) == rec["layout_digest"]
+                             if recovered else signature == rec["signature"] and channel_roles == rec["channels"])
+                restored = (dispatched.get("status") == "applied" and tops["undo_entry"] == rec["undo_before"]
+                            and tops["redo_entry"] == redo_expected and layout_ok)
+                if restored or dispatched.get("status") != "applied":
                     break
                 time.sleep(0.25)
-            names = {r["name"] for r in rec["removed"]}
+            names = {r["name"] for r in rec.get("removed", ())}
             back = [{"track_id": f"{project.id}.{ref}", "name": n.get("name"), "kind": kinds.get(ref, "other")}
-                    for ref, n in tdel.track_nodes(tree).items() if n.get("name") in names]
+                    for pos, (ref, n) in enumerate(tdel.track_nodes(tree).items())
+                    if (restored and pos in rec["restored_positions"] if recovered else
+                        n.get("name") in names and ref not in (rec.get("survivors") or ()))]
             if restored:
                 self._track_removals.pop(str(request_id), None)
             return {"status": "applied" if restored else "unverified", "scope": "track_removal",
+                    "request_id": str(request_id), "receipt_recovered": recovered,
                     "undo_request_id": dispatched.get("request_id"), "restored_tracks": back,
                     "history_back_to_pre_delete_top": tops["undo_entry"] == rec["undo_before"],
                     "structure_and_channels_identical": restored,
-                    **({} if restored else {"error": "Edit|Undo ran, but the tracks/channels did not re-read exactly as "
-                                                     "before the delete; inspect with project_overview."})}
+                    **({} if restored else {"last_history_step": dispatched,
+                                           "error": dispatched.get("error") or
+                                           "Native Undo was not fully verified. Inspect project_overview before continuing."})}
 
     def tracks_group_to_folder(
         self,
@@ -4333,8 +4922,12 @@ class CubaseStudio:
                                       "error": found.get("error") or "Cannot verify target color."})
                 return {"project_id": project.id, "results": items, "scope": "assigned_palette_not_inherited_rgb",
                         "status": "read" if all(x["status"] == "read" for x in items) else "incomplete"}
+            if action in ("reorder", "move_to_folder") and track is not None:
+                if tracks is not None:
+                    raise ValueError(f"action={action!r}: specify track or tracks, not both.")
+                tracks = [track]
             if not tracks:
-                raise ValueError(f"action={action!r} requires a non-empty tracks list.")
+                raise ValueError(f"action={action!r} requires track or a non-empty tracks list.")
             t_refs = [self._resolve_track_id(project, rows, t).removeprefix(f"{project.id}.") for t in tracks]
             b_ref = (
                 self._resolve_track_id(project, rows, before_track).removeprefix(f"{project.id}.")
@@ -4477,20 +5070,29 @@ class CubaseStudio:
         self,
         part: str | None,
         action: PartEditAction,
-        position: ProjectPositionSpec,
+        position: ProjectPositionSpec | float,
         *,
         crossing_note_policy: CrossingNotePolicy | None = None,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
         """Move, resize_left, resize_right, slip, stretch_left, stretch_right, or split an existing MIDI Part."""
-        parsed = parse_position(position, allow_seconds=True)
+        signed=None
+        if type(position) in (float,int):
+            signed=float(position)
+        elif action=="slip" and isinstance(position,str) and re.fullmatch(r"-(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?s?",position.strip(),re.I):
+            signed=float(position.strip().rstrip("sS"))
+        if signed is not None and (not math.isfinite(signed) or (action!="slip" and signed<0)):
+            raise ValueError("Only Part slip can set a negative content origin.")
+        parsed = parse_position(position, allow_seconds=True) if signed is None else None
         with self.mailbox.session() as session:
             project = active_project(session)
             needs_grid = isinstance(parsed, Position)
             rows, grid = project_track_grid(session, project, needs_grid, view="midi")
             all_parts = midi_parts(rows, project)
             target_part = self._resolve_part(session, project, all_parts, part)
-            if isinstance(parsed, ProjectSeconds):
+            if signed is not None:
+                target_sec=signed
+            elif isinstance(parsed, ProjectSeconds):
                 target_sec = parsed.project_seconds
             else:
                 tick = resolve_tick(parsed, grid)
@@ -4515,6 +5117,10 @@ class CubaseStudio:
                     res = split_midi_part(
                         session, target_part, hwnd, target_sec, checkpoint, crossing_note_policy=crossing_note_policy
                     )
+            elif action in ("move","slip") and project.supports(
+                    "move_midi_parts_by_delta" if action=="move" else "slip_midi_parts_by_delta"):
+                res=batch_delta_midi_parts(session,project,[target_part],action,0,checkpoint,absolute_seconds=target_sec)
+                res.update(part_id=target_part.id,action=action,requested_seconds=target_sec)
             else:
                 res = edit_midi_part(session, target_part, action, target_sec, checkpoint)
             out = dict(res)
@@ -4522,7 +5128,7 @@ class CubaseStudio:
                 grid, tempo = read_grid_and_tempo(session, project)
             else:
                 _, tempo = read_grid_and_tempo(session, project)
-            if out.get("accepted_seconds") is not None:
+            if out.get("accepted_seconds") is not None and out["accepted_seconds"]>=0:
                 self._annotate_seconds(out, out["accepted_seconds"], grid, tempo)
             return out
 
@@ -4535,12 +5141,16 @@ class CubaseStudio:
         delta_seconds: float | None = None,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
-        """Move or slip MIDI Parts together (chunks of 8 in one transaction) by delta_beats or explicit delta_seconds (background-safe)."""
+        """Move or slip MIDI Parts together (wire-sized native batches) by delta_beats or explicit delta_seconds (background-safe)."""
         if (delta_beats is None) == (delta_seconds is None):
             raise ValueError("Provide exactly one of delta_beats or delta_seconds.")
         with self.mailbox.session() as session:
             project, all_parts = current_midi_parts(session)
             resolved = [self._resolve_part(session, project, all_parts, p) for p in parts]
+            from .core import part_bounds
+            if not resolved or len({p.ref for p in resolved}) != len(resolved):
+                raise ValueError("Specify at least one Part and list each only once.")
+            current_bounds = None
             if delta_seconds is not None:
                 d_sec = float(delta_seconds)
             else:
@@ -4549,15 +5159,22 @@ class CubaseStudio:
                 if grid is None or tempo is None:
                     raise BridgeError("Could not read project tempo/grid to convert delta_beats to seconds.")
                 # Convert relative beats at the first target part's start position using exact project tempo map
-                ep = session.call(
-                    f"inspect_midi_part_endpoint_frames:{project.wire}:part_paths={resolved[0].path}:scope=part_bounds"
-                )
-                ref_sec = (((ep.get("parts") or [{}])[0].get("Part_start") or {}).get("native_inverse_scalar") or {}).get("value")
-                base_tick = tempo.seconds_to_tick(float(ref_sec)) if type(ref_sec) in (int, float) else 0.0
+                if project.supports(part_bounds.OP):
+                    current_bounds = part_bounds.complete_bounds(session, project, resolved)
+                    ref_sec = current_bounds[0]["start"]
+                else:
+                    ep = session.call(
+                        f"inspect_midi_part_endpoint_frames:{project.wire}:part_paths={resolved[0].path}:scope=part_bounds"
+                    )
+                    ref_sec = (((ep.get("parts") or [{}])[0].get("Part_start") or {}).get("native_inverse_scalar") or {}).get("value")
+                if type(ref_sec) not in (int, float) or not math.isfinite(ref_sec):
+                    raise BridgeError("Cubase did not return the first Part's tempo reference. Nothing was moved.")
+                base_tick = tempo.seconds_to_tick(float(ref_sec))
                 target_tick = base_tick + float(delta_beats) * grid.ppq
                 secs = map_project_ticks(session, project, (base_tick, target_tick))
                 d_sec = secs[1] - secs[0]
-            return dict(batch_delta_midi_parts(session, project, resolved, mode, d_sec, checkpoint))
+            return dict(batch_delta_midi_parts(session, project, resolved, mode, d_sec, checkpoint,
+                                               current_bounds=current_bounds))
 
     def part_duplicate(
         self,
@@ -4571,7 +5188,7 @@ class CubaseStudio:
         repeat: Repeat | dict | None = None,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
-        """Duplicate a MIDI Part (with all notes and optional CCs) to a new musical start position (and optional track)."""
+        """Duplicate MIDI notes and optionally CCs and controller lanes. Report omitted or unverified content."""
         if isinstance(repeat, dict):
             repeat = Repeat.model_validate(repeat)
         if repeat is not None or isinstance(start, list):
@@ -4596,7 +5213,14 @@ class CubaseStudio:
             )
             new_name = name or f"{src.node.get('name') or 'MIDI Part'} (Copy)"
 
-            music = read_music(session, src, include_controls).at(resolve_tick(parsed_start, grid))
+            source = read_music(session, src, include_controls)
+            if issue := source.validate_source():
+                return {"status": "refused", "outcome": "not_submitted", "failed_stage": "source",
+                        "source_part_id": src.id, "target_track_id": dest_track_id,
+                        "events_verified": False, **source.issues(), **issue}
+            placement = resolve_tick(parsed_start, grid)
+            music = source.at(placement, session=session, project=project) if source.linear_edges else source.at(placement)
+            music.validate_wire()
         receipt = {
             "source_part_id": src.id,
             "target_track_id": dest_track_id,
@@ -4628,6 +5252,10 @@ class CubaseStudio:
         with self.mailbox.session() as session:
             project = active_project(session)
             from .core.host import require_ok
+            from .core.arrangement import audio_child_refs, read_audio_child
+            if refs := audio_child_refs(project, event):
+                with _batch_scope.fresh_reads():
+                    return read_audio_child(session, project, refs)
             scope = _batch_scope.current()
             if (scope is None or scope.per_call or _batch_scope.needs_fresh_reads()
                     or not project.supports("audio_geometry_detail_v1")):
@@ -4720,7 +5348,9 @@ class CubaseStudio:
                            "status": res.get("status"), "error": res.get("error") or "Cubase did not verify this copy."}
                 break
             created.append({"part_id": new_id, "tick": t, "notes_copied": res.get("notes_copied"),
-                            "controls_copied": res.get("controls_copied"), "events_verified": res.get("events_verified")})
+                            "controls_copied": res.get("controls_copied"), "events_verified": res.get("events_verified"),
+                            **{k: res[k] for k in ("events_unverified", "events_not_copied", "lane_events_copied",
+                                                    "lane_counts", "notes_muted", "event_values_and_times_verified") if k in res}})
         read_back_error = None
         found: dict[str, float] = {}
         if created and not (stopped and (stopped.get("result_unknown") or stopped.get("pending_batch")
@@ -4744,7 +5374,9 @@ class CubaseStudio:
             got = found.get(c["part_id"])
             copies.append({"part_id": c["part_id"], "start_position": format_tick_position(grid, got)["formatted"] if got is not None else None,
                            "notes_copied": c["notes_copied"], "controls_copied": c["controls_copied"],
-                           "events_verified": c["events_verified"], "read_back": got is not None and abs(got - c["tick"]) < 0.5})
+                           "events_verified": c["events_verified"], "read_back": got is not None and abs(got - c["tick"]) < 0.5,
+                           **{k: c[k] for k in ("events_unverified", "events_not_copied", "lane_events_copied",
+                                                 "lane_counts", "notes_muted", "event_values_and_times_verified") if k in c}})
         read_back = sum(c["read_back"] for c in copies)
         out: dict[str, Any] = {"status": "applied" if stopped is None and read_back == len(ticks) else ("incomplete" if created else "refused"),
                                "source_part_id": src.id, "requested_copies": len(ticks), "created": len(created),
@@ -4779,6 +5411,7 @@ class CubaseStudio:
             "duplicate",
             "split",
             "crossfade",
+            "remove_crossfade",
         ],
         position: ProjectPositionSpec | list[ProjectPositionSpec] | None = None,
         *,
@@ -4790,7 +5423,7 @@ class CubaseStudio:
         repeat: Repeat | dict | None = None,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
-        """Edit an Audio event: move/trim (57f1+) OR set_properties/set_fades/duplicate/split/crossfade (f994+)."""
+        """Edit an Audio event: move/trim (57f1+) OR set_properties/set_fades/duplicate/split/crossfade (f994+). remove_crossfade needs the exact selected pair."""
         if isinstance(repeat, dict):
             repeat = Repeat.model_validate(repeat)
         if isinstance(position, list) and len(position) == 1 and not isinstance(event, list):
@@ -4816,6 +5449,10 @@ class CubaseStudio:
                              f"action={action!r} takes one event.")
         with self.mailbox.session() as session:
             project = active_project(session)
+            if action == "remove_crossfade":
+                if any(value is not None for value in (position, gain_db, muted, fade_in_seconds, fade_out_seconds)):
+                    raise ValueError("remove_crossfade takes only event and right_event. Other edits are separate actions.")
+                return remove_audio_crossfade(session, project, event, right_event, checkpoint)
             if (action in ("duplicate", "split", "move", "trim_left", "trim_right") and repeat is None
                     and isinstance(position, str) and not isinstance(event, list)):
                 # d53c: the position's coordinate read rides in the tree read's exchange (4 -> 3 per single edit)
@@ -4829,10 +5466,23 @@ class CubaseStudio:
             elif action == "duplicate" and (repeat is not None or isinstance(position, list)):
                 from .core.batch_scope import prefetch
                 prefetch(session, "inspect_time_grid")
-            tree = checked(session, f"inspect_project_track_tree:{project.wire}")
-            nodes = self._audio_event_nodes(tree.get("nodes") or [])
+            from .core.arrangement import audio_child_refs
+            targets = event if isinstance(event, list) else [event]
+            children = {e: ".".join(pair) for e in targets if (pair := audio_child_refs(project, e))}
+            if children and (action != "set_properties" or any(x is not None for x in
+                             (fade_in_seconds, fade_out_seconds, position, right_event))):
+                raise BridgeError("Audio Part child IDs support set_properties (gain_db and/or muted) only.")
+            if children and all(e in children for e in targets):
+                # A child is scoped by the parent and the current project. It does
+                # not occur in the direct-event tree, so skip that extra exchange.
+                nodes = []
+            else:
+                tree = checked(session, f"inspect_project_track_tree:{project.wire}")
+                nodes = self._audio_event_nodes(tree.get("nodes") or [])
             if isinstance(event, list):
-                refs = [self._match_audio_event(project, e, nodes)[1] for e in event]
+                by_ref = self._audio_events_by_ref(nodes)
+                refs = [children.get(e) or self._match_audio_event(project, e, nodes, by_ref=by_ref)[1]
+                        for e in event]
                 if gain_db is not None:
                     gain_db, _ = clamp_level(gain_db, "gain_db")
                 has_fades = fade_in_seconds is not None or fade_out_seconds is not None
@@ -4841,15 +5491,19 @@ class CubaseStudio:
                     # DeepSeek d3 validator review: fades and properties together = both edits, one after the other.
                     first = edit_audio_events_many(session, project, refs, fade_in_seconds=fade_in_seconds,
                                                    fade_out_seconds=fade_out_seconds, checkpoint=checkpoint)
+                    from .core.batch_result import SUCCESS, batch_status
+                    if first.get("status") not in SUCCESS:
+                        return {"status": "incomplete", "fades": first, "properties": {"status": "not_run"},
+                                "automatic_retry_allowed": False}
                     second = edit_audio_events_many(session, project, refs, gain_db=gain_db, muted=muted,
                                                     checkpoint=checkpoint)
-                    both = [first.get("status"), second.get("status")]
-                    return {"status": "applied" if both == ["applied", "applied"] else "incomplete",
-                            "fades": first, "properties": second}
+                    combined = batch_status([first, second])["status"]
+                    return {"status": combined, "fades": first, "properties": second,
+                            **({"automatic_retry_allowed": False} if combined == "incomplete" else {})}
                 return edit_audio_events_many(session, project, refs, fade_in_seconds=fade_in_seconds,
                                               fade_out_seconds=fade_out_seconds, gain_db=gain_db, muted=muted,
                                               checkpoint=checkpoint)
-            path, ref = self._match_audio_event(project, event, nodes)
+            path, ref = ([], children[event]) if children else self._match_audio_event(project, event, nodes)
             if action == "duplicate" and (repeat is not None or isinstance(position, list)):
                 node = next(n for n in nodes if n["event_ref"] == ref)
                 return self._duplicate_audio_many(session, project, path, ref, node, position, repeat, checkpoint)
@@ -4993,6 +5647,7 @@ class CubaseStudio:
         return {"status": "partial", "plugin_id": lane.get("plugin_id"), "parameter_id": lane.get("parameter_id"),
                 "lane_created": True, "points_added": 0, "lane_request_id": lane.get("request_id"),
                 "lane_id": lane.get("lane_id"), "error": error,
+                **{k: lane[k] for k in ("recording_note", "undo_steps") if k in lane},
                 "project_state": "The project now has this parameter's empty automation lane; nothing else changed."}
 
     def _event_start_unchanged(self, session: MailboxSession, project: Project, event_id: str,
@@ -5057,13 +5712,13 @@ class CubaseStudio:
 
     def _duplicate_or_split_once(self, session: MailboxSession, project: Project, path: list[int], ref: str,
                                  action: str, target_sec: float | list[float],
-                                 checkpoint: Callable[[], None] | None) -> dict:
+                                 checkpoint: Callable[[], None] | None, *, split_state: dict | None = None) -> dict:
         """One native Duplicate (1..16 positions) or Split. Deploy 33 (build 32): Cubase copies fades, lock/group bits,
         snap and custom attributes itself (reply "carried"); there is no fade set-aside route any more."""
         if action != "duplicate":
             return explain_audio_edit_refusal(
                 split_audio_event(
-                    session, project, path, ref, target_sec, checkpoint,
+                    session, project, path, ref, target_sec, checkpoint, split_state=split_state,
                     grid_tempo_reader=lambda: read_grid_and_tempo(session, project),
                 ),
                 action,
@@ -5079,9 +5734,7 @@ class CubaseStudio:
         return explain_audio_edit_refusal(out, action)
 
     def _split_audio_many(self, event: str, positions: list, checkpoint: Callable[[], None] | None) -> dict:
-        """DeepSeek d3: split one Audio event at several positions in one call. The cuts are made left to right, each
-        on the right-hand piece of the previous cut (Cubase: one undo step per cut); the pieces come back in time
-        order. A cut that fails stops the call and the result lists the pieces that exist."""
+        """Cut left to right, reusing each verified native right-hand token. Final Undo count follows any fold."""
         if not positions:
             raise ValueError("The position list is empty.")
         with self.mailbox.session() as session:
@@ -5095,8 +5748,9 @@ class CubaseStudio:
             # front and reported, the others are made (was: the first ones made, then a stop at the outside one).
             skipped: list[float] = []
             bounds: dict = {}
+            peers: list[dict] = []
             try:
-                bounds = read_audio_event(session, project, path, ref, details=False)
+                bounds = read_audio_event(session, project, path, ref, details=False, require_edit_token=True, peers=peers)
                 lo, hi = float(bounds["project_start_seconds"]) + 1e-4, float(bounds["project_end_seconds"]) - 1e-4
                 skipped = [s for s in secs if not lo <= s <= hi]
                 secs = [s for s in secs if lo <= s <= hi]
@@ -5122,32 +5776,58 @@ class CubaseStudio:
             pieces: list[str] = []
             steps: list[dict] = []
             current, stopped = source_id, None
+            split_state = {"detail": bounds, "peers": peers}
+            verified = 0
+            unknown = False
             for i, sec in enumerate(secs):
-                if i:
-                    if checkpoint is not None:
-                        checkpoint()
-                    tree = checked(session, f"inspect_project_track_tree:{project.wire}")
-                    nodes = self._audio_event_nodes(tree.get("nodes") or [])
-                    path, ref = self._match_audio_event(project, current, nodes)
                 try:
-                    res = _note_split_pieces(self._duplicate_or_split_once(session, project, path, ref, "split", sec,
-                                                                           checkpoint))
-                except (BridgeError, ValueError) as exc:
-                    res = {"status": "not_attempted", "error": str(exc)}
-                steps.append({k: res.get(k) for k in ("status", "cut_seconds", "left_event_id", "right_event_id",
-                                                      "request_id", "error", "user_message") if res.get(k) is not None})
-                if res.get("status") != "applied" or not res.get("left_event_id") or not res.get("right_event_id"):
-                    stopped = {"cut_index": i + 1, "seconds": round(sec, 6),
-                               "error": res.get("user_message") or res.get("error") or "Cubase did not verify this cut."}
-                    break
-                pieces.append(res["left_event_id"])
-                current = res["right_event_id"]
-            pieces.append(current)
-            made = len(steps) - (1 if stopped else 0)
+                    if i:
+                        if checkpoint is not None:
+                            checkpoint()
+                        next_path = split_state.pop("path", None)
+                        if next_path:
+                            path, ref = next_path, current.rsplit(".", 1)[1]
+                        else:
+                            # Compatibility for older split replies without a usable path and token.
+                            tree = checked(session, f"inspect_project_track_tree:{project.wire}")
+                            nodes = self._audio_event_nodes(tree.get("nodes") or [])
+                            path, ref = self._match_audio_event(project, current, nodes)
+                    res = _note_split_pieces(self._duplicate_or_split_once(
+                        session, project, path, ref, "split", sec, checkpoint, split_state=split_state))
+                except (BridgeError, ModalDialogUp, ValueError) as exc:
+                    uncertain = isinstance(exc, BridgeError) and exc.outcome == "unknown"
+                    res = {"status": "incomplete" if uncertain else "not_attempted", "error": str(exc),
+                           "cut_seconds": sec, "request_id": getattr(exc, "request_id", None),
+                           "outcome": getattr(exc, "outcome", "not_submitted"), "result_unknown": uncertain}
+                    if getattr(exc, "pending_batch", None):
+                        res["pending_batch"] = exc.pending_batch
+                    if isinstance(exc, ModalDialogUp):
+                        res["modal_windows"] = exc.dialogs
+                steps.append({k: res.get(k) for k in ("status", "cut_seconds", "actual_cut_seconds", "left_event_id",
+                                                      "right_event_id", "pending_batch", "modal_windows", "not_compared",
+                                                      "request_id", "error", "user_message", "edit_applied", "outcome",
+                                                      "receipt_pending", "result_unknown", "other_events_changed",
+                                                      "volume_model_check", "volume_model_flags", "volume_model_point_count",
+                                                      "volume_model_list_issue") if res.get(k) is not None})
+                if (res.get("status") == "applied" or res.get("edit_applied") is True) and (
+                        res.get("left_event_id") and res.get("right_event_id")):
+                    pieces.append(res["left_event_id"])
+                    current = res["right_event_id"]
+                    verified += 1
+                    if res["status"] == "applied":
+                        continue
+                stopped = {"cut_index": i + 1, "seconds": sec,
+                           "error": res.get("user_message") or res.get("error") or "Cubase did not verify this cut."}
+                unknown = bool(res.get("result_unknown"))
+                break
+            if not unknown:
+                pieces.append(current)
+            made = verified
             pieces_detail: list[dict[str, Any]] = []
             if made:
                 s0, s1 = bounds.get("project_start_seconds"), bounds.get("project_end_seconds")
-                made_cuts = [float(st["cut_seconds"]) for st in steps[:made] if type(st.get("cut_seconds")) in (int, float)]
+                made_cuts = [float(st.get("actual_cut_seconds", st["cut_seconds"])) for st in steps[:made]
+                             if type(st.get("cut_seconds")) in (int, float)]
                 if type(s0) in (int, float) and type(s1) in (int, float) and len(made_cuts) == made and len(pieces) == made + 1:
                     edges = [float(s0), *made_cuts, float(s1)]
                     g_sp, t_sp = None, None
@@ -5169,12 +5849,12 @@ class CubaseStudio:
                                 pass
                         pieces_detail.append(row)
             out: dict[str, Any] = {
-                "status": "applied" if stopped is None else ("incomplete" if made else "refused"),
+                "status": "applied" if stopped is None else ("incomplete" if made or unknown else "refused"),
                 "action": "split", "source_event_id": source_id, "cuts_requested": len(secs) + len(skipped), "cuts_made": made,
-                "cut_seconds": [round(s, 6) for s in secs], "piece_ids": pieces if made else [source_id],
-                "piece_count": len(pieces) if made else 1,
+                "cut_seconds": [round(s, 6) for s in secs], "piece_ids": pieces,
+                "piece_count": None if unknown else len(pieces),
                 **({"pieces": pieces_detail} if pieces_detail else {}),
-                "steps": steps, "undo_steps": made,
+                "steps": steps, "undo_steps": None if unknown else made,
                 "ids_note": (
                     f"{source_id} no longer exists; only use piece_ids / pieces (in time order) — "
                     "intermediate right_event_ids in earlier steps were split again and retired."
@@ -5183,10 +5863,21 @@ class CubaseStudio:
             }
             if stopped:
                 out["stopped_at"] = stopped
+                out["automatic_retry_allowed"] = False
+                for k in ("pending_batch", "modal_windows"):
+                    if k in steps[-1]:
+                        out[k] = steps[-1][k]
+                if steps[-1].get("receipt_pending"):
+                    out.update(receipt_pending=True, edit_applied=True)
+                if unknown:
+                    out.update(result_unknown=True, outcome="unknown",
+                               ids_note="Only confirmed left pieces are listed. Read the timeline before continuing.")
+            if bounds.get("not_compared"):
+                out["not_compared"] = bounds["not_compared"]
             if skipped:
                 out["skipped_outside_event"] = [round(s, 6) for s in skipped]
                 out["note"] = (f"{len(skipped)} cut position(s) lie outside the event and were skipped; the cuts inside "
-                               "it were made.")
+                               "it are reported under steps.")
             return out
 
     def _edit_audio_pairs(self, events: list[str], action: str, positions: list,
@@ -5241,9 +5932,10 @@ class CubaseStudio:
             tree = checked(session, f"inspect_project_track_tree:{project.wire}")
             nodes = self._audio_event_nodes(tree.get("nodes") or [])
             members = []
+            by_ref = self._audio_events_by_ref(nodes)
             for e in events:
-                path, ref = self._match_audio_event(project, e, nodes)
-                node = next(n for n in nodes if n["event_ref"] == ref)
+                path, ref = self._match_audio_event(project, e, nodes, by_ref=by_ref)
+                node = by_ref[ref]
                 start = float(read_audio_event(session, project, path, ref, details=False)["project_start_seconds"])
                 members.append((path, ref, node, start))
             grid, tempo = read_grid_and_tempo(session, project)
@@ -5437,7 +6129,7 @@ class CubaseStudio:
                 prepared = [uncertain(exc)]
             if (prepared and any(r.get("rolled_back") for r in prepared)
                     and not any(r.get("ran_alone") or r.get("result_unknown") or r.get("pending_batch")
-                                for r in prepared)):
+                                or r.get("automatic_retry_allowed") is False for r in prepared)):
                 # The one-transaction form rolled back whole because Cubase could not verify a copy (e.g. one that
                 # starts where another event starts); nothing changed, so send the chunks one by one, where each
                 # unverified chunk can be settled by reading the track back.
@@ -5480,6 +6172,10 @@ class CubaseStudio:
                 stopped = {"copy_index": first + 1, "seconds": round(chunk[0], 6), "status": res.get("status"),
                            "error": res.get("user_message") or res.get("error") or "Cubase did not verify these copies.",
                            "request_id": res.get("request_id")}
+                for key in ("volume_model_check", "volume_model_flags", "volume_model_point_count", "volume_model_list_issue"):
+                    if key in res:
+                        stopped[key] = res[key]
+                        stopped["native_error"] = res.get("error")
                 if res.get("executed") is False:
                     stopped.update(executed=False, native_error=res.get("error"), outcome=res.get("outcome"))
                 if not safe_refusal(res):
@@ -5502,7 +6198,8 @@ class CubaseStudio:
                     checkpoint()
                 tree = checked(session, f"inspect_project_track_tree:{project.wire}")
                 nodes = self._audio_event_nodes(tree.get("nodes") or [])
-                targets = [self._match_audio_event(project, c["event_id"], nodes) for c in created]
+                by_ref = self._audio_events_by_ref(nodes)
+                targets = [self._match_audio_event(project, c["event_id"], nodes, by_ref=by_ref) for c in created]
                 gone = delete_audio_events(session, project, targets, checkpoint)
                 undone_copies = {"status": gone.get("status"), "removed": len(created),
                                  "request_id": gone.get("request_id")}
@@ -5608,7 +6305,8 @@ class CubaseStudio:
             project = active_project(session)
             tree = checked(session, f"inspect_project_track_tree:{project.wire}")
             nodes = self._audio_event_nodes(tree.get("nodes") or [])
-            targets = [self._match_audio_event(project, event, nodes) for event in events]
+            by_ref = self._audio_events_by_ref(nodes)
+            targets = [self._match_audio_event(project, event, nodes, by_ref=by_ref) for event in events]
             out = delete_audio_events(session, project, targets, checkpoint)
             for op in out.get("operations") or []:
                 for eid in op.get("deleted_event_ids") or []:
@@ -5621,6 +6319,8 @@ class CubaseStudio:
         self,
         part: str | None = None,
         *,
+        track: str | None = None,
+        part_at: AutomationPositionSpec | None = None,
         scope: Literal["part", "editor_selection"] = "part",
         start: PositionSpec | None = None,
         end: PositionSpec | None = None,
@@ -5638,31 +6338,39 @@ class CubaseStudio:
             rows, native_grid = project_reads(session, project, track_rows_wire(project, "midi"), "inspect_time_grid")
             grid, tempo = read_grid_and_tempo(session, project, time_grid_frame=native_grid)
             resolved_part_id = None
-            if part is not None:
-                resolved_part_id = self._resolve_part(session, project, midi_parts(rows, project), part).id
-        raw = self.core.read_midi_notes(resolved_part_id, scope)
+            if any(v is not None for v in (part,track,part_at)):
+                resolved_part_id = self._midi_target(session,project,rows,part,track,part_at,TimeAxis(grid,tempo)).id
+        raw = self.core.read_midi_notes(resolved_part_id, scope, include_mute=include_mute)
         _cooperation.remember_notes(raw)
 
         start_tick = resolve_tick(parse_musical_position(start), grid) if start is not None else None
         end_tick = resolve_tick(parse_musical_position(end), grid) if end is not None else None
 
+        # Preserve the order and the range count. Only materialize the requested
+        # page, and only inspect legacy/editor flags absent from that page.
+        rows = raw["notes"]
+        if start_tick is not None or end_tick is not None:
+            if any(n.get("project_start_tick") is None for n in rows):
+                raise BridgeError("Cubase could not verify project-level tick positions for range filtering; omit start/end to read part-local ticks.")
+            rows = [n for n in rows if (start_tick is None or n["project_start_tick"] >= start_tick)
+                    and (end_tick is None or n["project_start_tick"] < end_tick)]
+        total_count = len(rows)
+        if offset or limit is not None:
+            rows = rows[offset:offset + limit if limit is not None else None]
         mutes: dict[str, bool] = {}
-        if include_mute and raw["notes"]:
-            with self.mailbox.session() as session:
-                project, all_parts = current_midi_parts(session)
-                target_part = choose_part(session, all_parts, raw["part_id"])
-                mutes = inspect_note_mutes(session, target_part, [n["id"] for n in raw["notes"]])
+        if include_mute:
+            missing = [n["id"] for n in rows if type(n.get("muted")) is not bool]
+            if missing:
+                with self.mailbox.session() as session:
+                    current, all_parts = current_midi_parts(session)
+                    if current.id != project.id:
+                        raise BridgeError("The active project changed while reading MIDI note mutes.")
+                    target_part = choose_part(session, all_parts, raw["part_id"])
+                    mutes = inspect_note_mutes(session, target_part, missing)
 
-        if (start_tick is not None or end_tick is not None) and any(n.get("project_start_tick") is None for n in raw["notes"]):
-            raise BridgeError("Cubase could not verify project-level tick positions for range filtering; omit start/end to read part-local ticks.")
-
-        enriched = []
-        for note in raw["notes"]:
+        page = []
+        for note in rows:
             p_start = note.get("project_start_tick")
-            if start_tick is not None and (p_start is None or p_start < start_tick):
-                continue
-            if end_tick is not None and (p_start is None or p_start >= end_tick):
-                continue
             item = dict(note)
             item["note_name"] = midi_to_note_name(note["pitch"])
             if grid is not None:
@@ -5679,18 +6387,10 @@ class CubaseStudio:
                 item["at"] = at
             if include_mute and note["id"] in mutes:
                 item["muted"] = mutes[note["id"]]
-            enriched.append(item)
+            page.append(item)
 
-        total_count = len(enriched)
-        if offset > 0 or limit is not None:
-            page = enriched[offset : (offset + limit) if limit is not None else None]
-            truncated = (offset + len(page)) < total_count
-            next_offset = (offset + len(page)) if truncated else None
-        else:
-            page = enriched
-            truncated = False
-            next_offset = None
-
+        truncated = offset + len(page) < total_count
+        next_offset = offset + len(page) if truncated else None
         out = dict(raw)
         out["notes"] = page
         out["note_count"] = len(page)
@@ -5717,6 +6417,7 @@ class CubaseStudio:
         *,
         part: str | None = None,
         track: str | None = None,
+        part_at: AutomationPositionSpec | None = None,
         default_channel: int = 1,
         default_velocity: int = 100,
         repeat: Repeat | dict | None = None,
@@ -5745,14 +6446,16 @@ class CubaseStudio:
                 core_notes, groups = self._repeat_notes(core_notes, grid, repeat, notes, tempo)
             part_note = None
             parts = midi_parts(rows, project)
-            if part is None and track is None:
+            if part_at is not None or (part is not None and track is not None):
+                resolved_part = self._midi_target(session,project,rows,part,track,part_at)
+            elif part is None and track is None:
                 resolved_part = self._resolve_part(session, project, parts, None)
             else:
                 try:
                     if part is None:
                         raise LookupError
                     resolved_part = self._resolve_part(session, project, parts, part)
-                except (BridgeError, ValueError, LookupError):
+                except (BridgeError, LookupError):
                     track_id = self._part_target_track(project, rows, part, track)
                     if track_id is None:
                         if part is not None:
@@ -5836,7 +6539,7 @@ class CubaseStudio:
                 # A bar, meter beat or time span may change length at the new location.
                 if delta and inputs and inputs[i].duration is not None:
                     length = _note_duration_ticks(inputs[i].duration, t, axis)
-                out.append(Note(pitch=n.pitch, velocity=n.velocity, channel=n.channel,
+                out.append(Note(pitch=n.pitch, velocity=n.velocity, channel=n.channel,release_velocity=n.release_velocity,
                                 start=ProjectTick(project_tick=int(t) if float(t).is_integer() else t),
                                 duration_ticks=int(length) if float(length).is_integer() else length))
         return out, groups
@@ -5853,16 +6556,16 @@ class CubaseStudio:
             ch = item.channel if item.channel is not None else default_channel
             if item.end is not None:
                 end_pos = parse_musical_position(item.end)
-                core_notes.append(Note(pitch=pitch, velocity=vel, channel=ch, start=start_pos, end=end_pos))
+                core_notes.append(Note(pitch=pitch, velocity=vel, channel=ch, release_velocity=item.release_velocity,start=start_pos, end=end_pos))
             elif item.duration is not None:
                 dur_ticks = _note_duration_ticks(item.duration, resolve_tick(start_pos, grid), axis)
-                core_notes.append(Note(pitch=pitch, velocity=vel, channel=ch, start=start_pos, duration_ticks=dur_ticks))
+                core_notes.append(Note(pitch=pitch, velocity=vel, channel=ch, release_velocity=item.release_velocity,start=start_pos, duration_ticks=dur_ticks))
             elif item.duration_beats is not None:
                 dur_ticks = duration_beats_to_ticks(item.duration_beats, grid)
-                core_notes.append(Note(pitch=pitch, velocity=vel, channel=ch, start=start_pos, duration_ticks=dur_ticks))
+                core_notes.append(Note(pitch=pitch, velocity=vel, channel=ch, release_velocity=item.release_velocity,start=start_pos, duration_ticks=dur_ticks))
             else:
                 assert item.duration_ticks is not None
-                core_notes.append(Note(pitch=pitch, velocity=vel, channel=ch, start=start_pos, duration_ticks=item.duration_ticks))
+                core_notes.append(Note(pitch=pitch, velocity=vel, channel=ch, release_velocity=item.release_velocity,start=start_pos, duration_ticks=item.duration_ticks))
         return core_notes
 
     @staticmethod
@@ -6132,6 +6835,8 @@ class CubaseStudio:
         self,
         edits: list[AgentNoteEditInput],
         *,
+        track: str | None = None,
+        part_at: AutomationPositionSpec | None = None,
         part: str | None = None,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
@@ -6145,7 +6850,7 @@ class CubaseStudio:
             project = active_project(session)
             rows, native_grid = project_reads(session, project, track_rows_wire(project, "midi"), "inspect_time_grid")
             grid = ScoreGrid.from_native(native_grid)
-            target_part = self._resolve_part(session, project, midi_parts(rows, project), part)
+            target_part = self._midi_target(session,project,rows,part,track,part_at)
 
             # Read fresh notes to fill optional expected_* values and compute current timing.
             # Build 52: ONE read_midi_parts (rows + origin + bounds) instead of the family snapshot + endpoint frames.
@@ -6170,7 +6875,8 @@ class CubaseStudio:
                         f"Note {edit.id} velocity is {row['note_velocity_projection']}, not expected {edit.expected_velocity}."
                     )
 
-            has_time_change = any(
+            has_release=any(e.release_velocity is not None for e in edits)
+            has_time_change = has_release or any(
                 e.start is not None or e.duration is not None or e.duration_beats is not None
                 or e.duration_ticks is not None or e.end is not None
                 for e in edits
@@ -6246,7 +6952,7 @@ class CubaseStudio:
 
                 for edit in edits:
                     if all(x is None for x in (edit.pitch, edit.velocity, edit.start, edit.duration,
-                                                edit.duration_beats, edit.duration_ticks, edit.end)):
+                                                edit.duration_beats, edit.duration_ticks, edit.end, edit.release_velocity)):
                         continue
                     row = current_notes[edit.id]
                     new_pitch = parse_pitch(edit.pitch) if edit.pitch is not None else None
@@ -6289,13 +6995,22 @@ class CubaseStudio:
                     plan_specs.append((edit, new_pitch, new_vel, new_start_tick, new_end_tick))
 
                 fast_plan = midi_fast.planned_note_ticks(session, target_part, [
-                    (e.id, p, v, s, t, current_notes[e.id]["stored_start_native"] + origin if origin is not None else None)
+                    (e.id, p, v, s, t, current_notes[e.id]["stored_start_native"] + origin if origin is not None else None,
+                     *((e.release_velocity,) if e.release_velocity is not None else ()))
                     for e, p, v, s, t in plan_specs], checkpoint) if plan_specs else None
+                if fast_plan is None and has_release:
+                    raise BridgeError("Release velocity needs the native MIDI event editor. No fallback writes were sent.")
                 if fast_plan is not None:  # build 52: ONE engine request in ticks, no coordinate queries
+                    for updated in fast_plan.get("changed") or []:
+                        if "pitch" in updated:
+                            updated["note_name"] = midi_to_note_name(updated["pitch"])
                     summary["planned_edit"] = fast_plan
                     summary["operations"].append("planned_edit")
                     summary["status"] = fast_plan["status"]
-                    if fast_plan["status"] == "incomplete":
+                    for name in ("recording_note","undo_steps","failed_batch_outcome","result_unknown"):
+                        if name in fast_plan:
+                            summary[name]=fast_plan[name]
+                    if fast_plan["status"] not in ("applied","no_change"):
                         return summary
                     plan_specs = []
                     ticks_needed = set()
@@ -6551,14 +7266,31 @@ class CubaseStudio:
 
     def midi_delete_events(
         self,
-        event_ids: list[str],
+        event_ids: list[str] | None = None,
         *,
+        track: str | None = None,
+        part_at: AutomationPositionSpec | None = None,
+        start: AutomationPositionSpec | None = None,
+        end: AutomationPositionSpec | None = None,
+        channel: int | None = None,
+        controller: int | None = None,
         part: str | None = None,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
         with self.mailbox.session() as session:
-            project, all_parts = current_midi_parts(session)
-            target_part = self._resolve_part(session, project, all_parts, part)
+            if any(v is not None for v in (track,part_at,start,end,channel,controller)) or not event_ids:
+                from .core import midi_program
+                project=active_project(session)
+                rows=checked(session,track_rows_wire(project,"midi"))
+                target_part=self._midi_target(session,project,rows,part,track,part_at)
+                if event_ids is None:
+                    return midi_program.range_edit(session,target_part,TimeAxis(*read_grid_and_tempo(session,project)),
+                        checkpoint,controller=controller,channel=channel,start=start,end=end,delete=True)
+                if not event_ids or any(v is not None for v in (start,end,channel,controller)):
+                    raise ValueError("Use exact event_ids or a CC range, not both.")
+            else:
+                project, all_parts = current_midi_parts(session)
+                target_part = self._resolve_part(session, project, all_parts, part)
             return dict(delete_part_events(session, target_part, event_ids, checkpoint))
 
     def midi_set_event_channels(
@@ -6577,6 +7309,13 @@ class CubaseStudio:
         self,
         part: str | None = None,
         *,
+        track: str | None = None,
+        part_at: AutomationPositionSpec | None = None,
+        start: AutomationPositionSpec | None = None,
+        end: AutomationPositionSpec | None = None,
+        channel: int | None = None,
+        offset: int = 0,
+        limit: int | None = None,
         controller: int | None = None,
         scope: Literal["part", "editor_selection"] = "part",
     ) -> dict:
@@ -6585,9 +7324,12 @@ class CubaseStudio:
             rows, native_grid = project_reads(session, project, track_rows_wire(project, "midi"), "inspect_time_grid")
             grid, tempo = read_grid_and_tempo(session, project, time_grid_frame=native_grid)
             resolved_part_id = (
-                self._resolve_part(session, project, midi_parts(rows, project), part).id if part is not None else None
+                self._midi_target(session,project,rows,part,track,part_at,TimeAxis(grid,tempo)).id
+                if any(v is not None for v in (part,track,part_at)) else None
             )
         raw = self.core.read_midi_controls(resolved_part_id, controller, scope)  # tempo: compact_position seconds
+        from .core import midi_program
+        raw = midi_program.page(raw,"controls",grid,tempo,start,end,channel,offset,limit)
         enriched = []
         for pt in raw["controls"]:
             item = dict(pt)
@@ -6611,12 +7353,28 @@ class CubaseStudio:
         self,
         controls: list[AgentControlInput],
         *,
+        track: str | None = None,
+        part_at: AutomationPositionSpec | None = None,
+        repeat: AutomationRepeat | None = None,
+        replace: MidiReplaceRange | None = None,
         part: str | None = None,
         default_channel: int = 1,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
         if not 1 <= default_channel <= 16:
             raise ValueError("default_channel must be 1..16.")
+        if (track is not None or part_at is not None or repeat is not None or replace is not None or
+                any(p.curve or isinstance(_automation_position(p.position),ProjectSeconds) for p in controls)):
+            from .core import midi_program
+            with self.mailbox.session() as session:
+                project=active_project(session)
+                rows,native_grid=project_reads(session, project, track_rows_wire(project,"midi"),"inspect_time_grid")
+                axis=TimeAxis(*read_grid_and_tempo(session,project,time_grid_frame=native_grid))
+                plan=midi_program.add_plan(controls,axis,default_channel,repeat)
+                auto_at=part_at if part_at is not None or part is not None or track is None else ProjectTick(
+                    project_tick=min(r[2] for r in plan))
+                target=self._midi_target(session,project,rows,part,track,auto_at,axis)
+                return midi_program.add(session,target,plan,axis,replace,checkpoint)
         core_controls = [
             ControlPoint(
                 controller=c.controller,
@@ -6633,17 +7391,46 @@ class CubaseStudio:
     @_cooperation.direct_edit
     def midi_edit_controls(
         self,
-        edits: list[AgentControlEditInput],
+        edits: list[AgentControlEditInput] | None = None,
         *,
+        track: str | None = None,
+        part_at: AutomationPositionSpec | None = None,
+        start: AutomationPositionSpec | None = None,
+        end: AutomationPositionSpec | None = None,
+        channel: int | None = None,
+        controller: int | None = None,
+        scale: float | None = None,
+        delta: float | None = None,
+        thin: float | None = None,
         part: str | None = None,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
         """Edit value, position, and/or curve shape on existing MIDI CC points."""
-        if not edits:
-            raise ValueError("Provide at least one CC edit.")
+        from .core import midi_program
         with self.mailbox.session() as session:
-            project, all_parts = current_midi_parts(session)
-            target_part = self._resolve_part(session, project, all_parts, part)
+            ranged=any(v is not None for v in (start,end,controller,channel,scale,delta,thin))
+            if ranged and edits is not None:
+                raise ValueError("Choose CC range transforms or edits by ID.")
+            if not ranged and not edits:
+                raise ValueError("Provide CC edits or a range transform.")
+            if track is not None or part_at is not None:
+                project=active_project(session)
+                rows=checked(session,track_rows_wire(project,"midi"))
+                target_part=self._midi_target(session,project,rows,part,track,part_at)
+            else:
+                project, all_parts = current_midi_parts(session)
+                target_part = self._resolve_part(session, project, all_parts, part)
+            if ranged:
+                return midi_program.range_edit(session,target_part,TimeAxis(*read_grid_and_tempo(session,project)),
+                      checkpoint,controller=controller,channel=channel,start=start,end=end,scale=scale,delta=delta,thin=thin,
+                      explicit_part=bool(part) or (track is not None and part_at is not None))
+            if midi_program.supports(target_part):
+                axis=TimeAxis(*read_grid_and_tempo(session,project)) if any(e.position is not None for e in edits) else None
+                return midi_program.existing(session,target_part,edits,axis,checkpoint,cc=True)
+            if any(isinstance(_automation_position(e.position),ProjectSeconds) for e in edits if e.position is not None):
+                axis=TimeAxis(*read_grid_and_tempo(session,project))
+                edits=[e.model_copy(update={"position":ProjectTick(project_tick=midi_program.tick(e.position,axis))})
+                       if e.position is not None else e for e in edits]
             target_part_id = target_part.id
 
         current = self.core.read_midi_controls(target_part_id)
@@ -6657,67 +7444,89 @@ class CubaseStudio:
             if e.expected_project_tick is not None and row.get("project_tick") != e.expected_project_tick:
                 raise BridgeError(f"CC point {e.id} project_tick changed. Refresh midi_read_controls.")
 
+        from .core import midi_plan
         summary: dict[str, Any] = {"part_id": target_part_id, "status": "no_change"}
-        value_edits = [
-            ControlValueEdit(id=e.id, expected_value=by_id[e.id]["value"], value=e.value)
-            for e in edits
-            if e.value is not None
-        ]
-        if value_edits:
-            val_res = self.core.edit_midi_controls(target_part_id, value_edits, checkpoint)
-            summary["value_edit"] = val_res
-            summary["status"] = val_res["status"]
-            if val_res["status"] == "incomplete":
-                return summary
-
-        move_edits = []
-        for e in edits:
-            if e.position is not None:
-                ptick = by_id[e.id].get("project_tick")
-                if ptick is None:
-                    raise BridgeError(f"CC point {e.id} has no verified project_tick for moving.")
-                move_edits.append(
-                    ControlMove(id=e.id, expected_project_tick=ptick, position=parse_musical_position(e.position))
-                )
-        if move_edits:
-            mv_res = self.core.move_midi_controls(target_part_id, move_edits, checkpoint)
-            summary["move_edit"] = mv_res
-            if mv_res["status"] == "incomplete":
-                summary["status"] = "incomplete"
-                return summary
-            if mv_res["status"] == "applied":
-                summary["status"] = "applied"
-
-        curve_edits = [e for e in edits if e.curve is not None]
-        if curve_edits:
-            curve_results = []
+        value_edits = [ControlValueEdit(id=e.id, expected_value=by_id[e.id]["value"], value=e.value)
+                       for e in edits if e.value is not None]
+        move_edits, combined = [], None
+        if any(e.position is not None for e in edits):
             with self.mailbox.session() as session:
-                project, all_parts = current_midi_parts(session)
-                target_part = choose_part(session, all_parts, target_part_id)
-                for e in curve_edits:
-                    c_res = edit_curve_shape(
-                        session,
-                        target_part,
-                        e.id,
-                        e.curve,
-                        family="cc",
-                        bezier_xyw=e.bezier_xyw,
-                        checkpoint=checkpoint,
-                    )
-                    curve_results.append(c_res)
-                    if c_res["status"] == "incomplete":
-                        summary["curve_edits"] = curve_results
-                        summary["status"] = "incomplete"
+                project = active_project(session)
+                if project.id != target_part.project.id:
+                    raise BridgeError("The project changed before the CC edit.")
+                grid = ScoreGrid.from_native(checked(session, "inspect_time_grid"))
+                positions, _ = midi_plan.checked_inputs(edits, grid, parse_musical_position)
+                for i, (pos, tick) in positions.items():
+                    e = edits[i]
+                    ptick = by_id[e.id].get("project_tick")
+                    if ptick is None:
+                        raise BridgeError(f"edits[{i}] CC point {e.id} has no verified project_tick for moving.")
+                    if midi_plan.before_origin(current, tick):
+                        raise ValueError(f"edits[{i}] CC position is before the stored Part origin.")
+                    move_edits.append(ControlMove(id=e.id, expected_project_tick=ptick, position=pos))
+                if len({m.id for m in move_edits}) != len(move_edits):
+                    raise ValueError("Use each moved CC ID once.")
+                combined = midi_plan.combined(session, target_part, edits, positions, {}, by_id, checkpoint, cc=True)
+        else:
+            midi_plan.checked_inputs(edits, None, parse_musical_position)
+        if combined is not None:
+            summary = combined
+            if summary["status"] not in ("applied", "no_change"):
+                return summary
+        summary["bezier_default_indices"]=midi_program.defaults(edits)
+        stage = "value_edit"
+        try:
+            if combined is None:
+                for stage, changes, apply in (("value_edit", value_edits, self.core.edit_midi_controls),
+                                              ("move_edit", move_edits, self.core.move_midi_controls)):
+                    if not changes:
+                        continue
+                    result = apply(target_part_id, changes, checkpoint)
+                    summary[stage] = result
+                    if result["status"] not in ("applied", "no_change"):
+                        summary.update(status="incomplete", failed_stage=stage)
                         return summary
-                    summary["status"] = "applied"
-            summary["curve_edits"] = curve_results
-
-        return summary
+                    if result["status"] == "applied":
+                        summary["status"] = "applied"
+            stage = "curve_edits"
+            curve_edits = [e for e in edits if e.curve is not None]
+            if curve_edits:
+                summary[stage] = []
+                with self.mailbox.session() as session:
+                    project, all_parts = current_midi_parts(session)
+                    target_part = choose_part(session, all_parts, target_part_id)
+                    for e in curve_edits:
+                        result = edit_curve_shape(session, target_part, e.id, e.curve, family="cc",
+                                                  bezier_xyw=e.bezier_xyw, checkpoint=checkpoint)
+                        summary[stage].append(result)
+                        if result["status"] != "applied":
+                            summary.update(status="incomplete", failed_stage=stage)
+                            return summary
+                        summary["status"] = "applied"
+            return summary
+        except (BridgeError, ValueError, ModalDialogUp) as exc:
+            if summary["status"] != "applied":
+                raise
+            summary.update(status="incomplete", failed_stage=stage, error=str(exc), automatic_retry_allowed=False)
+            if isinstance(exc, (BridgeError, ModalDialogUp)):
+                summary.update(stage_outcome=exc.outcome, result_unknown=exc.outcome == "unknown")
+                if exc.request_id is not None:
+                    summary["request_id"] = str(exc.request_id)
+                if exc.pending_batch is not None:
+                    summary["pending_batch"] = exc.pending_batch
+            return summary
 
     def midi_read_lanes(
         self,
         part: str | None = None,
         *,
+        track: str | None = None,
+        part_at: AutomationPositionSpec | None = None,
+        start: AutomationPositionSpec | None = None,
+        end: AutomationPositionSpec | None = None,
+        channel: int | None = None,
+        offset: int = 0,
+        limit: int | None = None,
         kind: MidiLaneKind | None = None,
         scope: Literal["part", "editor_selection"] = "part",
     ) -> dict:
@@ -6726,9 +7535,12 @@ class CubaseStudio:
             rows, native_grid = project_reads(session, project, track_rows_wire(project, "midi"), "inspect_time_grid")
             grid, tempo = read_grid_and_tempo(session, project, time_grid_frame=native_grid)
             resolved_part_id = (
-                self._resolve_part(session, project, midi_parts(rows, project), part).id if part is not None else None
+                self._midi_target(session,project,rows,part,track,part_at,TimeAxis(grid,tempo)).id
+                if any(v is not None for v in (part,track,part_at)) else None
             )
         raw = self.core.read_midi_lanes(resolved_part_id, kind, scope)
+        from .core import midi_program
+        raw = midi_program.page(raw,"events",grid,tempo,start,end,channel,offset,limit)
         enriched = []
         for ev in raw["events"]:
             item = dict(ev)
@@ -6751,12 +7563,28 @@ class CubaseStudio:
         self,
         points: list[AgentLaneAddInput],
         *,
+        track: str | None = None,
+        part_at: AutomationPositionSpec | None = None,
+        repeat: AutomationRepeat | None = None,
+        replace: MidiReplaceRange | None = None,
         part: str | None = None,
         default_channel: int = 1,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
         if not 1 <= default_channel <= 16:
             raise ValueError("default_channel must be 1..16.")
+        if (track is not None or part_at is not None or repeat is not None or replace is not None or
+                any(p.curve or isinstance(_automation_position(p.position),ProjectSeconds) for p in points)):
+            from .core import midi_program
+            with self.mailbox.session() as session:
+                project=active_project(session)
+                rows,native_grid=project_reads(session, project, track_rows_wire(project,"midi"),"inspect_time_grid")
+                axis=TimeAxis(*read_grid_and_tempo(session,project,time_grid_frame=native_grid))
+                plan=midi_program.add_plan(points,axis,default_channel,repeat)
+                auto_at=part_at if part_at is not None or part is not None or track is None else ProjectTick(
+                    project_tick=min(r[2] for r in plan))
+                target=self._midi_target(session,project,rows,part,track,auto_at,axis)
+                return midi_program.add(session,target,plan,axis,replace,checkpoint)
         with self.mailbox.session() as session:
             project, all_parts = current_midi_parts(session)
             resolved_part = self._resolve_part(session, project, all_parts, part)
@@ -6797,6 +7625,8 @@ class CubaseStudio:
         self,
         edits: list[AgentLaneEditInput],
         *,
+        track: str | None = None,
+        part_at: AutomationPositionSpec | None = None,
         part: str | None = None,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
@@ -6807,17 +7637,52 @@ class CubaseStudio:
             project = active_project(session)
             rows, native_grid = project_reads(session, project, track_rows_wire(project, "midi"), "inspect_time_grid")
             grid = ScoreGrid.from_native(native_grid)
-            target_part = self._resolve_part(session, project, midi_parts(rows, project), part)
+            target_part = self._midi_target(session,project,rows,part,track,part_at)
 
             summary: dict[str, Any] = {"part_id": target_part.id, "status": "no_change"}
 
-            # 1) Value edits
+            from .core import midi_plan, midi_program
+            if any(e.curve is not None or e.position is not None for e in edits):
+                axis=TimeAxis(*read_grid_and_tempo(session,project,time_grid_frame=native_grid))
+                result=midi_program.existing(session,target_part,edits,axis,checkpoint,cc=False)
+                if result is not None:
+                    return result
+                edits=[e.model_copy(update={"position":ProjectTick(project_tick=midi_program.tick(e.position,axis))})
+                       if e.position is not None else e for e in edits]
+            summary["bezier_default_indices"]=midi_program.defaults(edits)
+            positions, keys = midi_plan.checked_inputs(edits, grid, parse_musical_position, parse_pitch)
+            kinds = {}
+            combined = None
+            fields = [(i, e) for i, e in enumerate(edits) if i in positions or i in keys or e.channel is not None]
+            if len({e.id for i, e in fields}) != len(fields):
+                raise ValueError("Use each moved lane point ID once.")
+            has_value = any(e.value is not None or e.signed_pitch_bend is not None or e.sysex_hex is not None for e in edits)
+            if any(e.curve is not None for e in edits) or (fields and has_value) or any(
+                    e.signed_pitch_bend is not None or e.sysex_hex is not None for e in edits):
+                lane_snap = read_midi_lanes(session, target_part)
+                rows_by_id = {ev["id"]: ev for ev in lane_snap["events"]}
+                midi_plan.check_lanes(edits, rows_by_id)
+                kinds = {k: r["kind"] for k, r in rows_by_id.items()}
+                for i, (_, tick) in positions.items():
+                    if midi_plan.before_origin(lane_snap, tick):
+                        raise ValueError(f"edits[{i}] position is before the stored Part origin.")
+                combined = midi_plan.combined(session, target_part, edits, positions, keys, rows_by_id, checkpoint, cc=False)
+                if combined is not None:
+                    summary = combined
+                    if summary["status"] not in ("applied", "no_change"):
+                        return summary
+            ticks = {tick for _, tick in positions.values()}
+            mapped = map_ticks(session, target_part, ticks) if ticks and combined is None else {}
+            f_specs = [LaneFieldEditSpec(event_id=e.id, new_channel=e.channel,
+                       new_seconds=mapped[positions[i][1]].seconds if i in positions else None,
+                       new_note_number=keys.get(i)) for i, e in fields] if combined is None else []
+
             val_specs: list[LaneValueEditSpec] = []
             for e in edits:
                 if e.value is not None or e.signed_pitch_bend is not None or e.sysex_hex is not None:
                     new_val = e.value if e.value is not None else (e.signed_pitch_bend + 8192 if e.signed_pitch_bend is not None else None)
                     val_specs.append(LaneValueEditSpec(event_id=e.id, new_value=new_val, new_sysex_hex=e.sysex_hex))
-            if val_specs:
+            if val_specs and combined is None:
                 v_res = edit_lane_values(session, target_part, val_specs, checkpoint)
                 summary["value_edit"] = v_res
                 summary["status"] = v_res["status"]
@@ -6827,15 +7692,7 @@ class CubaseStudio:
             stage = "field_edit"
             try:
                 # 2) Field edits (channel, start time, poly key)
-                field_candidates = [e for e in edits if e.position is not None or e.channel is not None or e.note_number is not None]
-                if field_candidates:
-                    ticks = {resolve_tick(parse_musical_position(e.position), grid) for e in field_candidates if e.position is not None}
-                    mapped = map_ticks(session, target_part, ticks) if ticks else {}
-                    f_specs: list[LaneFieldEditSpec] = []
-                    for e in field_candidates:
-                        sec = mapped[resolve_tick(parse_musical_position(e.position), grid)].seconds if e.position is not None else None
-                        key = parse_pitch(e.note_number) if e.note_number is not None else None
-                        f_specs.append(LaneFieldEditSpec(event_id=e.id, new_channel=e.channel, new_seconds=sec, new_note_number=key))
+                if f_specs:
                     f_res = edit_lane_fields(session, target_part, f_specs, checkpoint)
                     summary["field_edit"] = f_res
                     if f_res["status"] == "incomplete":
@@ -6848,8 +7705,7 @@ class CubaseStudio:
                 # 3) Curve shape edits
                 curve_candidates = [e for e in edits if e.curve is not None]
                 if curve_candidates:
-                    lane_snap = read_midi_lanes(session, target_part)
-                    kind_by_id = {ev["id"]: ev["kind"] for ev in lane_snap["events"]}
+                    kind_by_id = kinds
                     fam_map: dict[str, CurveFamily] = {
                         "channel_pressure": "channel_pressure",
                         "pitch_bend": "pitch_bend14",
@@ -6929,12 +7785,13 @@ class CubaseStudio:
         compact: bool = False,
         play_from: ProjectPositionSpec | None = None,
         play_seconds: float | None = None,
+        offline_fallback: bool = True,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
         """Live channel meters and/or Main loudness; compact=True returns only peak/clip/loudness/moving (blind g2).
 
         play_from + play_seconds (deploy 29 D6, blind g2 "audition"): locate, play, sample the meters while it plays
-        (spread over play_seconds), then ALWAYS stop; the stop is reported, and a failed stop is an error, not a note."""
+        (spread over play_seconds), and stop only playback started by this audition."""
         from .adapters.mix_coach import canonical_profile
         profile_asked = target_profile
         target_profile = canonical_profile(target_profile)
@@ -6954,17 +7811,27 @@ class CubaseStudio:
                                  "use scope='range_loudness', which renders the range offline).")
             play_seconds = max(0.5, asked_seconds)
             n = max(2, min(40, round(float(play_seconds) * 1000 / max(sample_interval_ms, 100))))
-            interval = max(100, min(15000, round(float(play_seconds) * 1000 / n)))
-            self.transport_control("set_position", position=play_from, checkpoint=checkpoint)
-            started = self.transport_control("play", checkpoint=checkpoint)
-            stop: dict | None = None
+            interval = round(float(play_seconds) * 1000 / (n - 1))
+            from .core.meter_audition import Pass
+            located = self.transport_control("set_position", position=play_from, checkpoint=checkpoint)
+            audition = Pass(located, play_from)
+            if failure := audition.begin(self, checkpoint):
+                return failure
             loudness_stopped: str | None = None
             try:
                 snaps = []
-                t_end = time.monotonic() + float(play_seconds)
-                snaps, loudness_stopped = self._audition_snapshots(scope, channel, offset, limit, n, interval, t_end,
-                                                                   checkpoint)
+                t_end = audition.first_at + float(play_seconds)
+                try:
+                    snaps, loudness_stopped = self._audition_snapshots(
+                        scope, channel, offset, limit, n, interval, t_end, checkpoint, audition)
+                except BridgeError as exc:
+                    # A lost meter sample is not evidence that we still own the transport.
+                    audition.interrupt("audition_transport_not_observed")
+                    return {**audition.problem(), "meter_error": str(exc)}
+                if audition.interrupted:
+                    return {**(audition_summary(snaps) if snaps else {}), **audition.problem()}
                 out = audition_summary(snaps)
+                _meter_coverage(out, channel, offset, limit)
                 if target_profile is not None:
                     # Blind d6: target_profile with an audition was taken but not used; judge the audition's loudest
                     # peaks and its last Main loudness against the target.
@@ -6978,22 +7845,15 @@ class CubaseStudio:
                         "for an exact integrated LUFS / true peak of a range use mixer_meters_read(scope='range_loudness', "
                         "play_from=..., play_seconds=...) or audio_export_render + analysis.")
             finally:
-                try:
-                    stop = self.transport_control("stop")
-                except Exception as exc:  # noqa: BLE001 - reported below; never hidden
-                    stop = {"status": "failed", "error": str(exc)}
-            playing_after = (stop or {}).get("playing")
-            if (stop or {}).get("status") == "failed" or playing_after is True:
-                raise BridgeError("The audition was measured but playback could not be confirmed stopped: "
-                                  f"{(stop or {}).get('error') or 'Cubase still reports playing'}. "
-                                  "Call transport_control(action='stop').")
+                audition.end(self)
+            if audition.interrupted or audition.owned and not audition.stopped():
+                return {**out, **audition.problem("stop_not_confirmed")}
             if isinstance(out.get("main"), dict) and "playing" in out["main"]:
                 main_copy = dict(out["main"])
                 main_copy["playing_during_audition"] = main_copy.pop("playing")
                 out["main"] = main_copy
             aud = {"from": play_from, "seconds": float(play_seconds), "snapshots_taken": len(snaps),
-                   "interval_ms": interval, "play_request_id": (started or {}).get("request_id"),
-                   "stopped": True, "stop_request_id": (stop or {}).get("request_id")}
+                   "interval_ms": interval, **audition.detail()}
             if asked_seconds != float(play_seconds):
                 aud["seconds_requested"] = asked_seconds
                 aud["note_seconds"] = f"play_seconds={asked_seconds:g} was raised to {float(play_seconds):g} (the shortest audition)."
@@ -7001,12 +7861,16 @@ class CubaseStudio:
                 # Blind g4-b31: say why the count differs from samples=.
                 aud["note"] = (f"samples={samples} applies to a single meter read; an audition takes one snapshot about "
                                f"every {interval} ms for play_seconds ({len(snaps)} taken).")
-            return self._finish_meters({**out, "transport_after": "stopped", "audition": aud}, channel, play_from, float(play_seconds), checkpoint)
+            return self._finish_meters({**out, "transport_after": "stopped" if audition.stopped() else "left_playing",
+                                        "audition": aud}, channel, play_from if audition.owned else None,
+                                       float(play_seconds), checkpoint, audition_project=audition.project_id,
+                                       offline_fallback=offline_fallback)
         out = self._mixer_meters_full(scope, channel=channel, offset=offset, limit=limit, target_profile=target_profile,
                                       samples=max(samples, 2) if compact else samples,
                                       sample_interval_ms=sample_interval_ms, checkpoint=checkpoint)
         if compact:
             out = compact_meters(out)
+            _meter_coverage(out, channel, offset, limit)
             if samples < 2:
                 out = {**out, "samples_used": 2,
                        "note": "compact reads 2 samples so 'moving' can be judged (samples=1 was raised to 2)."}
@@ -7016,10 +7880,12 @@ class CubaseStudio:
             if isinstance(ml, dict):
                 for key in ("native_diagnostics", "timestamp_basis"):
                     ml.pop(key, None)
+        _meter_coverage(out, channel, offset, limit)
         return self._finish_meters(out, channel, None, None, checkpoint)
 
     def _finish_meters(self, out: dict, channel: str | None, play_from, play_seconds: float | None,
-                       checkpoint: Callable[[], None] | None) -> dict:
+                       checkpoint: Callable[[], None] | None, *, audition_project: str | None = None,
+                       offline_fallback: bool = True) -> dict:
         """Blind d6 (C4): name the meter rows (one MixConsole census, usually already cached in this call); a group/FX
         channel has no live meter, so an audition of THAT channel is measured offline over the same range."""
         rows = list(out.get("channels") or []) + list(((out.get("channel_meters") or {}) if isinstance(out.get("channel_meters"), dict) else {}).get("channels") or [])
@@ -7027,45 +7893,74 @@ class CubaseStudio:
             name = str(r.get("channel") or "")
             return (not name or name == str(r.get("track_id") or "") or re.fullmatch(r"[0-9a-f]{6,}-\d+", name) is not None
                     or "unqualified_channel" in (r.get("meter_unavailable"), r.get("availability_reason")))
+        owner = audition_project or out.get("project_id")
+        if owner:
+            out.setdefault("project_id", owner)
+            for row in rows:
+                if isinstance(row, dict):
+                    raw = str(row.get("channel_id") or row.get("track_id") or "")
+                    if re.fullmatch(r"[0-9a-fA-F]+-[0-9]+", raw):
+                        row.update(channel_id=f"{owner}.{raw}", native_id=raw)
         if not any(isinstance(r, dict) and (r.get("track_id") or r.get("channel")) and unnamed(r) for r in rows):
             return out  # every row already carries its name: no census exchange
         try:
             with self.mailbox.session() as session:
                 project = active_project(session)
+                if owner is not None and project.id != owner:
+                    return {**out, "meter_context_changed": True}
                 prefix = f"{project.id}."
                 names = {c["id"][len(prefix):]: c["name"] for c in read_mixer_state(session, project)["channels"]
                          if isinstance(c.get("id"), str) and c["id"].startswith(prefix) and c.get("name")}
         except (BridgeError, ValueError, KeyError, AttributeError, TypeError):
             return out  # naming is best-effort; the meter values are already in out
-        unmetered = name_meter_rows(out, names)
+        unmetered = name_meter_rows(out, names, prefix)
         if channel is not None and play_from is not None and unmetered:
+            if not offline_fallback:
+                return {**out, "offline_fallback": False}
+            # Do not follow a reused name if the original target went away after the pass.
+            native_id = rows[0].get("native_id") if len(rows) == 1 else None
+            if native_id not in names or out.get("channel_set_changed"):
+                return {**out, "meter_context_changed": True}
+            anchored = prefix + native_id
+            began = time.monotonic()
             try:
-                out["offline_measurement"] = self._range_loudness(play_from, float(play_seconds), channel, checkpoint)
+                measured = self._range_loudness(play_from, float(play_seconds), anchored, checkpoint)
             except (BridgeError, ValueError) as exc:
-                out["offline_measurement"] = {"status": "failed", "error": str(exc)[:300]}
+                measured = {"status": "failed", "error": str(exc)[:300]}
+                if isinstance(exc, BridgeError):
+                    measured.update(outcome=exc.outcome, automatic_retry_allowed=False)
+                    if exc.request_id:
+                        measured["request_id"] = str(exc.request_id)
+            measured.update(channel=names[native_id], channel_id=anchored)
+            return {"offline_measurement": measured, "offline_elapsed_seconds": round(time.monotonic()-began, 4),
+                    **out}
         return out
 
     def _audition_snapshots(self, scope: str, channel: str | None, offset: int, limit: int, n: int, interval: int,
-                            t_end: float, checkpoint: Callable[[], None] | None) -> tuple[list[dict], str | None]:
-        """g7: the audition's meter snapshots, ONE exchange each (read_batch), in one bridge session. Main loudness is
-        not polled again once Cubase reports it unavailable (returned as the reason)."""
+                            t_end: float, checkpoint: Callable[[], None] | None, audition) -> tuple[list[dict], str | None]:
+        """One project-scoped exchange per sample. Do not hold the mailbox between samples."""
         snaps: list[dict] = []
         loudness_stopped: str | None = None
-        with self.mailbox.session() as session:
-            project = active_project(session)
-            ch_id = self._resolve_channel_id(session, project, channel) if channel is not None else None
-            ch_wire = (channel_meters_wire(project, channel_id=ch_id, offset=offset, limit=limit)
-                       if scope in ("channels", "both") else None)
-            want_ml = scope in ("master_loudness", "both")
-            prepared_tried = False
-            for i in range(n):
-                if checkpoint is not None:
-                    checkpoint()
-                # g7: one exchange per sample (read_batch): channel priming read only when samples are more
-                # than ~450 ms apart (rows are live when the previous read is <= 500 ms old).
+        prepared_tried = False
+        want_ml = scope in ("master_loudness", "both")
+        for i in range(n):
+            if checkpoint is not None:
+                checkpoint()
+            with self.mailbox.session() as session:
+                if i == 0:
+                    project = active_project(session)
+                    if not audition.same_project(project):
+                        return snaps, None
+                    ch_id = self._resolve_channel_id(session, project, channel) if channel is not None else None
+                    ch_wire = (channel_meters_wire(project, channel_id=ch_id, offset=offset, limit=limit)
+                               if scope in ("channels", "both") else None)
+                # All wires (including the transport witness) carry that original project identity.
+                # Prime only on the first read or when the previous sample has aged out.
                 ch, ch_err, ml, ml_err = read_meter_sample(
                     session, project, channels_wire=ch_wire, loudness=want_ml and loudness_stopped is None,
-                    prime_channels=i == 0 or interval > 450)
+                    prime_channels=i == 0 or interval > 450, audition=audition)
+                if audition.interrupted:
+                    break
                 if want_ml and loudness_stopped is None:
                     reason = (ml or {}).get("availability_reason")
                     if ml_err:
@@ -7085,9 +7980,10 @@ class CubaseStudio:
                 if ml is not None:
                     snap["master_loudness"] = ml
                 snaps.append(compact_meters(snap))
-                if i == n - 1 or time.monotonic() >= t_end:
-                    break
-                time.sleep(max(0.0, min(interval / 1000.0, t_end - time.monotonic())))
+            if i == n - 1 or time.monotonic() >= t_end:
+                break
+            due = t_end if i == n - 2 else audition.first_at + (i + 1) * interval / 1000.0
+            time.sleep(max(0.0, due - time.monotonic()))
         return snaps, loudness_stopped
 
     def _range_loudness(self, start: ProjectPositionSpec, seconds: float, channel: str | None,
@@ -7109,12 +8005,16 @@ class CubaseStudio:
                                                    start=start, length_seconds=seconds, channel=channel,
                                                    bit_depth="32f", auto_verify=True, checkpoint=checkpoint)
             except (BridgeError, ValueError) as exc:
-                if "bit" not in str(exc).casefold() and "depth" not in str(exc).casefold():
+                if (getattr(exc, "outcome", "not_submitted") != "not_submitted"
+                        or not re.search(r"\bbit[ _-]?depth\b|\b32f\b", str(exc), re.I)):
                     raise
                 depth_note = "rendered as 24-bit PCM (32-bit float was refused): peaks above 0 dBFS read as 0 dBTP"
                 started = self.audio_export_render("mixdown_start", directory=str(folder), file_stem="range",
                                                    start=start, length_seconds=seconds, channel=channel,
                                                    bit_depth="24", auto_verify=True, checkpoint=checkpoint)
+            if (started.get("export_submitted") is False or
+                    (started.get("status") == "not_run" and started.get("deferred_by_user_activity"))):
+                return {**started, "scope": "range_loudness"}
             deadline = time.monotonic() + max(60.0, seconds * 4)
             while started.get("status") == "running" and time.monotonic() < deadline:
                 if checkpoint is not None:
@@ -7130,11 +8030,12 @@ class CubaseStudio:
             measured = analyze_wav(Path(path))
             out = {"status": "measured", "scope": "range_loudness", "from": start, "seconds": seconds,
                    "channel": channel or "Main (Stereo Out)", **measured,
-                   "method": "offline render of the range (Cubase Audio Mixdown, 32-bit float, no playback) measured "
-                             "in Python; the temporary file was deleted",
+                   "method": "Cubase Audio Mixdown, " + ("24-bit PCM" if depth_note else "32-bit float")
+                             + ", measured offline in Python. Temporary WAV removed.",
                    "render_request_id": started.get("request_id")}
-            for k in ("warning", "incomplete_signal_path"):
-                if started.get(k):
+            for k in ("warning", "incomplete_signal_path", "collaboration", "playback_note", "changes_at_stop",
+                      "stopped_for_export_and_resumed_playback", "playback_pause", "playback_resume"):
+                if k in started:
                     out[k] = started[k]
             if depth_note:
                 out["bit_depth_note"] = depth_note
@@ -7159,7 +8060,9 @@ class CubaseStudio:
             raise ValueError("samples must be 1..3.")
         if not 50 <= sample_interval_ms <= 1000:
             raise ValueError("sample_interval_ms must be 50..1000.")
-        with self.mailbox.session() as session:
+        from contextlib import ExitStack
+        with ExitStack() as sampling:
+            session = sampling.enter_context(self.mailbox.session())
             project = active_project(session)
             ch_id = self._resolve_channel_id(session, project, channel) if channel is not None else None
 
@@ -7170,9 +8073,18 @@ class CubaseStudio:
             if scope in ("channels", "both"):
                 for idx in range(samples):
                     if idx > 0:
+                        # Do not hold the cross-client lock while waiting for the
+                        # next sample. The same native channel and project must
+                        # still be addressable, even after a project switch.
+                        sampling.close()
                         if checkpoint is not None:
                             checkpoint()
                         time.sleep(sample_interval_ms / 1000.0)
+                        if checkpoint is not None:
+                            checkpoint()
+                        session = sampling.enter_context(self.mailbox.session())
+                        if active_project(session).id != project.id:
+                            raise BridgeError("The project changed during meter sampling.")
                     try:
                         if idx == 0 or sample_interval_ms > 300:
                             read_mixer_channel_meters(session, project, channel_id=ch_id, offset=offset, limit=limit)
@@ -7244,44 +8156,8 @@ class CubaseStudio:
                 first_ch, _, first_ml, _ = snapshots[0]
                 ch_moved = False
                 if first_ch and ch_res:
-                    prev_by_id = {
-                        str(r.get("track_id") or r.get("channel")): r
-                        for r in (first_ch.get("channels") or [])
-                        if isinstance(r, dict)
-                    }
-                    merged_rows: list[dict[str, Any]] = []
-                    for row in ch_res.get("channels") or []:
-                        if not isinstance(row, dict):
-                            continue
-                        key = str(row.get("track_id") or row.get("channel"))
-                        prev_row = prev_by_id.get(key)
-                        merged = dict(row)
-                        if prev_row and (prev_row.get("peak") != row.get("peak") or prev_row.get("level") != row.get("level")):
-                            ch_moved = True
-                        # Preserve highest observed peak & clip latch across samples for mix safety
-                        peaks = [
-                            s_row.get("peak_db")
-                            for snap_ch, _, _, _ in snapshots
-                            if snap_ch
-                            for s_row in (snap_ch.get("channels") or [])
-                            if isinstance(s_row, dict)
-                            and str(s_row.get("track_id") or s_row.get("channel")) == key
-                            and isinstance(s_row.get("peak_db"), (int, float))
-                        ]
-                        clips = [
-                            bool(s_row.get("clip"))
-                            for snap_ch, _, _, _ in snapshots
-                            if snap_ch
-                            for s_row in (snap_ch.get("channels") or [])
-                            if isinstance(s_row, dict)
-                            and str(s_row.get("track_id") or s_row.get("channel")) == key
-                        ]
-                        if peaks:
-                            merged["peak_db"] = max(peaks)
-                        if any(clips):
-                            merged["clip"] = True
-                        merged_rows.append(merged)
-                    ch_res = {**ch_res, "channels": merged_rows}
+                    ch_res = dict(ch_res)
+                    ch_moved = _merge_meter_samples(snapshots, first_ch, ch_res)
 
                 ml_moved = False
                 lufs_delta: float | None = None
@@ -7305,7 +8181,7 @@ class CubaseStudio:
 
             if scope == "channels":
                 assert ch_res is not None
-                out = dict(ch_res)
+                out = dict(ch_res, project_id=project.id)
                 if witness is not None:
                     out["witness"] = witness
                 if target_profile is not None:
@@ -7448,13 +8324,19 @@ class CubaseStudio:
                             field="solo",
                             expected=ch["solo"],
                             value=item.solo,
-                            linked_effects=item.solo_linked_effects,
+                            linked_effects="mute_and_solo",
                         )
                     )
                 for attr, native_field in ext_map:
                     val = getattr(item, attr)
                     if val is not None:
                         ext_ops.append((ch_id, native_field, val))
+
+            write_scope = {x.channel_id for x in core_edits} | {cid for cid, *_ in ext_ops}
+            if any(x.field == "solo" for x in core_edits):
+                write_scope = set(by_id)
+            active_w = [row.get("name") or cid for cid, row in by_id.items()
+                        if cid in write_scope and row.get("automation_write") is True]
 
             if temporary and ext_ops:
                 raise ValueError("temporary covers mute, solo, pan and volume_db. Edit other controls separately.")
@@ -7467,7 +8349,8 @@ class CubaseStudio:
             # cost one lane inspect per edited control.
             guard = dict.fromkeys(
                 (e.channel_id, _GUARDED_MIXER_FIELDS[e.field]) for e in core_edits
-                if e.field in _GUARDED_MIXER_FIELDS and by_id[e.channel_id].get("automation_read") is True)
+                if e.field in _GUARDED_MIXER_FIELDS and by_id[e.channel_id].get("automation_read") is True
+                and by_id[e.channel_id].get("automation_write") is not True)
             conflicts = self._automation_read_conflicts(
                 session, project, [(ch_id, by_id[ch_id]["name"] or ch_id, key) for ch_id, key in guard])
             if conflicts:
@@ -7517,6 +8400,9 @@ class CubaseStudio:
                     if clamps:
                         out["clamped"] = clamps
                     return out
+            if active_w:
+                out.update(automation_write_on=True, write_channels=active_w,
+                           automation_note="Cubase Write is on. A control gesture can add automation; reversing a fader does not erase recorded points.")
             if clamps:
                 out["clamped"] = clamps
             if ext_ops:
@@ -7569,7 +8455,7 @@ class CubaseStudio:
             out = dict(state)
             if route == "send" and send_number is not None:
                 try:
-                    out["send_state"] = dict(mixer_send(session, project, ch_id, send_number))
+                    out["send_state"] = dict(mixer_send(session, project, ch_id, send_number, observed=state))
                 except BridgeError:
                     pass
             return out
@@ -7587,7 +8473,9 @@ class CubaseStudio:
         with self.mailbox.session() as session:
             project = active_project(session)
             ch_id = self._resolve_channel_id(session, project, channel)
-            state = read_routing(session, project, ch_id, route, send_number, prepare_choices=True, checkpoint=checkpoint)
+            from .core.routing import prepare_assignment
+            prepared = prepare_assignment(session, project, ch_id, route, send_number, checkpoint)
+            state = prepared.state
             if state["current"] is None:
                 raise BridgeError("Cubase did not report a current destination for this route.")
             try:
@@ -7598,8 +8486,13 @@ class CubaseStudio:
                                      "could not be resolved from the available entries. Nothing was changed.") from exc
                 raise
             result = dict(set_routing_destination(
-                session, project, state["route_id"], state["current"]["id"], choice_id, checkpoint))
-            result.update(menu_prepared=True, menu_request_id=state.get("menu_request_id"), choice_id=choice_id)
+                session, project, state["route_id"], state["current"]["id"], choice_id, checkpoint, prepared=prepared))
+            result.update(menu_prepared=bool(state.get("menu_prepared")), menu_request_id=state.get("menu_request_id"),
+                          choice_id=choice_id)
+            if state.get("refresh_deferred"):
+                result["refresh_deferred"] = state["refresh_deferred"]
+                if state["refresh_deferred"] == "original_destination_not_offered":
+                    result["original_destination_restorable"] = False
             return result
 
     def mixer_send_read(self, channel: str, send_number: int) -> dict:
@@ -7644,7 +8537,7 @@ class CubaseStudio:
                     return _automation_priority_answer(conflicts)
             out: dict[str, Any] = {"channel_id": ch_id, "send_number": send_number, "status": "no_change"}
             if enabled is not None or level_db is not None:
-                out = dict(edit_mixer_send(session, project, ch_id, send_number, enabled, level_db, checkpoint))
+                out.update(edit_mixer_send(session, project, ch_id, send_number, enabled, level_db, checkpoint))
                 if out.get("status") == "incomplete":
                     return out
             slot_zero = send_number - 1
@@ -7674,14 +8567,16 @@ class CubaseStudio:
 
     def plugins_search(
         self,
-        kind: Literal["effect", "instrument"] = "effect",
+        kind: Literal["both", "effect", "instrument"] = "both",
         query: str = "",
         *,
         offset: int = 0,
         limit: int = 32,
     ) -> dict:
-        if kind == "instrument":
-            out = dict(search_instrument_catalog(query, offset, limit))
+        if kind in ("both", "instrument"):
+            from .core.plugins import search_both_catalogs
+            out = (search_both_catalogs(query, offset, limit) if kind == "both" else
+                   dict(search_instrument_catalog(query, offset, limit)))
             rows = out.get("instruments")
             if isinstance(rows, list):
                 annotated = []
@@ -7695,6 +8590,8 @@ class CubaseStudio:
                     annotated.append(row)
                 out["instruments"] = annotated
             return out
+        if kind != "effect":
+            raise ValueError("Choose kind='both', 'instrument' or 'effect'.")
         return dict(search_plugin_catalog(query, offset, limit))
 
     def plugins_read_slots(
@@ -7820,6 +8717,7 @@ class CubaseStudio:
         plugin: str,
         *,
         slot_index: int | None = None,
+        keep_previous: bool = False,
         suppress_editor_window: bool = True,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
@@ -7829,11 +8727,17 @@ class CubaseStudio:
         if kind == "effect" and isinstance(plugin, str) and plugin.strip().upper() in (
                 _plugins.STRIP_MODULE_CIDS | _plugins._INSERT_REFUSED):
             raise ValueError(_not_insert_message(plugin))
+        if keep_previous and (kind != "instrument" or not suppress_editor_window or slot_index is not None):
+            raise ValueError("keep_previous is for background instrument replacement only.")
         if kind == "instrument":
             self._close_cached_browsers()
         try:
-            result = self._plugin_load(kind, channel, plugin, slot_index=slot_index,
-                                       suppress_editor_window=suppress_editor_window, checkpoint=checkpoint)
+            if keep_previous:
+                from .adapters.synth_restore import preserve
+                result = preserve(self, channel, plugin, checkpoint)
+            else:
+                result = self._plugin_load(kind, channel, plugin, slot_index=slot_index,
+                                           suppress_editor_window=suppress_editor_window, checkpoint=checkpoint)
         except BridgeError as exc:
             if kind == "instrument" and "has no audio mixer channel" in str(exc):
                 raise BridgeError(_instrument_on_midi_track_message(str(exc), channel)) from exc
@@ -8086,6 +8990,7 @@ class CubaseStudio:
         *,
         slot_index: int | None = None,
         suppress_editor_window: bool = True,
+        synth_guard=None,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
         """Load a VST3 effect (into insert slot 0..15) or instrument (into primary slot) by class_id or unique name.
@@ -8106,10 +9011,15 @@ class CubaseStudio:
                 if suppress_editor_window:
                     t_ref, rows = self._instrument_track_ref(session, project, channel, ch_id)
                     name_before = next((n.get("name") for n in rows.get("tree") or [] if n.get("event_ref") == t_ref), None)
-                    # Deploy 33 (build 33): an occupied Instrument slot is replaced in place by Cubase (no clear first,
-                    # no slot read before; the reply says what was replaced; MixConsole Undo brings it back).
+                    # Ordinary loads keep the one-SetFx path. Some synth swaps have no dedicated mixer step.
+                    if synth_guard is not None:
+                        if not project.supports("synth_load_identity_v1"):
+                            raise BridgeError("Update the Cubase 15 bridge for instrument snapshot replacement. "
+                                              "This bridge cannot check the original instrument at submission.")
+                        synth_guard.before(self, session, project, t_ref, ch_id, mix, checkpoint)
                     result = dict(load_plugin_suppress_editor(
-                        session, project, "instrument", ch_id, class_id, track_ref=t_ref, checkpoint=checkpoint
+                        session, project, "instrument", ch_id, class_id, track_ref=t_ref, checkpoint=checkpoint,
+                        **({"previous": synth_guard.before_slot} if synth_guard is not None else {})
                     ))
                     if result.get("status") != "applied" or _load_progress.check_plugin_window(
                             session, project, result, checkpoint):
@@ -8420,10 +9330,12 @@ class CubaseStudio:
             return self._clear_failure(out, what)
         self._note_removal(session, project, what)
         out.update(applied_via="slot selector 'No connection' (未连接), no discard prompt", settings_kept=False,
-                   undo_restores_plugin=False,
-                   note=("Removed. Its settings are not kept, and this is not a Cubase undo step: project_undo right "
-                         "after it would revert the step before it, so that undo is refused. To bring the plug-in back, "
-                         "plugin_load it again."))
+                   undo_restores_plugin=None,
+                   note=("Removed. No parameter backup was made. Project undo would revert a different edit and "
+                         "is refused. Check the MixConsole history against mixer_history_context before undo. "
+                         "Loading the class again does not restore its settings."))
+        if (out.get("mixer_history_context") or {}).get("guarded_undo"):
+            out["note"] = "Removed. Use its request ID for a guarded MixConsole undo. No parameter backup."
         return out
 
     def _clear_insert_answering_discard(self, session, project, ch_id: str, slot_index: int, checkpoint) -> dict:
@@ -8493,19 +9405,22 @@ class CubaseStudio:
             "move",
             "move_to_empty",
             "reorder",
+            "restore_order",
         ],
         channel: str,
         slot_index: int,
         *,
         section: Literal["Inserts", "Strips", "Instrument"] = "Inserts",
         target_slot_index: int | None = None,
+        expected_instances: list[str] | None = None,
+        original_instances: list[str] | None = None,
         bypassed: bool | None = None,
         power: bool | None = None,
         preset_path: str | None = None,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
         """Control slot bypass, processor power, presets, and Insert order."""
-        if section == "Strips" and action in ("move", "move_to_empty", "reorder"):
+        if section == "Strips" and action in ("move", "move_to_empty", "reorder", "restore_order"):
             raise ValueError(f"action={action!r} is only supported on section='Inserts'.")
         if section == "Instrument" and action == "apply_preset":
             # Blind d2-b31: route to the instrument preset loader instead of refusing.
@@ -8542,11 +9457,12 @@ class CubaseStudio:
             ch_id = self._resolve_channel_id(session, project, channel, mixer=mix)
             if section == "Instrument":
                 return self._instrument_slot_power(session, project, ch_id, action, power, checkpoint)
-            if action in ("move", "move_to_empty", "reorder"):
+            if action in ("move", "move_to_empty", "reorder", "restore_order"):
                 if target_slot_index is None:
                     raise ValueError(f"action={action!r} requires target_slot_index (0..15).")
                 moved = move_insert_slot(
-                    session, project, ch_id, slot_index, target_slot_index, action, checkpoint=checkpoint
+                    session, project, ch_id, slot_index, target_slot_index, action, checkpoint=checkpoint,
+                    expected_instances=expected_instances, original_instances=original_instances
                 )
                 # Pass 4 (blind g6) + Build 59 (blind g16): read back the full slot order AND immediately alias every
                 # moved plugin_id by its node token so existing plugin_id references survive insert reordering!
@@ -9092,6 +10008,16 @@ class CubaseStudio:
                 if details.get("display_target") is None and res.get("display_target"):
                     details = {k:v for k,v in details.items() if k != "display_target"}
                 res.update(details)
+                # Preserve the same setter receipt on the display and normalized paths.
+                # The earlier formatter snapshot is not the value at the moment of the edit.
+                if change:
+                    for k in ("request_id", "changed", "confirmed", "before_normalized", "shifted_in_batch"):
+                        if k in change:
+                            res[k] = change[k]
+                    if "before_normalized" not in change:
+                        res.pop("before_normalized", None)
+                elif pid in unchanged_ids:
+                    res["changed"] = False
                 res["normalized"] = res["after_normalized"] = norm if norm is not None else change.get("after_normalized")
                 res["display_after"] = txt
                 if change.get("confirmed") is False or not isinstance(norm, (int, float)):
@@ -9464,9 +10390,11 @@ class CubaseStudio:
     def sidechain_connect(
         self,
         plugin_id: str,
-        source_channel: str,
-        send_number: int,
+        source_channel: str | None = None,
+        send_number: int | None = None,
         *,
+        enabled: bool = True,
+        disable_send: bool = False,
         input_number: int = 1,
         level_db: float | None = None,
         checkpoint: Callable[[], None] | None = None,
@@ -9479,26 +10407,22 @@ class CubaseStudio:
             project = active_project(session)
             with _batch_scope.fresh_reads():
                 mix = self._slot_channel_state(session, project)
-            src_ch_id = self._resolve_channel_id(session, project, source_channel, mixer=mix)
+            if not source_channel and (enabled or disable_send or send_number is not None):
+                raise ValueError("A source_channel is required to connect or address a send.")
+            src_ch_id = self._resolve_channel_id(session, project, source_channel, mixer=mix) if source_channel else None
             parsed = _PLUGIN_ID_RE.fullmatch(plugin_id or "")
             direct = (parsed and plugin_id in _PLUGIN_REGISTRY and plugin_id not in _PLUGIN_ID_ALIAS
                       and _proven_remap(parsed["ch"]) is None and parsed["ch"].startswith(f"{project.id}."))
             plugin_id, refreshed = (plugin_id, None) if direct else self._current_plugin_id(session, project, plugin_id)
-            route = read_routing(session, project, src_ch_id, "send", send_number, prepare_choices=False, checkpoint=checkpoint)
-            if route["current"] is None:
-                raise BridgeError("Could not read current destination of the source send.")
-            out = dict(
-                connect_sidechain(
-                    session,
-                    project,
-                    plugin_id,
-                    input_number,
-                    route["route_id"],
-                    route["current"]["id"],
-                    level_db,
-                    checkpoint,
-                )
-            )
+            route_id = expected = None
+            if send_number is not None:
+                route = read_routing(session, project, src_ch_id, "send", send_number, prepare_choices=False, checkpoint=checkpoint)
+                if route["current"] is None:
+                    raise BridgeError("Could not read current destination of the source send.")
+                route_id, expected = route["route_id"], route["current"]["id"]
+            with _batch_scope.fresh_reads():
+                out = dict(connect_sidechain(session, project, plugin_id, input_number, route_id, expected, level_db,
+                                             checkpoint, source_id=src_ch_id, enabled=enabled, disable_send=disable_send))
             if clamp:
                 out["clamped"] = clamp
             return {**out, **(refreshed or {})}
@@ -9554,14 +10478,14 @@ class CubaseStudio:
         self,
         channel: str,
         slot_index: int,
-        action: Literal["load_empty_module", "set_parameters", "clear_module"],
+        action: Literal["load_empty_module", "replace_module", "set_parameters", "clear_module"],
         *,
         module: int | str | None = None,
         parameters: list[AgentStripParamInput] | None = None,
         allow_foreground_ui: bool = False,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
-        """Load a Channel Strip module into an EMPTY slot, edit parameters (chunks of 16), or clear a slot (f994+)."""
+        """Load an empty slot, replace a module directly, edit parameters (chunks of 16), or clear a slot."""
         with self.mailbox.session() as session:
             project = active_project(session)
             with _batch_scope.fresh_reads():
@@ -9574,13 +10498,16 @@ class CubaseStudio:
                 if isinstance(out, dict) and out.get("status") in ("cleared", "already_empty"):
                     _forget_slot_plugins(ch_id, "strip", slot_index)
                 return out
-            if action == "load_empty_module":
-                if module is None:
-                    raise ValueError("action='load_empty_module' requires module (native item_id int or unique module label).")
+            if action in ("load_empty_module", "replace_module"):
+                if module is None or isinstance(module, bool) or isinstance(module, str) and not module.strip():
+                    raise ValueError(f"action='{action}' requires module (native item_id int or unique module label).")
+                opts = []
+                if action == "replace_module" or isinstance(module, str):
+                    with _batch_scope.fresh_reads():
+                        opts = read_strip_module_options(session, project, ch_id, slot_index, prepare=True)
                 if isinstance(module, int):
                     item_id = module
                 else:
-                    opts = read_strip_module_options(session, project, ch_id, slot_index, prepare=True)
                     needle = module.strip().casefold()
                     exact = [o for o in opts if isinstance(o.get("label"), str) and o["label"].casefold() == needle]
                     partial = [o for o in opts if isinstance(o.get("label"), str) and needle in o["label"].casefold()]
@@ -9593,8 +10520,15 @@ class CubaseStudio:
                     else:
                         avail = ", ".join(f"{o['label']!r}" for o in opts[:10] if o.get("label"))
                         raise ValueError(f"No Channel Strip module matched {module!r} in slot {slot_index}. Available: {avail}")
-                out = dict(load_empty_strip_slot(session, project, ch_id, slot_index, item_id, checkpoint))
-                if out.get("status") == "applied":
+                if action == "replace_module":
+                    choices = [o for o in opts if o["item_id"] == item_id]
+                    if len(choices) != 1:
+                        raise ValueError(f"Choose a unique module in slot {slot_index} from channel_strip_read(include_options=True).")
+                    with _batch_scope.fresh_reads():
+                        out = replace_strip_module(session, project, ch_id, slot_index, choices[0], opts, checkpoint)
+                else:
+                    out = dict(load_empty_strip_slot(session, project, ch_id, slot_index, item_id, checkpoint))
+                if out.get("status") == "applied" or out.get("submitted") or out.get("result_unknown"):
                     _forget_slot_plugins(ch_id, "strip", slot_index)
                 return out
             if not parameters:
@@ -10282,7 +11216,7 @@ class CubaseStudio:
         preset_path: str | None = None,
         *,
         sound_id: str | None = None,
-        action: Literal["load", "save_snapshot", "finish_load", "close_browser"] = "load",
+        action: Literal["load", "save_snapshot", "restore_snapshot", "finish_load", "close_browser"] = "load",
         name: str | None = None,
         position: ProjectPositionSpec = "1:1",
         foreground: Literal["auto", "allow", "refuse"] = "auto",
@@ -10299,13 +11233,19 @@ class CubaseStudio:
             return {"status": "applied", "closed_browsers": n}
         batch = _batch_scope.current()
         if action == "load" and keep_browser_open and (batch is None or batch.per_call):
-            # Build 59 native `editorOwned()` is process-wide and never auto-resets if a project closes between turns.
+            # Keep the browser lease within one batch, including on older bridges.
             # Only hold the off-screen browser open inside a bounded `try...finally` batch scope (`cubase_batch`).
             keep_browser_open = False
         if action == "finish_load":
             if not track:
                 raise ValueError("finish_load needs the track named in the needs_user result.")
             return self._finish_sound_drop(track, checkpoint=checkpoint)
+        if action == "restore_snapshot":
+            if not track or not preset_path or sound_id or name or keep_browser_open:
+                raise ValueError("Use the track and preset_path returned by plugin_load(keep_previous=True).")
+            from .adapters.synth_restore import restore
+            self._close_cached_browsers()
+            return restore(self, track, preset_path, checkpoint)
         if action == "save_snapshot":
             if not track:
                 raise ValueError("save_snapshot needs the Instrument track whose sound to save.")
@@ -11083,6 +12023,24 @@ class CubaseStudio:
                 res["why_not"] = got["why_not"]
         return res
 
+    def _automation_parameter(self, plugin_id, parameter_id):
+        ref = _parameter_ref(parameter_id)
+        if not plugin_id or (_PLUGIN_ID_RE.fullmatch(plugin_id) and not isinstance(ref, str)):
+            return plugin_id, ref, {}
+        with _batch_scope.fresh_reads(), self.mailbox.session() as session:
+            project = active_project(session)
+            current, note = self._current_plugin_id(session, project, plugin_id)
+            if not _PLUGIN_ID_RE.fullmatch(current):
+                raise ValueError("Use plugin_id, 'channel/plugin', 'channel/instrument' or an unambiguous plug-in name.")
+            note = dict(note or {})
+            if isinstance(ref, str):
+                supplied = ref
+                from .adapters.plugin_ops import _published_parameters
+                listing = _published_parameters(session, project, current, None)
+                ref, title = resolve_parameter_name(ref, listing or {}, exact_only=True)
+                note["parameter_names_resolved"] = [{"name": supplied, "parameter_id": ref, "title": title}]
+            return current, ref, note
+
     def automation_read(
         self,
         target: Literal["channel_volume", "plugin_parameter", "channel_keys", "channel_lane"] = "channel_lane",
@@ -11090,21 +12048,29 @@ class CubaseStudio:
         channel: str | None = None,
         parameter_key: ChannelAutoKey | None = None,
         plugin_id: str | None = None,
-        parameter_id: int | None = None,
+        parameter_id: int | str | None = None,
+        start: AutomationPositionSpec | None = None, end: AutomationPositionSpec | None = None,
+        offset: int = 0, limit: int | None = None,
         send_number: int | None = None,
     ) -> dict:
         """Read a channel lane (send_number=1..8 for sends), plugin automation or channel keys."""
         parameter_key = _automation_lane_key(target, parameter_key, send_number)
+        note = {}
+        if target == "plugin_parameter":
+            plugin_id, parameter_id, note = self._automation_parameter(plugin_id, parameter_id)
         plugin_id, refreshed = self._refresh_plugin_id_outside(plugin_id)
         out = self._retry_with_relocated_plugin(
             plugin_id if target == "plugin_parameter" else None,
             lambda pid: CubaseStudio._automation_read(self, target, channel=channel, parameter_key=parameter_key,
                                                       plugin_id=pid if target == "plugin_parameter" else plugin_id,
-                                                      parameter_id=parameter_id))
+                                                      parameter_id=parameter_id, start=start, end=end,
+                                                      offset=offset, limit=limit))
         if refreshed and isinstance(out, dict):
             out.update(refreshed)
         if target != "channel_keys" and isinstance(out, dict):
             out["value_convention"] = automation_value_convention(target, parameter_key)
+        if isinstance(out, dict):
+            out.update(note)
         return _send_receipt(out, parameter_key)
 
     def _automation_read(
@@ -11115,52 +12081,66 @@ class CubaseStudio:
         parameter_key: ChannelAutoKey | None = None,
         plugin_id: str | None = None,
         parameter_id: int | None = None,
+        start: AutomationPositionSpec | None = None, end: AutomationPositionSpec | None = None,
+        offset: int = 0, limit: int | None = None,
     ) -> dict:
+        from .core.automation_views import page, visible_points
+
         with self.mailbox.session() as session:
             project = active_project(session)
-            if getattr(project, "wire", None) and target in ("channel_volume", "channel_lane", "channel_keys"):
-                from .core.batch_scope import prefetch
-                prefetch(session, "inspect_time_grid", "inspect_mixer_channel_state")
-            grid, tempo = read_grid_and_tempo(session, project)
+
+            def window(lane):
+                # Preserve the complete frame and its revision. Only convert the
+                # requested rows and their immediate neighbors to display values.
+                lo = hi = None
+                if start is not None or end is not None:
+                    owner = lane.get("channel_id") or lane.get("plugin_id")
+                    if owner and not owner.startswith(project.id + "."):
+                        raise BridgeError("The project changed while resolving this automation range.")
+                    mapped = map_musical_positions_to_seconds(session, project,
+                             [_automation_position(p) for p in (start, end) if p is not None])
+                    lo = mapped[0] if start is not None else None
+                    hi = mapped[-1] if end is not None else None
+                return page(lane, lo, hi, offset, limit)
+
             if target == "channel_keys":
                 if channel is None:
                     raise ValueError("target='channel_keys' requires channel (ID, track ID, or name).")
-                ch_id = self._resolve_channel_id(session, project, channel)
-                return dict(read_channel_automation_keys(session, project, ch_id))
-            if target == "channel_lane":
-                if channel is None or parameter_key is None:
+                mixer = read_mixer_state(session, project, controls_only=True)
+                ch_id = self._resolve_channel_id(session, project, channel, mixer=mixer, automation=True)
+                return window(dict(read_channel_automation_keys(session, project, ch_id)))
+            if target in ("channel_volume", "channel_lane"):
+                if channel is None or (target == "channel_lane" and parameter_key is None):
+                    if target == "channel_volume":
+                        raise ValueError("target='channel_volume' requires channel (ID, track ID, or name).")
                     raise ValueError("target='channel_lane' requires channel and parameter_key (volume, pan, mute, send0_level..send7_level).")
-                ch_id = self._resolve_channel_id(session, project, channel)
-                lane_info = read_channel_automation_lane(session, project, ch_id, parameter_key, include_preview=True)
-                enriched = []
-                for pt in lane_info.get("points") or []:
-                    row: dict[str, Any] = dict(pt)
-                    if type(pt.get("linear_gain")) in (int, float):
-                        row["db"] = linear_to_db(float(pt["linear_gain"]))
-                    sec = pt.get("project_seconds")
-                    if sec is None and lane_info.get("time_unit") in ("project_canonical_seconds", "project_seconds"):
-                        sec = pt.get("context_scalar_time")
+                if getattr(project, "wire", None):
+                    from .core.batch_scope import prefetch
+                    prefetch(session, "inspect_time_grid", "inspect_mixer_channel_state")
+                grid, tempo = read_grid_and_tempo(session, project)
+                ch_id = self._resolve_channel_id(session, project, channel, automation=True)
+                if target == "channel_lane":
+                    lane = read_channel_automation_lane(session, project, ch_id, parameter_key, include_preview=True)
+                    rows = lane.get("points") or []
+                    if lane.get("time_unit") in ("project_canonical_seconds", "project_seconds"):
+                        rows = [dict(p, project_seconds=p["context_scalar_time"])
+                                if p.get("project_seconds") is None and type(p.get("context_scalar_time")) in (int, float)
+                                else p for p in rows]
+                    lane = {**lane, "points": rows}
+                    if parameter_key not in ("pan", "mute") and any(
+                            "db" not in p and type(p.get("linear_gain")) not in (int, float) for p in rows):
+                        lane["values_note"] = ("Cubase gave no stable point frame this time (usually during playback): dB "
+                                               "values are missing; read again (edits handle this themselves).")
+                else:
+                    lane = read_automation_points(session, project, ch_id)
+                out = window(lane)
+                for row in visible_points(out):
+                    if type(row.get("linear_gain")) in (int, float):
+                        row["db"] = linear_to_db(float(row["linear_gain"]))
+                    sec = row.get("project_seconds")
                     if type(sec) in (int, float):
                         self._annotate_automation_time(row, float(sec), grid, tempo)
-                    enriched.append(row)
-                if parameter_key not in ("pan", "mute") and enriched and any("db" not in r for r in enriched):
-                    lane_info["values_note"] = ("Cubase gave no stable point frame this time (usually during playback): dB "
-                                                "values are missing; read again (edits handle this themselves).")
-                return {**lane_info, "points": enriched}
-            if target == "channel_volume":
-                if channel is None:
-                    raise ValueError("target='channel_volume' requires channel (ID, track ID, or name).")
-                ch_id = self._resolve_channel_id(session, project, channel)
-                lane = read_automation_points(session, project, ch_id)
-                enriched_pts = []
-                for pt in lane["points"]:
-                    row = dict(pt)
-                    if pt.get("linear_gain") is not None:
-                        row["db"] = linear_to_db(pt["linear_gain"])
-                    if pt.get("project_seconds") is not None:
-                        self._annotate_automation_time(row, pt["project_seconds"], grid, tempo)
-                    enriched_pts.append(row)
-                return {**lane, "points": enriched_pts}
+                return out
             if plugin_id is None:
                 raise ValueError("target='plugin_parameter' requires plugin_id (Insert or instrument id from "
                                  "plugins_read_slots); add parameter_id to read one lane.")
@@ -11168,29 +12148,30 @@ class CubaseStudio:
                 # Which parameters of this Insert/Instrument plugin already carry automation (read only).
                 inventory = dict(read_plugin_automation_lanes(session, project, plugin_id))
                 inventory["automation_read_write"] = self._plugin_automation_rw(session, project, plugin_id)
-                return inventory
+                return window(inventory)
             try:
                 lane = read_plugin_automation_points(session, project, plugin_id, parameter_id)
             except BridgeError as exc:
                 if self._plugin_lane_missing(session, project, plugin_id, parameter_id, exc):
                     # Constraint audit: "no lane yet" is an answer (no points), not an error.
-                    return {"plugin_id": plugin_id, "parameter_id": parameter_id, "lane_exists": False, "points": [],
+                    return window({"plugin_id": plugin_id, "parameter_id": parameter_id, "lane_exists": False, "points": [],
                             "note": "This parameter has no automation lane yet, so it has no points. "
-                                    "automation_edit(action='add_points') creates the lane itself."}
+                                    "automation_edit(action='add_points') creates the lane itself."})
                 better = self._plugin_lane_error(session, project, plugin_id, parameter_id, exc)
                 if better is exc:
                     raise
                 raise better from exc
-            enriched_pts = []
-            for pt in lane["points"]:
-                row = dict(pt)
-                if pt["project_seconds"] is not None:
-                    self._annotate_automation_time(row, pt["project_seconds"], grid, tempo)
-                enriched_pts.append(row)
+            out = window(lane)
+            points = list(visible_points(out))
+            if points:
+                grid, tempo = read_grid_and_tempo(session, project)
+                for pt in points:
+                    if pt.get("project_seconds") is not None:
+                        self._annotate_automation_time(pt, pt["project_seconds"], grid, tempo)
             from .core.param_display import automation_displays
-            displays = automation_displays(session, project, plugin_id, parameter_id, enriched_pts)
-            return {**lane, "points": enriched_pts, **displays,
-                    "automation_read_write": self._plugin_automation_rw(session, project, plugin_id)}
+            out.update(automation_displays(session, project, plugin_id, parameter_id, points))
+            out["automation_read_write"] = self._plugin_automation_rw(session, project, plugin_id)
+            return out
 
     @staticmethod
     def _annotate_automation_time(row, seconds, grid, tempo):
@@ -11261,8 +12242,8 @@ class CubaseStudio:
             if any(code in text for code in self._PLUGIN_NO_LANE_CODES):
                 return ValueError(
                     f"No automation lane exists yet for parameter id {parameter_id} on this plugin. Call "
-                    f"automation_edit(target='plugin_parameter', action='ensure_lane', plugin_id=..., parameter_id="
-                    f"{parameter_id}) first, then add points. ({text})")
+                    f"automation_edit(target='plugin_parameter', action='add_points', plugin_id=..., parameter_id="
+                    f"{parameter_id}, points=[...]) to create it and write points. ({text})")
         return exc
 
     def _plugin_automation_rw(self, session: MailboxSession, project: Project, plugin_id: str, *,
@@ -11310,13 +12291,17 @@ class CubaseStudio:
         display-only difference as created and always settle an unverified creation of our own empty lane, so no
         receipt can outlive the call: the refusal applies only to older bridges.
 
-        VCA channels: their owner is not qualified natively (re-evaluated for deploy 20: the VCA fader's lane drives the
-        linked channels' effective gain and no read-only proof qualifies it), so refuse before any native request."""
+        VCA volume requires the exact owner and recoverable lane creation path."""
         role = self._channel_role(session, project, channel_id) or ""
+        if role == "VCAChannel" and parameter_key == "volume" and project.supports("inspect_channel_automation_lane_receipt"):
+            # P0 checks the exact VCA owner and its own lane. Do not walk or adjust linked channels.
+            return
         if role == "VCAChannel":
-            raise ValueError("Nothing was written: VCA fader automation lanes are not supported (the VCA owner is not "
-                             "qualified natively; its lane drives the linked channels' gain). Automate the linked channels "
-                             "or a Group channel instead.")
+            if parameter_key != "volume":
+                raise ValueError("This VCA creation path supports the VCA fader itself. "
+                                 "Use target='channel_lane' with parameter_key='volume'.")
+            raise ValueError("This bridge cannot settle a new VCA Volume lane. Existing lanes can still be read "
+                             "and edited through target='channel_lane', parameter_key='volume'.")
         if project.supports("inspect_channel_automation_lane_receipt"):
             return
         kind = self._UNVERIFIABLE_LANE_CREATION_ROLES.get(role)
@@ -11405,6 +12390,7 @@ class CubaseStudio:
                                     "with mixer_edit(edits=[{'channel': ..., 'automation_read': true}]).")
         return out
 
+    @report_revision_conflict
     def automation_edit(
         self,
         target: Literal["channel_volume", "plugin_parameter", "channel_lane"] = "channel_lane",
@@ -11414,7 +12400,7 @@ class CubaseStudio:
         parameter_key: ChannelAutoKey | None = None,
         send_number: int | None = None,
         plugin_id: str | None = None,
-        parameter_id: int | None = None,
+        parameter_id: int | str | None = None,
         points: list[AgentAutomationPointInput] | None = None,
         edits: list[AutomationValueEdit] | None = None,
         point_id: str | None = None,
@@ -11426,6 +12412,11 @@ class CubaseStudio:
         curve_shape: ChannelAutoCurveShape | None = None,
         bezier_xyw: tuple[float, float, float] | None = None,
         expected_revision: str | None = None,
+        step_mode: Literal["persistent", "native"] = "persistent",
+        replace: bool = False,
+        boundary: Literal["preserve", "points_only"] = "preserve",
+        shift_seconds: float | None = None,
+        shift_ticks: float | None = None,
         delta: float | None = None,
         scale: float | None = None,
         end: AutomationPositionSpec | None = None,
@@ -11434,9 +12425,35 @@ class CubaseStudio:
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
         """Edit automation. For sends use channel and send_number=1..8, as in MixConsole."""
+        if step_mode not in ("persistent", "native"):
+            raise ValueError("Use step_mode=persistent or native.")
         if action is None:
             raise ValueError("Specify an automation action such as 'add_points' or 'edit_points'.")
+        if target == "plugin_parameter" and plugin_id and (
+                not _PLUGIN_ID_RE.fullmatch(plugin_id) or isinstance(parameter_id, str)):
+            current, pid, note = self._automation_parameter(plugin_id, parameter_id)
+            inner = self.automation_edit(target, action, channel=channel, parameter_key=parameter_key,
+                        send_number=send_number, plugin_id=current, parameter_id=pid, points=points, edits=edits,
+                        point_id=point_id, point_ids=point_ids, position=position, normalized=normalized, db=db,
+                        linear_gain=linear_gain, curve_shape=curve_shape, bezier_xyw=bezier_xyw, step_mode=step_mode,
+                        expected_revision=expected_revision, delta=delta, scale=scale, end=end, replace=replace, boundary=boundary,
+                        shift_seconds=shift_seconds, shift_ticks=shift_ticks, repeat=repeat,
+                        follow=follow, checkpoint=checkpoint)
+            return {**inner, **note}
         parameter_key = _automation_lane_key(target, parameter_key, send_number)
+        if replace and action != "add_points":
+            raise ValueError("replace=true is for add_points only. To clear use delete_points with position and end.")
+        if boundary not in ("preserve","points_only"):
+            raise ValueError("Choose boundary=preserve or points_only.")
+        if replace and (position is None or end is None):
+            raise ValueError("replace=true needs position and end.")
+        if action == "delete_points" and (position is not None or end is not None) and point_ids:
+            raise ValueError("Specify point_ids or the position..end range.")
+        shift = shift_seconds is not None or shift_ticks is not None
+        if shift and (action != "offset_points" or delta is not None or scale is not None):
+            raise ValueError("Use shift_seconds or shift_ticks for offset_points. Use edit_points for moves with values.")
+        if edits:
+            edits = [e if isinstance(e, AutomationValueEdit) else AutomationValueEdit.model_validate(e) for e in edits]
         if action == "edit_points":
             if any(v is not None for v in (points, point_id, point_ids, position, normalized, db, linear_gain,
                                             curve_shape, bezier_xyw, delta, scale, end, repeat, follow)):
@@ -11453,7 +12470,9 @@ class CubaseStudio:
                 raise ValueError("repeat and follow are only used by action='add_points'.")
             result = self._automation_pattern(target, channel=channel, parameter_key=parameter_key, plugin_id=plugin_id,
                                               parameter_id=parameter_id, points=points or [], start=position, end=end,
-                                              repeat=repeat, follow=follow, checkpoint=checkpoint)
+                                              repeat=repeat, follow=follow, step_mode=step_mode, expected_revision=expected_revision,
+                                              replacing=replace, boundary=boundary,
+                                              checkpoint=checkpoint)
             return _send_receipt(result, parameter_key)
         if action == "add_points" and points:
             if any(pt.offset is not None for pt in points):
@@ -11468,8 +12487,9 @@ class CubaseStudio:
             result = self.automation_edit(target, action, channel=channel, parameter_key=parameter_key, plugin_id=plugin_id,
                                           parameter_id=parameter_id, points=points, edits=edits, point_id=point_id, point_ids=point_ids,
                                           position=position, normalized=normalized, db=db, linear_gain=linear_gain,
-                                          curve_shape=curve_shape, bezier_xyw=bezier_xyw,
-                                          expected_revision=expected_revision, delta=delta, scale=scale, end=end,
+                                          curve_shape=curve_shape, bezier_xyw=bezier_xyw, step_mode=step_mode,
+                                          expected_revision=expected_revision, delta=delta, scale=scale, end=end, replace=replace, boundary=boundary,
+                        shift_seconds=shift_seconds, shift_ticks=shift_ticks,
                                           checkpoint=checkpoint)
             if isinstance(result, dict):
                 result["bezier_default_used"] = bezier_default
@@ -11480,8 +12500,9 @@ class CubaseStudio:
                 inner = self.automation_edit(target, action, channel=None, parameter_key=parameter_key, plugin_id=plugin_id,
                                              parameter_id=parameter_id, points=points, edits=edits, point_id=point_id,
                                              point_ids=point_ids, position=position, normalized=normalized, db=db,
-                                             linear_gain=linear_gain, curve_shape=curve_shape, bezier_xyw=bezier_xyw,
-                                             expected_revision=expected_revision, delta=delta, scale=scale, end=end,
+                                             linear_gain=linear_gain, curve_shape=curve_shape, bezier_xyw=bezier_xyw, step_mode=step_mode,
+                                             expected_revision=expected_revision, delta=delta, scale=scale, end=end, replace=replace, boundary=boundary,
+                        shift_seconds=shift_seconds, shift_ticks=shift_ticks,
                                              checkpoint=checkpoint)
                 return {**inner, **refreshed} if isinstance(inner, dict) else inner
             if plugin_id and not _AUTO_EDIT_WRAPPED.get():
@@ -11491,10 +12512,18 @@ class CubaseStudio:
                         target, action, channel=None, parameter_key=parameter_key, plugin_id=pid,
                         parameter_id=parameter_id, points=points, edits=edits, point_id=point_id, point_ids=point_ids,
                         position=position, normalized=normalized, db=db, linear_gain=linear_gain,
-                        curve_shape=curve_shape, bezier_xyw=bezier_xyw, expected_revision=expected_revision,
-                        delta=delta, scale=scale, end=end, checkpoint=checkpoint))
+                        curve_shape=curve_shape, bezier_xyw=bezier_xyw, step_mode=step_mode, expected_revision=expected_revision,
+                        delta=delta, scale=scale, end=end, replace=replace, boundary=boundary,
+                        shift_seconds=shift_seconds, shift_ticks=shift_ticks, checkpoint=checkpoint))
                 finally:
                     _AUTO_EDIT_WRAPPED.reset(token)
+        if (replace or shift or (action == "delete_points" and (position is not None or end is not None))
+                or (action == "edit_points" and any(e.structural for e in edits or []))):
+            from .core.automation_program import execute
+            return _send_receipt(execute(self,target,action,channel=channel,key=parameter_key,plugin_id=plugin_id,
+                     parameter_id=parameter_id,edits=edits,points=points,point_ids=point_ids,position=position,
+                     end=end,boundary=boundary,shift_seconds=shift_seconds,shift_ticks=shift_ticks,
+                     expected_revision=expected_revision,checkpoint=checkpoint,step_mode=step_mode),parameter_key)
         if action == "edit_points":
             result = self._automation_values(
                 target, channel=channel, parameter_key=parameter_key, plugin_id=plugin_id,
@@ -11512,7 +12541,7 @@ class CubaseStudio:
         result = CubaseStudio._automation_edit(
             self, target, action, channel=channel, parameter_key=parameter_key, plugin_id=plugin_id, parameter_id=parameter_id,
             points=points, point_id=point_id, point_ids=point_ids, position=position, normalized=normalized, db=db,
-            linear_gain=linear_gain, curve_shape=curve_shape, bezier_xyw=bezier_xyw, expected_revision=expected_revision,
+            linear_gain=linear_gain, curve_shape=curve_shape, bezier_xyw=bezier_xyw, step_mode=step_mode, expected_revision=expected_revision,
             checkpoint=checkpoint)
         if (target in ("channel_volume", "channel_lane") and channel is not None and isinstance(result, dict)
                 and "automation_read_write" not in result):
@@ -11521,12 +12550,16 @@ class CubaseStudio:
             with self.mailbox.session() as session:
                 project = active_project(session)
                 try:
-                    ch_id = self._resolve_channel_id(session, project, channel)
+                    ch_id = self._resolve_channel_id(session, project, channel, automation=True)
                 except (BridgeError, ValueError) as exc:
                     result["automation_read_write"] = {"error": str(exc)}
                 else:
-                    result["automation_read_write"] = self._channel_automation_rw(
-                        session, project, ch_id, enable_read=wrote, checkpoint=checkpoint)
+                    if result.get("channel_id", ch_id) != ch_id:
+                        result["automation_read_write"] = {"error": "The channel changed after the point edit."}
+                    else:
+                        result["automation_read_write"] = self._channel_automation_rw(
+                            session, project, ch_id, enable_read=wrote, checkpoint=checkpoint)
+                        refresh_channel_frame(session, project, ch_id, result.get("parameter_key", parameter_key), result)
         if isinstance(result, dict):
             result["value_convention"] = automation_value_convention(target, parameter_key)
         return _send_receipt(result, parameter_key)
@@ -11556,7 +12589,7 @@ class CubaseStudio:
                 result = set_plugin_automation_values(session, project, plugin_id, parameter_id, plan,
                                                        expected_revision=expected_revision, checkpoint=checkpoint)
             else:
-                ch_id = self._resolve_channel_id(session, project, channel)
+                ch_id = self._resolve_channel_id(session, project, channel, automation=True)
                 # The classic channel_volume read has a SHA-256 revision. A general lane read has
                 # an owner-bound frame token. They represent different snapshots, never interchangeable.
                 classic = kind == "volume" and expected_revision is not None and len(expected_revision) == 64
@@ -11573,13 +12606,17 @@ class CubaseStudio:
                 else:
                     rw = self._channel_automation_rw(session, project, ch_id, enable_read=enable, checkpoint=checkpoint)
                 out["automation_read_write"] = rw
+                if target != "plugin_parameter":
+                    refresh_channel_frame(session, project, ch_id, kind, out)
             return out
 
-    _PATTERN_MAX_POINTS = 2048
+    _PATTERN_MAX_POINTS = 10000  # Match the native single-request size; larger programs can use points directly.
 
     def _automation_pattern(self, target, *, channel, parameter_key, plugin_id, parameter_id,
                             points: list[AgentAutomationPointInput], start, end, repeat: Repeat | None,
-                            follow: Follow | None, checkpoint: Callable[[], None] | None) -> dict:
+                            follow: Follow | None, checkpoint: Callable[[], None] | None,
+                            expected_revision: str | None = None, step_mode="persistent",
+                            replacing=False, boundary="preserve") -> dict:
         """add_points with a pattern: the points carry offsets; the pattern is placed at every repeat start, or at the
         start of every audio event / MIDI part / note of follow.track (inside position..end). One add_points write
         (same verification as a hand-written list), then an independent automation_read of the lane."""
@@ -11593,7 +12630,7 @@ class CubaseStudio:
         offsets = [parse_length(pt.offset) for pt in points]
         begin = _automation_position(start) if start is not None else None
         stop = _automation_position(end) if end is not None else None
-        limit = _automation_position(repeat.until) if repeat and repeat.until is not None else None
+        limit = _automation_position(repeat.until) if repeat and repeat.until is not None else stop
         if repeat and begin is None:
             raise ValueError("add_points with repeat needs position (the first group's start).")
         step = parse_length(repeat.every) if repeat else None
@@ -11630,14 +12667,33 @@ class CubaseStudio:
             what = "notes" if follow.notes else "audio events or MIDI parts"
             raise ValueError(f"Nothing was written: track {follow.track!r} has no {what} starting in that range.")
         if len(anchors) > MAX_PLACEMENTS or len(anchors) * len(points) > self._PATTERN_MAX_POINTS:
+            advice = "Reduce repeat.count or move repeat.until earlier." if repeat else "Narrow position..end."
             raise ValueError(f"Nothing was written: {len(anchors)} groups x {len(points)} points is more than one call "
-                             f"takes ({MAX_PLACEMENTS} groups / {self._PATTERN_MAX_POINTS} points); narrow position..end.")
+                             f"takes ({MAX_PLACEMENTS} groups / {self._PATTERN_MAX_POINTS} points). {advice}")
         expanded, ticks = self._expand_pattern(points, offsets, anchors, axis, seconds_only=seconds_only,
                                                exact_seconds=exact_seconds)
         overlaps = sum(1 for x, y in zip(ticks, ticks[1:]) if y < x)
+        merged = 0
         if len(set(ticks)) != len(ticks) and any(pt.curve_shape is not None for pt in points):
-            raise ValueError("Nothing was written: groups overlap (two points at one position), which curved points "
-                             "cannot share; use a shorter pattern or fewer groups.")
+            by_time = {}
+            discard = set()
+            for i,tick in enumerate(ticks):
+                by_time.setdefault(tick, []).append(i)
+            for indexes in by_time.values():
+                curved = [i for i in indexes if expanded[i].curve_shape is not None]
+                if len(indexes) == 1 or not curved:
+                    continue
+                values = [expanded[i].model_dump(exclude={"position","offset","curve_shape","bezier_xyw"})
+                          for i in indexes]
+                if any(v != values[0] for v in values):
+                    raise ValueError("Nothing was written: different values share a curved point. "
+                                     "Remove the last point or shorten its offset by a few ticks.")
+                # At a shared endpoint keep the outgoing curve of the last group.
+                discard.update(i for i in indexes if i != curved[-1])
+            if discard:
+                merged = len(discard)
+                ticks = [t for i,t in enumerate(ticks) if i not in discard]
+                expanded = [p for i,p in enumerate(expanded) if i not in discard]
         positions = [p.position for p in expanded]
         if all(isinstance(p, ProjectSeconds) for p in positions):
             want = [p.project_seconds for p in positions]
@@ -11645,8 +12701,10 @@ class CubaseStudio:
             with self.mailbox.session() as session:
                 want = map_musical_positions_to_seconds(session, active_project(session), positions)
         result = self.automation_edit(target, "add_points", channel=channel, parameter_key=parameter_key,
-                                      plugin_id=plugin_id, parameter_id=parameter_id, points=expanded,
-                                      checkpoint=checkpoint)
+                                      plugin_id=plugin_id, parameter_id=parameter_id, points=expanded, step_mode=step_mode,
+                                      replace=replacing, boundary=boundary, position=start if replacing else None,
+                                      end=end if replacing else None,
+                                      expected_revision=expected_revision, checkpoint=checkpoint)
         out = dict(result) if isinstance(result, dict) else {"result": result}
         # Independent read-back of the lane.
         try:
@@ -11680,6 +12738,11 @@ class CubaseStudio:
             "points_read_back": hits, "first": fmt(ticks[0]), "last": fmt(ticks[-1]),
             "group_starts": [fmt(a) for a in anchors[:64]] + (["..."] if len(anchors) > 64 else []),
         }
+        if merged:
+            out["pattern"]["merged_curved_endpoints"] = merged
+        if repeat and limit is not None:
+            out["pattern"]["exclusive_start_limit"] = "repeat.until" if repeat.until is not None else "end"
+            out["pattern"]["last_group"] = "All offsets in a started group are kept, even beyond the start limit."
         if source:
             out["pattern"]["followed"] = source
         if overlaps:
@@ -11761,26 +12824,7 @@ class CubaseStudio:
 
     _OFFSET_MAX_DB = 6.0  # top of the Volume fader and of every send level
 
-    _offset_resume_playback = False
-
-    def _automation_offset(self, target, **kwargs) -> dict:
-        """Run offset_points; if the edit had to stop playback for a stable automation frame, resume it afterwards
-        (also when the edit raised) and say so in the result."""
-        self._offset_resume_playback = False
-        resumed = None
-        try:
-            result = self._automation_offset_inner(target, **kwargs)
-        finally:
-            if self._offset_resume_playback:
-                self._offset_resume_playback = False
-                with self.mailbox.session() as session:
-                    project = active_project(session)
-                    resumed = extended_transport(session, "play", expected_root=project.root, project=project).get("playing") is True
-        if resumed is not None and isinstance(result, dict):
-            result["stopped_to_edit_and_resumed_playback"] = resumed
-        return result
-
-    def _automation_offset_inner(
+    def _automation_offset(
         self,
         target: Literal["channel_volume", "plugin_parameter", "channel_lane"],
         *,
@@ -11796,11 +12840,9 @@ class CubaseStudio:
         expected_revision: str | None,
         checkpoint: Callable[[], None] | None,
     ) -> dict:
-        """Shift and/or scale existing points (new = old * scale + delta), positions and curve shapes kept.
-
-        Units: dB for Volume/send lanes (-inf points stay -inf; top +6 dB), 0..1 for pan and plugin parameters.
-        Out-of-range results are clamped and reported. Channel lanes: one native batch per 32 points; plugin lanes:
-        the same. Several batches are rolled back (old values written back) when a later batch fails."""
+        """Offset an observed lane using the versioned value writer. Never move transport or
+        reverse earlier groups over edits the user may have made between submissions.
+        """
         if delta is None and scale is None:
             raise ValueError("action='offset_points' needs delta and/or scale (new = old * scale + delta).")
         for label, value in (("delta", delta), ("scale", scale)):
@@ -11823,26 +12865,23 @@ class CubaseStudio:
             if target == "channel_lane":
                 if channel is None or parameter_key is None:
                     raise ValueError("target='channel_lane' requires channel and parameter_key.")
-                ch_id = self._resolve_channel_id(session, project, channel)
-                lane, self._offset_resume_playback = self._stable_channel_lane(session, project, ch_id, parameter_key,
-                                                                               gain, checkpoint)
-                if not lane.get("lane_present"):
-                    raise ValueError(f"No {parameter_key} automation lane on this channel yet; add points first.")
+                ch_id = self._resolve_channel_id(session, project, channel, automation=True)
+                preview = self._stable_channel_preview(session, project, ch_id, parameter_key, gain)
+                check_channel_revision(session, project, ch_id, parameter_key, preview["snapshot"], expected_revision)
+                lane = lane_from_preview(ch_id, parameter_key, preview)
                 rows = [(str(p["point_id"]), float(p["context_scalar_time"]),
                          float(p["linear_gain"] if gain else p["native_float_value"])) for p in lane.get("points") or []]
             else:
                 if plugin_id is None or parameter_id is None:
                     raise ValueError("target='plugin_parameter' requires plugin_id and parameter_id.")
-                lane = read_plugin_automation_points(session, project, plugin_id, parameter_id)
-                if expected_revision is not None and lane["revision"] != expected_revision:
-                    raise BridgeError("The plugin automation lane changed. Read it again before offset_points.")
+                lane = read_plugin_automation_points(session, project, plugin_id, parameter_id,
+                                                     expected_revision=expected_revision)
                 rows = [(p["id"], float(p["project_seconds"]), float(p["normalized"])) for p in lane["points"]]
             chosen = [r for r in rows if (lo is None or r[1] >= lo - 1e-9) and (hi is None or r[1] <= hi + 1e-9)
                       and (not point_ids or r[0] in point_ids)]
             if not chosen:
                 raise ValueError("No automation points in the requested range.")
             plan: dict[str, float] = {}
-            old: dict[str, float] = {}
             clamped: list[str] = []
             kept_inf: list[str] = []
             for pid, _, value in chosen:
@@ -11859,109 +12898,56 @@ class CubaseStudio:
                     if not 0.0 <= want <= 1.0:
                         want, _ = min(1.0, max(0.0, want)), clamped.append(pid)
                     new = want
-                plan[pid], old[pid] = new, value
+                plan[pid] = new
             summary = {"points_in_range": len(chosen), "clamped_point_ids": clamped, "clamped_count": len(clamped),
                        "negative_infinity_kept": kept_inf, "formula": f"new = old * {mult:g} + {add:g}",
                        "unit": "db" if gain else "normalized"}
             if not plan:
-                return {"status": "no_change", **summary}
+                return {"status": "no_change", "operation_count": 0, "undo_steps": 0,
+                        **{k: lane[k] for k in ("revision", "frame") if k in lane}, **summary}
             if target == "channel_lane":
-                result = self._offset_channel_batches(session, project, ch_id, parameter_key, plan, old, gain, checkpoint,
-                                                      first_preview=lane.get("_preview"))
+                # Use the exact preview that produced the values. The native conditional write
+                # and each following packet use its predecessor's observed frame.
+                result = set_channel_automation_values(session, project, ch_id, parameter_key, plan,
+                                                       first_preview=preview, checkpoint=checkpoint)
             else:
-                result = self._offset_plugin_batches(session, project, plugin_id, parameter_id, plan, old,
-                                                       checkpoint, expected_revision=lane["revision"])
+                result = set_plugin_automation_values(session, project, plugin_id, parameter_id, plan,
+                                                      expected_revision=lane["revision"], checkpoint=checkpoint)
             result.update(summary)
+            if result.get("status") in ("applied", "no_change"):
+                enable = result["status"] == "applied"
+                try:
+                    if target == "plugin_parameter":
+                        rw = self._plugin_automation_rw(session, project, plugin_id, enable_read=enable, checkpoint=checkpoint)
+                    else:
+                        rw = self._channel_automation_rw(session, project, ch_id, enable_read=enable, checkpoint=checkpoint)
+                        refresh_channel_frame(session, project, ch_id, parameter_key, result)
+                    result["automation_read_write"] = rw
+                except (BridgeError, ValueError) as exc:
+                    result["automation_read_write"] = {"error": str(exc), "confirmed": False}
+                    result["automatic_retry_allowed"] = False
+                    if getattr(exc, "outcome", None) == "unknown":
+                        result["result_unknown"] = True
+            if result["status"] == "incomplete" and result.get("operation_count"):
+                result["rolled_back"] = False
             return result
 
     @staticmethod
-    def _stable_channel_lane(session, project, ch_id: str, key: str, gain: bool, checkpoint) -> tuple[dict, bool]:
-        """Read a channel lane with its complete point frame. Blind r27: during playback Cubase may not give a stable
-        frame (two captures differ); the inspect rows then lack linear_gain (KeyError). Retry briefly; if playback keeps
-        it unstable, stop, read, and let the caller resume playback after the edit. Returns (lane, resume_playback)."""
-        def complete(lane: dict) -> bool:
-            pts = lane.get("points") or []
-            return not lane.get("lane_present") or all(("linear_gain" in p) if gain else ("native_float_value" in p)
-                                                       for p in pts)
-        # Performance: one preview answers it when the lane exists with a stable frame; its tokens are reused by the
-        # first edit batch (lane['_preview']), so the edit does not preview the same lane again.
-        prev = preview_channel_lane(session, project, ch_id, key)
-        if prev is not None:
-            lane = lane_from_preview(ch_id, key, prev)
-            if complete(lane):
-                return {**lane, "_preview": prev}, False
-        for attempt in range(4):
-            lane = read_channel_automation_lane(session, project, ch_id, key, include_preview=True)
-            if complete(lane):
-                return lane, False
-            time.sleep(0.15)
-        try:
-            playing = bool(read_native_transport(session).get("playing"))
-        except (BridgeError, KeyError, TypeError):
-            playing = False
-        if playing:
-            extended_transport(session, "stop", checkpoint=checkpoint, expected_root=project.root, project=project)
-            lane = read_channel_automation_lane(session, project, ch_id, key, include_preview=True)
-            if complete(lane):
-                return lane, True
-            extended_transport(session, "play", checkpoint=checkpoint, expected_root=project.root, project=project)
-        raise BridgeError(f"Nothing was written: Cubase did not return a stable {key} automation frame for this channel "
-                          "(read it again with automation_read, then retry).")
-
-    @staticmethod
-    def _offset_channel_batches(session: MailboxSession, project: Project, ch_id: str, key: ChannelAutoKey,
-                                plan: dict[str, float], old: dict[str, float], gain: bool,
-                                checkpoint: Callable[[], None] | None, first_preview: dict | None = None) -> dict:
-        def ops(values: dict[str, float], ids: Sequence[str]) -> list[ChannelAutoPointOp]:
-            return [ChannelAutoPointOp(action="set_value", point_id=pid,
-                                       **({"linear_gain": values[pid]} if gain else {"normalized": values[pid]}))
-                    for pid in ids]
-
-        done: list[tuple[str, ...]] = []
-        steps: list[dict] = []
-        for batch in batched(list(plan), 32):
-            res = mutate_channel_automation_points(session, project, ch_id, key, ops(plan, batch), checkpoint=checkpoint,
-                                                   **({"first_preview": first_preview} if first_preview else {}))
-            first_preview = None
-            steps.append({k: res.get(k) for k in ("status", "request_id", "error")})
-            if res.get("status") != "applied":
-                rolled = [mutate_channel_automation_points(session, project, ch_id, key, ops(old, b), checkpoint=checkpoint)
-                          for b in reversed(done)]
-                return {"status": "incomplete", "error": res.get("error") or "Cubase did not verify the new point values.",
-                        "batches": steps, "rolled_back": all(r.get("status") == "applied" for r in rolled),
-                        "rollback_request_ids": [r.get("request_id") for r in rolled]}
-            done.append(batch)
-        return {"status": "applied", "changed_point_ids": list(plan), "batches": steps, "undo_steps": len(done)}
-
-    @staticmethod
-    def _offset_plugin_batches(session: MailboxSession, project: Project, plugin_id: str, parameter_id: int,
-                               plan: dict[str, float], old: dict[str, float],
-                               checkpoint: Callable[[], None] | None, *, expected_revision: str | None = None) -> dict:
-        res = set_plugin_automation_values(session, project, plugin_id, parameter_id, plan, checkpoint=checkpoint,
-                                           expected_revision=expected_revision)
-        applied = [b for b in res.get("batches", []) if b.get("status") == "applied"]
-        out = {"status": res["status"], "changed_point_ids": res.get("changed_point_ids", []),
-               "batches": [{k: b.get(k) for k in ("status", "request_id", "error")} for b in res.get("batches", [])],
-               "undo_steps": res.get("undo_steps", len(applied)), "points": res.get("points"), "revision": res.get("revision")}
-        if res["status"] != "applied" and res["status"] != "no_change":
-            out["error"] = res.get("error")
-            for field in ("failed_batch_outcome", "not_attempted_point_ids", "unconfirmed_point_ids", "result_unknown"):
-                if field in res:
-                    out[field] = res[field]
-            if applied:
-                # Preserve the legacy offset rollback only if the exact last confirmed
-                # revision is still current. Never overwrite manual or uncertain edits.
-                revision = applied[-1].get("revision")
-                out["rolled_back"] = False
-                if revision and res.get("failed_batch_outcome") == "not_submitted" and not res.get("result_unknown"):
-                    undo = {pid: old[pid] for pid in res.get("changed_point_ids", [])}
-                    try:
-                        back = set_plugin_automation_values(session, project, plugin_id, parameter_id, undo,
-                                                            expected_revision=revision, checkpoint=checkpoint)
-                        out["rolled_back"] = back["status"] == "applied"
-                    except (BridgeError, ValueError) as exc:
-                        out["rollback_error"] = str(exc)
-        return out
+    def _stable_channel_preview(session, project, ch_id: str, key: str, gain: bool) -> dict:
+        """Only a native preview can bind the computed values to a frame. Retry reads, never transport."""
+        for attempt in range(5):
+            if attempt:
+                time.sleep(0.15)
+            with _batch_scope.fresh_reads():
+                prev = preview_channel_lane(session, project, ch_id, key)
+            if prev is not None and all(("linear_gain" if gain else "native_float_value") in row
+                                        for row in prev["snapshot"]["points"]):
+                return prev
+            if not attempt and prev is None:
+                info = read_channel_automation_lane(session, project, ch_id, key, include_preview=False)
+                if not info.get("lane_present"):
+                    raise ValueError(f"No {key} automation lane on this channel yet; add points first.")
+        raise BridgeError(f"Cubase did not return a stable {key} automation frame. Playback was left unchanged.")
 
     def _automation_edit(
         self,
@@ -11981,6 +12967,7 @@ class CubaseStudio:
         linear_gain: float | None = None,
         curve_shape: ChannelAutoCurveShape | None = None,
         bezier_xyw: tuple[float, float, float] | None = None,
+        step_mode="persistent",
         expected_revision: str | None = None,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
@@ -11994,14 +12981,46 @@ class CubaseStudio:
             target, parameter_key = "channel_lane", "volume"
         with self.mailbox.session() as session:
             project = active_project(session)
+            if action == "ensure_lane" and expected_revision is not None:
+                # An expected token can only identify an existing lane. Do not recreate a removed one.
+                if target == "plugin_parameter" and plugin_id is not None and parameter_id is not None:
+                    current = read_plugin_automation_points(session, project, plugin_id, parameter_id,
+                                                            expected_revision=expected_revision)
+                    return {"status": "already_present", "point_count": len(current["points"]),
+                            **{k: current[k] for k in ("plugin_id", "parameter_id", "revision", "lane_id", "editable")}}
+                if target in ("channel_lane", "channel_volume") and channel is not None:
+                    ch_id = self._resolve_channel_id(session, project, channel, automation=True)
+                    key = "volume" if target == "channel_volume" else parameter_key
+                    if key == "volume" and len(expected_revision) == 64:
+                        current = read_automation_points(session, project, ch_id)
+                        if current["revision"] != expected_revision:
+                            raise AutomationRevisionChanged(current["revision"])
+                    elif key:
+                        prev = preview_channel_lane(session, project, ch_id, key)
+                        if not prev:
+                            raise AutomationRevisionChanged(None)
+                        check_channel_revision(session, project, ch_id, key, prev["snapshot"], expected_revision)
+                        current = lane_from_preview(ch_id, key, prev)
+                    else:
+                        raise ValueError("Specify parameter_key for channel_lane.")
+                    return {"status": "already_present", "parameter_key": key, "channel_id": ch_id,
+                            **{k: current[k] for k in ("frame", "revision", "lane_id") if k in current}}
+            # The classic Volume writer carries owner and time context, but no point-frame CAS.
+            # Use P0 for versioned edits when available. Older bridges retain the classic path.
+            if (target == "channel_volume" and expected_revision is not None and action != "ensure_lane"
+                    and supports_channel_automation_points(project)):
+                target, parameter_key = "channel_lane", "volume"
 
             if target == "channel_lane":
                 if channel is None or parameter_key is None:
                     raise ValueError("target='channel_lane' requires channel and parameter_key (volume, pan, mute, send0_level..send7_level).")
-                ch_id = self._resolve_channel_id(session, project, channel)
+                ch_id = self._resolve_channel_id(session, project, channel, automation=True)
                 if action == "set_curve":
                     if not point_id or curve_shape is None:
                         raise ValueError("action='set_curve' requires point_id and curve_shape ('step'|'hold'|'linear'|'ramp'|'bezier').")
+                    if step_mode == "persistent" and curve_shape in ("step", "hold") and parameter_key != "mute":
+                        validate_channel_automation_curve(curve_shape, bezier_xyw)
+                        return _channel_hold(session, project, ch_id, parameter_key, point_id, expected_revision, checkpoint)
                     return edit_channel_automation_curve(
                         session,
                         project,
@@ -12010,7 +13029,7 @@ class CubaseStudio:
                         point_id,
                         curve_shape,
                         bezier_xyw=bezier_xyw,
-                        checkpoint=checkpoint,
+                        expected_revision=expected_revision, checkpoint=checkpoint,
                     )
                 if action == "ensure_lane":
                     self._refuse_sampler_lane_creation(session, project, ch_id, parameter_key)
@@ -12045,6 +13064,8 @@ class CubaseStudio:
                     parsed_pos_list = [_automation_write_position(pt.position) for pt in points]
                     grid = (ScoreGrid.from_native(project_reads(session, project, "inspect_time_grid")[0])
                             if any(isinstance(p, Position) for p in parsed_pos_list) else None)
+                    from .core import inline_curves
+                    inline = inline_curves.supported(project)
                     want_curves: list[tuple[AgentAutomationPointInput, float]] = []
                     ticks_used: list[int | None] | None = None
                     if not any(pt.curve_shape is not None for pt in points):
@@ -12073,8 +13094,11 @@ class CubaseStudio:
                         ops = [
                             ChannelAutoPointOp(action="add", seconds=sec,
                                                normalized=value if stock_value else None,
-                                               linear_gain=None if stock_value else value)
-                            for sec, value in zip(secs, values, strict=True)
+                                               linear_gain=None if stock_value else value,
+                                               inline_curve=inline_curves.suffix(pt.curve_shape, pt.bezier_xyw)
+                                               if inline and not (pt.curve_shape in ("step", "hold")
+                                                    and step_mode == "persistent" and parameter_key != "mute") else "")
+                            for sec, value, pt in zip(secs, values, points, strict=True)
                         ]
                     # Performance: one preview proves an existing lane and its tokens serve the edit (no inspect, no
                     # second preview); only when it does not, the inspect decides whether the lane is missing.
@@ -12083,6 +13107,8 @@ class CubaseStudio:
                                  read_channel_automation_lane(session, project, ch_id, parameter_key, include_preview=False))
                     lane_auto_created = False
                     if not lane_info["lane_present"]:
+                        if expected_revision is not None:
+                            raise AutomationRevisionChanged(None)
                         # Blind r27 rule 'do what was meant': a missing Pan/Mute lane is created like a volume lane.
                         if stock_value and not supports_channel_automation_lane_create(project):
                             raise ValueError("Pan/Mute automation requires an existing lane; use ensure_lane first.")
@@ -12098,16 +13124,47 @@ class CubaseStudio:
                         if ensured.get("status") not in ("created", "already_present"):
                             return ensured
                         lane_auto_created = ensured["status"] == "created"
+                    emulation = None
+                    starts = [sec for pt, sec in want_curves if pt.curve_shape in ("step", "hold")]
+                    if starts and step_mode == "persistent" and parameter_key != "mute":
+                        preview = preview or preview_channel_lane(session, project, ch_id, parameter_key)
+                        if not preview:
+                            raise BridgeError("Cannot locate existing points for this hold. Use step_mode='native'.")
+                        snap = preview["snapshot"]
+                        check_channel_revision(session, project, ch_id, parameter_key, snap, expected_revision)
+                        # Pin the exact frame. Never retry this plan against a changed neighbour.
+                        expected_revision = snap["frame"]
+                        holds, emulation = _step_support(session, project, secs, starts,
+                                                        [p["context_scalar_time"] for p in snap["points"]])
+                        want_curves = [(p, sec) for p, sec in want_curves if p.curve_shape not in ("step", "hold")]
+                        expanded_ops = []
+                        for op in ops:
+                            expanded_ops.append(op)
+                            if op.seconds in holds:
+                                expanded_ops.append(ChannelAutoPointOp(action="add", seconds=holds[op.seconds],
+                                                                       normalized=op.normalized, linear_gain=op.linear_gain))
+                        ops = expanded_ops
+                    point_frame = {}
                     res = mutate_channel_automation_points(
                         session, project, ch_id, parameter_key, ops,
-                        capture_additions=bool(want_curves), checkpoint=checkpoint,
+                        observed_frame=point_frame, capture_additions=bool(want_curves), checkpoint=checkpoint, expected_revision=expected_revision,
                         **({"first_preview": preview} if preview else {}),
                     )
+                    _step_receipt(res, emulation)
                     if lane_auto_created:
                         res["lane_auto_created"] = True
+                        if ensured.get("recording_note"):
+                            res["lane_creation"] = {k: ensured.get(k) for k in
+                                                    ("request_id", "status", "recording_note", "undo_steps")}
 
                     added = res.pop("added_points", {})
                     proven = res.pop("addition_provenance", False)
+                    if emulation and want_curves:
+                        # A requested linear end that is already linear needs no second shape edit.
+                        actual_linear = {p.get("context_scalar_time") for p in res.get("points", [])
+                                         if p.get("point_id") in added and p.get("curve_shape") == "linear"}
+                        want_curves = [(p, sec) for p, sec in want_curves
+                                       if p.curve_shape not in ("linear", "ramp") or sec not in actual_linear]
                     if want_curves and res.get("status") != "incomplete":
                         from .adapters.automation_ops import bind_added_curves
                         try:
@@ -12131,64 +13188,76 @@ class CubaseStudio:
                                     "exact_requested_seconds": False})
                             shape_plan.append((pt, pid))
 
-                        frame = res.get("frame")
-                        curves_applied: list[dict] = []
-                        res["curves_applied"] = curves_applied
-                        observed_frame = {}
-                        for pt, pid in shape_plan:
-                            # Never reuse an earlier receipt when this operation omits its observed frame.
-                            observed_frame.clear()
-                            if not isinstance(frame, str) or not frame:
-                                res.update(status="incomplete", error="The new automation lane frame could not be verified.")
-                                break
-                            assert pt.curve_shape is not None
-                            try:
-                                cres = edit_channel_automation_curve(
-                                    session,
-                                    project,
-                                    ch_id,
-                                    parameter_key,
-                                    pid,
-                                    pt.curve_shape,
-                                    bezier_xyw=pt.bezier_xyw,
-                                    expected_frame=frame,
-                                    observed_frame=observed_frame,
-                                    checkpoint=checkpoint,
-                                )
-                            except BridgeError as exc:
-                                res.update(status="incomplete", error=str(exc))
-                                break
-                            curves_applied.append(cres)
-                            if cres.get("status") not in ("applied", "no_change"):
-                                res["status"] = "incomplete"
-                                res["error"] = cres.get("error") or f"Added points, but curve shape failed on point {pid}."
-                                break
-                            frame = cres.get("frame")
-                        # The point insertion frame predates every shape operation. Reuse the
-                        # last independently captured native rows, including linear no-ops.
-                        res["curve_frame_confirmed"] = False
-                        if (res.get("status") == "applied" and observed_frame and frame
-                                and observed_frame.get("frame") == frame):
-                            from .adapters.automation_ops import final_channel_curve_rows
-                            refreshed = final_channel_curve_rows(res.get("points", []), observed_frame["points"])
-                            if refreshed is not None:
-                                res.update(frame=frame, points=refreshed, curve_frame_confirmed=True)
-                            else:
-                                res.update(status="incomplete", error="The final curve frame changed point identity or values.")
-                        if not res["curve_frame_confirmed"]:
-                            # A legacy receipt can still verify an individual setter without a new full lane.
-                            res["points_scope"] = "before_curve_edits"
+                        if inline:
+                            actual = {p.get("point_id", p.get("id")): p for p in res.get("points", [])}
+                            inline_curves.annotate(res, [(p.curve_shape, p.bezier_xyw, pid) for p, pid in shape_plan], actual)
+                        else:
+                            frame = res.get("frame")
+                            curves_applied: list[dict] = []
+                            res["curves_applied"] = curves_applied
+                            observed_frame = point_frame
+                            for pt, pid in shape_plan:
+                                prior_frame = dict(observed_frame)
+                                # Never reuse an earlier receipt when this operation omits its observed frame.
+                                observed_frame.clear()
+                                if not isinstance(frame, str) or not frame:
+                                    res.update(status="incomplete", error="The new automation lane frame could not be verified.")
+                                    break
+                                assert pt.curve_shape is not None
+                                try:
+                                    cres = edit_channel_automation_curve(
+                                        session,
+                                        project,
+                                        ch_id,
+                                        parameter_key,
+                                        pid,
+                                        pt.curve_shape,
+                                        bezier_xyw=pt.bezier_xyw,
+                                        expected_frame=frame,
+                                        observed_frame=observed_frame, prior_frame=prior_frame,
+                                        checkpoint=checkpoint,
+                                    )
+                                except BridgeError as exc:
+                                    res.update(status="incomplete", error=str(exc))
+                                    break
+                                curves_applied.append(cres)
+                                if cres.get("status") not in ("applied", "no_change"):
+                                    res["status"] = "incomplete"
+                                    res["error"] = cres.get("error") or f"Added points, but curve shape failed on point {pid}."
+                                    break
+                                frame = cres.get("frame")
+                            # The point insertion frame predates every shape operation. Reuse the
+                            # last independently captured native rows, including linear no-ops.
+                            res["curve_frame_confirmed"] = False
+                            if (res.get("status") == "applied" and observed_frame and frame
+                                    and observed_frame.get("frame") == frame):
+                                from .adapters.automation_ops import final_channel_curve_rows
+                                refreshed = final_channel_curve_rows(res.get("points", []), observed_frame["points"])
+                                if refreshed is not None:
+                                    res.update(frame=frame, points=refreshed, curve_frame_confirmed=True)
+                                    if curves_applied[-1].get("revision"):
+                                        res["revision"] = curves_applied[-1]["revision"]
+                                    else:
+                                        res.pop("revision", None)
+                                else:
+                                    res.update(status="incomplete", error="The final curve frame changed point identity or values.")
+                            if not res["curve_frame_confirmed"]:
+                                # A legacy receipt can still verify an individual setter without a new full lane.
+                                res["points_scope"] = "before_curve_edits"
+                                res.pop("revision", None)
                     # Performance: report (and switch on) the track's automation Read in this same session instead
                     # of a second session that re-reads status, project and mixer (automation_edit skips it then).
                     res["automation_read_write"] = self._channel_automation_rw(
                         session, project, ch_id, enable_read=res.get("status") == "applied", checkpoint=checkpoint)
+                    refresh_channel_frame(session, project, ch_id, parameter_key, res)
                     from .core.automation_receipt import annotate_positions
                     return annotate_positions(res, grid)
                 if action == "delete_points":
                     if not point_ids:
                         raise ValueError("action='delete_points' requires point_ids.")
                     ops = [ChannelAutoPointOp(action="delete", point_id=pid) for pid in point_ids]
-                    return mutate_channel_automation_points(session, project, ch_id, parameter_key, ops, checkpoint=checkpoint)
+                    return mutate_channel_automation_points(session, project, ch_id, parameter_key, ops,
+                                                            expected_revision=expected_revision, checkpoint=checkpoint)
                 if action == "edit_point":
                     if not point_id:
                         raise ValueError("action='edit_point' requires point_id.")
@@ -12226,13 +13295,14 @@ class CubaseStudio:
                         op = ChannelAutoPointOp(action="set_value", point_id=point_id, **value_args)
                     else:
                         raise ValueError("action='edit_point' requires position and/or a lane value.")
-                    return mutate_channel_automation_points(session, project, ch_id, parameter_key, [op], checkpoint=checkpoint)
+                    return mutate_channel_automation_points(session, project, ch_id, parameter_key, [op],
+                                                            expected_revision=expected_revision, checkpoint=checkpoint)
                 raise ValueError(f"Unsupported automation action: {action!r}.")
 
             if target == "channel_volume":
                 if channel is None:
                     raise ValueError("target='channel_volume' requires channel (ID, track ID, or name).")
-                ch_id = self._resolve_channel_id(session, project, channel)
+                ch_id = self._resolve_channel_id(session, project, channel, automation=True)
                 if action == "ensure_lane":
                     # Blind d2-b31: the Volume-only lane op takes Audio channels only (exact_live_Audio_owner_required_
                     # no_name_join on an Instrument/Group/FX channel). The general channel lane op covers every kind.
@@ -12246,15 +13316,17 @@ class CubaseStudio:
                     for pt in points:
                         gain = self._resolve_volume_gain(pt.db, pt.linear_gain)
                         inserts.append(VolumePointInsert(position=_automation_write_position(pt.position), linear_gain=gain))
-                    return dict(add_volume_automation_points(session, project, ch_id, inserts, checkpoint=checkpoint))
+                    return dict(add_volume_automation_points(session, project, ch_id, inserts,
+                                                             expected_revision=expected_revision, checkpoint=checkpoint))
                 if action == "delete_points":
                     if not point_ids:
                         raise ValueError("action='delete_points' requires point_ids.")
-                    return dict(delete_volume_automation_points(session, project, ch_id, point_ids, checkpoint=checkpoint))
+                    return dict(delete_volume_automation_points(session, project, ch_id, point_ids,
+                                                             expected_revision=expected_revision, checkpoint=checkpoint))
                 if action == "edit_point":
                     if not point_id:
                         raise ValueError("action='edit_point' requires point_id.")
-                    rev = expected_revision or read_automation_points(session, project, ch_id)["revision"]
+                    rev = expected_revision if expected_revision is not None else read_automation_points(session, project, ch_id)["revision"]
                     parsed_pos = _automation_write_position(position) if position is not None else None
                     gain = self._resolve_volume_gain(db, linear_gain) if (db is not None or linear_gain is not None) else None
                     grid = (
@@ -12272,7 +13344,7 @@ class CubaseStudio:
                 result = self._plugin_automation_edit(
                     session, project, action, plugin_id, parameter_id, points=points, point_id=point_id,
                     point_ids=point_ids, position=position, normalized=normalized, curve_shape=curve_shape,
-                    bezier_xyw=bezier_xyw, expected_revision=expected_revision, checkpoint=checkpoint)
+                    bezier_xyw=bezier_xyw, expected_revision=expected_revision, checkpoint=checkpoint, step_mode=step_mode)
             except (PreWriteRefusal, BridgeError) as exc:
                 better = self._plugin_lane_error(session, project, plugin_id, parameter_id, exc)
                 if better is exc:
@@ -12298,17 +13370,17 @@ class CubaseStudio:
         plugin_id: str, parameter_id: int, *, points: list[AgentAutomationPointInput] | None, point_id: str | None,
         point_ids: list[str] | None, position: AutomationPositionSpec | None, normalized: float | None,
         curve_shape: ChannelAutoCurveShape | None, bezier_xyw: tuple[float, float, float] | None,
-        expected_revision: str | None, checkpoint: Callable[[], None] | None,
+        expected_revision: str | None, checkpoint: Callable[[], None] | None, step_mode="persistent",
     ) -> dict:
         """One plugin-parameter automation action through core.automation (same engines for Insert and Instrument)."""
-        # Measured live on deploy 18: a 'step'/'hold' shape on a plugin lane reads back but is neither played (the
-        # segment ramps linearly) nor saved (it reopens as 'linear'). Refuse it before any write.
-        if action == "set_curve" and curve_shape in ("step", "hold"):
+        if action == "set_curve" and step_mode == "persistent" and curve_shape in ("step", "hold"):
             # Deploy 33: plugin lanes do not keep a 'step'/'hold' shape (measured deploy 18: played and saved as a ramp),
             # so do what was meant - hold this point's value until just before the next point - with a paired point.
             if not point_id:
                 raise ValueError("action='set_curve' requires point_id and curve_shape.")
-            lane = read_plugin_automation_points(session, project, plugin_id, parameter_id)
+            validate_channel_automation_curve(curve_shape, bezier_xyw)
+            lane = read_plugin_automation_points(session, project, plugin_id, parameter_id,
+                                                 expected_revision=expected_revision)
             pts = sorted((pt for pt in lane["points"] if type(pt.get("project_seconds")) in (int, float)),
                          key=lambda pt: pt["project_seconds"])
             idx = next((i for i, pt in enumerate(pts) if pt.get("id") == point_id), None)
@@ -12318,23 +13390,24 @@ class CubaseStudio:
                 return {"status": "no_change", "plugin_id": plugin_id, "parameter_id": parameter_id, "point_id": point_id,
                         "note": "This is the last point: its value already holds to the end, so a step changes nothing."}
             here, nxt = pts[idx], pts[idx + 1]
-            _, tempo = read_grid_and_tempo(session, project)
-            if tempo is None:
-                raise BridgeError("Cubase did not report a tempo map, so the hold point cannot be placed.")
-            t_here = tempo.seconds_to_tick(float(here["project_seconds"]))
-            t_next = tempo.seconds_to_tick(float(nxt["project_seconds"]))
-            hold = round(max(t_here + 1, t_next - 10))
-            if hold >= t_next:
-                return {"status": "no_change", "plugin_id": plugin_id, "parameter_id": parameter_id, "point_id": point_id,
-                        "note": "The next point is less than a tick away: the change is already a jump."}
+            if lane.get("steps"):
+                return {"status": "no_change", "point_id": point_id, "revision": lane["revision"],
+                        "note": "Discrete lane. Use step_mode='native' to request the native shape."}
+            if here.get("curve_shape") not in ("linear", "step") or here.get("stored_value_out_of_range") is not None:
+                raise ValueError("Cannot reproduce the stored value or curve in one edit. Use step_mode='native'.")
+            if here["normalized"] == nxt["normalized"]:
+                return {"status": "no_change", "point_id": point_id, "revision": lane["revision"],
+                        "note": "The next point has the same value. No support point needed."}
+            sec = here["project_seconds"]
+            holds, note = _step_support(session, project, [], [sec], [p["project_seconds"] for p in pts])
+            if not holds:
+                return _step_receipt({"status": "no_change", "point_id": point_id, "revision": lane["revision"]}, note)
+            note.update(requested=curve_shape, point_id=point_id, hold_point_tick=note["segments"][0]["hold_point_tick"])
             out = dict(add_plugin_automation_points(
                 session, project, plugin_id, parameter_id, lane["revision"],
-                [PluginAutomationPointInsert(position=ProjectTick(project_tick=hold), normalized=float(here["normalized"]))],
-                checkpoint=checkpoint))
-            out["shape_emulation"] = {"requested": curve_shape, "point_id": point_id, "hold_point_tick": hold,
-                                      "note": ("Plugin lanes keep no step shape, so a point with this point's value was "
-                                               "added 10 ticks before the next point: the value holds, then jumps.")}
-            return out
+                [PluginAutomationPointInsert(position=ProjectSeconds(project_seconds=holds[sec]),
+                                             normalized=float(here["normalized"]))], checkpoint=checkpoint))
+            return _step_receipt(out, note)
         if action == "set_curve":
             if not point_id or curve_shape is None:
                 raise ValueError("action='set_curve' requires point_id and curve_shape.")
@@ -12369,27 +13442,16 @@ class CubaseStudio:
                     )
                 )
             emulation = None
-            if any(pt.curve_shape in ("step", "hold") for pt in inserts_p):
-                # Constraint audit (user feedback after r29): plugin lanes do not keep step/hold (measured deploy 18),
-                # so do what the model meant - a jump - with a hold point just before the next point, and say so.
-                grid = tempo = None
-                if any(isinstance(pt.position, ProjectSeconds) for pt in inserts_p):
-                    grid, tempo = read_grid_and_tempo(session, project)
-                elif any(isinstance(pt.position, Position) for pt in inserts_p):
-                    grid = ScoreGrid.from_native(project_reads(session, project, "inspect_time_grid")[0])
-                axis = TimeAxis(grid, tempo)
-                rows = [(_automation_tick(pt.position, axis), pt.normalized, pt.curve_shape, pt.bezier_xyw, pt.position)
-                        for pt in inserts_p]
-                rows, emulation = _emulate_plugin_steps(rows)
-                inserts_p = [PluginAutomationPointInsert(position=source[0] if source else ProjectTick(project_tick=t),
-                                                         normalized=v, curve_shape=shape, bezier_xyw=bez)
-                             for t, v, shape, bez, *source in rows]
+            plan_steps = step_mode == "persistent" and any(pt.curve_shape in ("step", "hold") for pt in inserts_p)
             lane_created = None
-            if expected_revision:
+            if expected_revision is not None:
                 rev = expected_revision
+                if plan_steps:
+                    source_lane = read_plugin_automation_points(session, project, plugin_id, parameter_id, expected_revision=rev)
             else:
                 try:
-                    rev = read_plugin_automation_points(session, project, plugin_id, parameter_id)["revision"]
+                    source_lane = read_plugin_automation_points(session, project, plugin_id, parameter_id)
+                    rev = source_lane["revision"]
                 except (PreWriteRefusal, BridgeError) as exc:
                     if "range_not_observed" in str(exc):
                         raise BridgeError(_STEPPED_POINTS_TEXT) from exc
@@ -12428,11 +13490,34 @@ class CubaseStudio:
                         return {**lane_created, "error": "Nothing was added: creating the missing automation lane "
                                 f"failed ({err})."}
                     try:
-                        rev = read_plugin_automation_points(session, project, plugin_id, parameter_id)["revision"]
+                        source_lane = read_plugin_automation_points(session, project, plugin_id, parameter_id)
+                        rev = source_lane["revision"]
                     except BridgeError as exc:
                         if "range_not_observed" not in str(exc):
                             raise
                         return self._lane_only(lane_created, "No points were added. " + _STEPPED_POINTS_TEXT)
+            if plan_steps:
+                rev = source_lane["revision"]
+                starts = []
+                if source_lane.get("steps"):
+                    emulation = {"mode": "discrete", "note": "Native switch/choice values, no synthetic hold points."}
+                    holds = {}
+                    times = [None] * len(inserts_p)
+                else:
+                    times = map_musical_positions_to_seconds(session, project, [p.position for p in inserts_p])
+                    starts = [sec for p, sec in zip(inserts_p, times, strict=True) if p.curve_shape in ("step", "hold")]
+                    holds, emulation = _step_support(session, project, times, starts,
+                                                    [row["project_seconds"] for row in source_lane["points"]])
+                expanded = []
+                for p, sec in zip(inserts_p, times, strict=True):
+                    if p.curve_shape not in ("step", "hold"):
+                        expanded.append(p)
+                        continue
+                    expanded.append(PluginAutomationPointInsert(position=p.position, normalized=p.normalized))
+                    if sec in holds:
+                        expanded.append(PluginAutomationPointInsert(
+                            position=ProjectSeconds(project_seconds=holds[sec]), normalized=p.normalized))
+                inserts_p = expanded
             out = dict(
                 add_plugin_automation_points(session, project, plugin_id, parameter_id, rev, inserts_p, checkpoint=checkpoint)
             )
@@ -12441,15 +13526,15 @@ class CubaseStudio:
             out.update(plugin_add_summary(out, len(inserts_p)))
             if by_option:
                 out["resolved_options"] = by_option
-            if emulation:
-                out["shape_emulation"] = emulation
+            _step_receipt(out, emulation)
             if lane_created:
-                out["lane_created"] = {k: lane_created[k] for k in ("status", "request_id", "lane_id") if k in lane_created}
+                out["lane_created"] = {k: lane_created[k] for k in
+                                       ("status", "request_id", "lane_id", "recording_note", "undo_steps") if k in lane_created}
             return out
         if action == "edit_point":
             if not point_id:
                 raise ValueError("action='edit_point' requires point_id.")
-            rev = expected_revision or read_plugin_automation_points(session, project, plugin_id, parameter_id)["revision"]
+            rev = expected_revision if expected_revision is not None else read_plugin_automation_points(session, project, plugin_id, parameter_id)["revision"]
             parsed_pos = _automation_write_position(position) if position is not None else None
             grid = (
                 ScoreGrid.from_native(project_reads(session, project, "inspect_time_grid")[0])
@@ -12609,7 +13694,7 @@ class CubaseStudio:
 
         Deploy 28 (blind r36c): Cubase's headless import never converts (it refuses the convert flags and any rate but
         the project's, before writing). A file in another rate or encoding is converted here into the project's Audio
-        folder (24-bit PCM, project rate) and that copy is imported; the result says so. No track -> a new Audio track
+        folder (project rate, retaining wide samples on capable bridges) and that copy is imported; the result says so. No track -> a new Audio track
         named after the file is created (and removed again on a confirmed pre-import refusal)."""
         if media_id is None and source_path is None:
             raise ValueError("Provide either media_id (from media_search) or source_path (absolute local .wav path).")
@@ -12666,7 +13751,7 @@ class CubaseStudio:
             res, reason = {"status": "incomplete", "error": str(exc)}, "encoding"
         if res.get("status") == "imported":
             if asked_to_convert:
-                res["conversion"] = "not needed: the file already has the project's sample rate and a 16/24-bit PCM encoding"
+                res["conversion"] = "not needed: native import accepted the sample rate and encoding"
             return res
         err = str(res.get("error") or "")
         if reason is None and "sample_rate_differs" in err and self._wav_refused_before_attach(res):
@@ -12686,17 +13771,23 @@ class CubaseStudio:
             src_rate = read_wav_header(source_path)["sample_rate"]
         except (OSError, WavFormatError) as exc:
             return {**first, "error": f"{first.get('error')} It cannot be converted either: {exc}."}
-        pool = self._project_audio_folder_rate()
-        if reason == "encoding":
+        reported_rate = first.get("project_sample_rate")
+        if type(reported_rate) is not int or reported_rate <= 0:
+            reported_rate = None
+        pool = reported_rate or self._project_audio_folder_rate()
+        if reported_rate:
+            rates = [reported_rate]
+        elif reason == "encoding":
             rates = [pool or src_rate] + [r for r in (48000, 44100, 96000, 88200) if r not in (pool or src_rate,)]
         else:
             rates = [r for r in ([pool] if pool else []) + [48000, 44100, 96000, 88200] if r and r != src_rate]
         trials: list[dict] = []
         for rate in list(dict.fromkeys(rates)):
             try:
-                conv = convert_wav(source_path, folder / "Audio", rate=rate)
+                conv = convert_wav(source_path, folder / "Audio", rate=rate, wide=first.get("wav_import_wide") is True)
             except (OSError, WavFormatError, ImportError, ValueError) as exc:
-                return {**first, "error": f"{first.get('error')} Converting it failed: {exc}. Nothing was imported."}
+                return {**first, "conversion_trials": trials,
+                        "error": f"{first.get('error')} Converting it failed: {exc}. Nothing was imported."}
             try:
                 res = once(conv["file"], False)
             except (ValueError, BridgeError, ModalDialogUp) as exc:
@@ -12704,20 +13795,26 @@ class CubaseStudio:
                        "request_id": getattr(exc, "request_id", None), "pending_batch": getattr(exc, "pending_batch", None)}
             if res.get("status") == "imported":
                 res["converted"] = {"reason": "the file's sample rate differs from the project's" if reason == "sample_rate"
-                                    else "Cubase imports only 16/24-bit PCM WAVs", **conv,
+                                    else "the source encoding requires conversion on this bridge", **conv,
                                     "source_file_unchanged": True, "rates_tried": [t["rate"] for t in trials] + [rate]}
                 res["note"] = (f"Imported a converted copy ({conv['from']['sample_rate']} Hz {conv['from']['bits']}-bit "
-                               f"{conv['from']['format']} -> {rate} Hz 24-bit PCM) saved in the project's Audio folder.")
+                               f"{conv['from']['format']} -> {rate} Hz {conv['to']['bits']}-bit "
+                               f"{conv['to']['format']}) saved in the project's Audio folder.")
+                if trials:
+                    res["conversion_trials"] = trials
+                if conv["clipped"]:
+                    res["note"] += " Converted PCM clipped above full scale. The source is unchanged."
                 return res
             refused = "sample_rate_differs" in str(res.get("error"))
-            trials.append({"rate": rate, "error": res.get("error")})
+            # A completed copy lives in the user's Audio folder and may now be in use or replaced.
+            # Never delete by path, even after a definite pre-attach refusal.
+            trials.append({"rate": rate, "error": res.get("error"), "preserved_file": conv["file"]})
             if not self._wav_refused_before_attach(res):
                 return {**res, "status": "incomplete", "converted": conv, "conversion_trials": trials,
                         "conversion_file_preserved": True, "automatic_retry_allowed": False}
-            Path(conv["file"]).unlink(missing_ok=True)
             if not refused:
-                return {**res, "status": "incomplete", "conversion_trials": trials}
-        return {**first, "status": "incomplete", "conversion_trials": trials,
+                return {**res, "status": "incomplete", "conversion_trials": trials, "conversion_file_preserved": True}
+        return {**first, "status": "incomplete", "conversion_trials": trials, "conversion_file_preserved": bool(trials),
                 "error": f"{first.get('error')} Converted copies were refused too; nothing was imported."}
 
     def _audio_import_raw(
@@ -13229,6 +14326,7 @@ class CubaseStudio:
         bit_depth: ExportBitDepth = "24",
         channel: str | None = None,
         channels: list[str] | str | None = None,
+        channel_limit: int | None = None,
         start: ProjectPositionSpec | None = None,
         end: ProjectPositionSpec | None = None,
         start_seconds: float | None = None,
@@ -13251,6 +14349,10 @@ class CubaseStudio:
         from .adapters.mixdown_status import observing_export, studio_observation
 
         from .adapters import mixdown_channels as stems
+        if type(bit_depth) is int and bit_depth in (16, 24, 32):
+            bit_depth = str(bit_depth)
+        if channel_limit is not None and (channels is None or type(channel_limit) is not int or channel_limit < 1):
+            raise ValueError("Use a positive channel_limit with channels for separate WAVs.")
         batch_deadline = stems.deadline() if channels is not None else None
         if channels is not None and action != "mixdown_start":
             raise ValueError("Use channels with action='mixdown_start'.")
@@ -13306,7 +14408,8 @@ class CubaseStudio:
         if defaults:
             out = self.audio_export_render(
                 action, directory=directory, file_stem=file_stem, sample_rate=sample_rate, bit_depth=bit_depth,
-                channel=channel, channels=channels, start=start, end=end, start_seconds=start_seconds, length_seconds=length_seconds,
+                channel=channel, channels=channels, channel_limit=channel_limit,
+                start=start, end=end, start_seconds=start_seconds, length_seconds=length_seconds,
                 auto_verify=auto_verify, job_id=job_id, status_token=status_token, project_id=project_id, track=track,
                 expect_sound=expect_sound,
                 render_type=render_type, mute_source_events=mute_source_events, auto_retain=auto_retain,
@@ -13328,27 +14431,10 @@ class CubaseStudio:
                                                     sample_rate=sample_rate, bit_depth=bit_depth,
                                                     mute_source=mute_source_events, checkpoint=checkpoint,
                                                     render_type=render_type, channel=channel, family=found[1])
-        if action == "mixdown_cancel" and (project_id is not None or status_token is not None):
-            if project_id is None or status_token is None or type(job_id) is not int or job_id <= 0:
-                raise ValueError("Scoped mixdown_cancel requires exact project_id, status_token and positive job_id.")
-            expected = getattr(self.mailbox, "expected_project_id", None)
-            if expected is not None and expected != project_id:
-                raise BridgeError("The export observation must use the attached project's exact ID.")
-            observed = observe_mixdown_status(project_id, status_token)
-            matches = type(observed.get("job_id")) is int and observed["job_id"] == job_id
-            return {
-                "ok": False,
-                "cancel_applied": False,
-                "in_flight_cancel_supported": False,
-                "observation_only": True,
-                "project_id": project_id,
-                "job_id": job_id,
-                "status": observed["status"] if matches else "unknown",
-                "busy": observed.get("busy") if matches else None,
-                "error": ("running_mixdown_cancel_not_supported" if observed.get("busy")
-                          else "mixdown_finished_poll_for_terminal_result") if matches else
-                         "no_matching_live_export_observation",
-            }
+        if action == "mixdown_cancel":
+            observed = mixdown_cancel_observation(self, job_id, project_id, status_token)
+            if observed is not None:
+                return observed
         if action == "mixdown_poll" and type(job_id) is int and job_id >= PENDING_JOB_MIN:
             # Never enter the busy mailbox to resolve project_id. Only compare state
             # after a verified archived reply and fresh confirmation of this project.
@@ -13450,7 +14536,6 @@ class CubaseStudio:
                     session,
                     "inspect_mixer_channel_state",
                     "inspect_headless_audio_export_signal_path",
-                    "transport_status",
                 )
             # Resolve start_seconds / length_seconds from explicit seconds, musical start/end, OR active Cubase Locators!
             eff_start = start_seconds
@@ -13549,7 +14634,9 @@ class CubaseStudio:
                 if path_mode == "auto":
                     signal_path = "complete_master_fx" if ch_row.get("role") == "OutputChannel" else "complete"
                 if not prepared:
-                    guard.prepare(session, project, checkpoint)
+                    handed_back = guard.prepare(session, project, checkpoint)
+                    if handed_back is not None:
+                        return handed_back
                     prepared = True
                 try:
                     fx_channels = self._refuse_export_into_bus(session, project, mixer, ch_row, checkpoint)
@@ -13626,6 +14713,7 @@ class CubaseStudio:
             if channels is not None:
                 return stems.run(targets, notes, render, batch_deadline, dict(
                     action=action, project_id=project.id, directory=directory, file_stem=file_stem,
+                    channel_limit=channel_limit,
                     sample_rate=sample_rate, bit_depth=bit_depth, start_seconds=eff_start, length_seconds=eff_len,
                     auto_verify=auto_verify, expect_sound=expect_sound, render_type=render_type))
             answer = render(ch_row, file_stem or stems._stem(None, ch_row), True)
@@ -13735,32 +14823,87 @@ class CubaseStudio:
                 return []
         return ui_ops.dialogs(rows)
 
-    def _confirm_open(self, session, pid: int, open_path: str, answered: list[dict], exc: BridgeError | None) -> dict | None:
-        """After whitelisted dialog answers, confirm from the project registry that `open_path` became active."""
-        target = os.path.normcase(str(Path(open_path).resolve()))
-        deadline = time.monotonic() + 45.0
-        while time.monotonic() < deadline:
-            time.sleep(0.5)
-            # The caller's session is reused (the mailbox lock is not re-entrant). The main lane answers again
-            # once the open handler, released by the dialog answer, has published its reply.
-            try:
-                gate = session.call("inspect_native_project_activation_gate")
-                root = (gate.get("registry") or {}).get("active_project_root")
-                if not isinstance(root, str) or HEX_HANDLE.fullmatch(root) is None:
-                    continue
-                doc = session.call(f"inspect_native_project_path:expected_pid={pid}:expected_root={root}")
-            except BridgeError:
-                continue
-            path = doc.get("path") if doc.get("ok") is True and doc.get("native_path_verified") is True else None
-            if isinstance(path, str) and os.path.normcase(str(Path(path))) == target:
-                return {"status": "applied", "opened_via": "open_native_project + whitelisted dialog answer",
-                        "project_id": f"{gate['pid']}.{gate['thread']}.{root}", "project_root_token": root,
-                        "active": True, "document_path": path, "dialogs_answered": answered,
-                        **({"original_request_id": str(exc.request_id)} if exc is not None else {}),
-                        "verified_by": "independent native read: active project's document path equals open_path"}
-        return {"status": "incomplete", "dialogs_answered": answered,
-                **({"original_request_id": str(exc.request_id)} if exc is not None else {}),
-                "error": "The open's dialogs were answered but the project did not become active; check cubase_status."}
+    def _confirm_open(self, session, pid: int, open_path: str, answered: list[dict], exc: BridgeError | None) -> dict:
+        """Confirm the active document after a late open or a scoped dialog. Never submit another open."""
+        from .core import open_progress
+        target = os.path.normcase(os.path.normpath(open_path.strip()))
+        root_dir = Path(self.mailbox.root)
+        # A newly responsive legacy host may have no UI lane. Give a late reply a short grace
+        # window. If still in the handler, give control back and leave the mailbox untouched.
+        deadline = time.monotonic() + (2.0 if exc else 45.0)
+        facts = {"path": open_path, "dialogs_answered": answered}
+        native_root = None
+        if exc is not None:
+            facts.update(request_id=str(exc.request_id), original_request_id=str(exc.request_id),
+                         native_result_unknown=True, native_error=str(exc))
+            if exc.pending_batch is not None:
+                facts["pending_batch"] = exc.pending_batch
+            pending = self._observe_open(owner=session, request_id=exc.request_id)
+            if pending:
+                wait_until = min(deadline - .5, time.monotonic() + 1.0)
+                while (pending["reason"] != "modal_dialog_open" and time.monotonic() < wait_until):
+                    time.sleep(.05)
+                    job = open_progress.pending(root_dir)
+                    if job is None or job.request_id != exc.request_id:
+                        pending = None
+                        break
+                if pending:
+                    pending = self._observe_open(owner=session, request_id=exc.request_id)
+                if pending and (pending["reason"] != "project_open_unconfirmed"
+                                or (root_dir / "bridge-request.txt").exists()):
+                    return {**facts, **pending, "status": "incomplete", "open_dispatched": None,
+                            "error": pending["actionable_hint"]}
+            # Late native failure must survive even if someone activated the same document manually.
+            last_open, late = open_progress.latest(root_dir)
+            if last_open and late and last_open.request_id == exc.request_id:
+                native_root = late.get("project_root_token")
+                facts.update(native_result_unknown=False, native_ok=late.get("ok"),
+                             native_error=late.get("error"), source_cpr_unchanged=late.get("source_cpr_unchanged"))
+                if (late.get("ok") is not True and
+                        late.get("error") not in ("opened_project_not_active", "opened_project_not_in_registry")):
+                    return {**facts, "status": "incomplete", "automatic_retry_allowed": False,
+                            "error": late.get("error") or "Late native rejection. Check cubase_status."}
+        error = "The target is not confirmed active. Check cubase_status. Do not repeat this open."
+        old_limit = getattr(session, "probe_deadline", None)
+        try:
+            if hasattr(session, "probe_deadline"):
+                session.probe_deadline = min(deadline, old_limit) if old_limit is not None else deadline
+            while time.monotonic() < deadline:
+                # In a batch the pre-open activation census must not count as this readback.
+                self._forget_project()
+                try:
+                    gate = session.call("inspect_native_project_activation_gate", defer=False)
+                    if (gate.get("pid") != pid or gate.get("ok") is not True
+                            or type(gate.get("thread")) is not int or gate["thread"] <= 0):
+                        break
+                    registry = gate.get("registry") or {}
+                    root = registry.get("active_project_root")
+                    if native_root and native_root != root:
+                        facts["probe_error"] = "The active project no longer matches the late open reply."
+                        break
+                    if (isinstance(root, str) and HEX_HANDLE.fullmatch(root) and registry.get("available") is True
+                            and gate.get("broker_matches_active_root") is True and root == gate.get("broker_project_root")):
+                        doc = session.call(f"inspect_native_project_path:expected_pid={pid}:expected_root={root}",
+                                           defer=False)
+                        path = doc.get("path")
+                        if (doc.get("pid") == pid and doc.get("thread") == gate["thread"] and doc.get("ok") is True
+                                and doc.get("native_path_verified") is True and isinstance(path, str)
+                                and os.path.normcase(os.path.normpath(path)) == target):
+                            return _with_switch_id_notice({
+                                **facts, "status": "applied", "error": None,
+                                "opened_via": "open_native_project" + (" + whitelisted dialog answer" if answered else ""),
+                                "project_id": f"{pid}.{gate['thread']}.{root}", "project_root_token": root,
+                                "active": True, "document_path": path,
+                                "verified_by": "independent native read: active project's document path equals open_path"})
+                except (BridgeError, OSError) as probe:
+                    facts["probe_error"] = str(probe)
+                    break
+                time.sleep(min(.5, max(0, deadline - time.monotonic())))
+        finally:
+            if hasattr(session, "probe_deadline"):
+                session.probe_deadline = old_limit
+        return {**facts, "status": "incomplete", "result_unknown": exc is not None,
+                "automatic_retry_allowed": False, "error": error}
 
     def cubase_ui(
         self,
@@ -13861,14 +15004,13 @@ class CubaseStudio:
         out_png.parent.mkdir(parents=True, exist_ok=True)
         meta: dict[str, Any]
         if source == "bridge_ui_lane":
-            bmp = out_png.with_suffix(".bmp")
-            reply = self._ui_lane(15.0).call(f"ui_capture:{window}:{utf16_hex(str(bmp.resolve()))}")
-            if reply.get("ok") is not True:
-                raise BridgeError(f"Cubase could not capture the window: {reply.get('error') or reply}")
-            try:
+            # A same-stem BMP beside a chosen PNG may already belong to the user.
+            with tempfile.TemporaryDirectory(prefix="cubase-capture-") as working:
+                bmp = Path(working) / "window.bmp"
+                reply = self._ui_lane(15.0).call(f"ui_capture:{window}:{utf16_hex(str(bmp.resolve()))}")
+                if reply.get("ok") is not True:
+                    raise BridgeError(f"Cubase could not capture the window: {reply.get('error') or reply}")
                 png, meta = ui_ops.encode_capture(bmp, max_side)
-            finally:
-                bmp.unlink(missing_ok=True)
             meta["capture_via"] = "in-process PrintWindow(PW_RENDERFULLCONTENT)"
         else:
             pixels, w, h = external_capture(int(window, 16))
@@ -13908,17 +15050,39 @@ class CubaseStudio:
                     "categories": [{"name": c.get("name"), "count": len(c.get("commands") or []),
                                     **({"commands": [{"name": n, "policy": ui_ops.command_policy(c["name"], n)} for n in c.get("commands") or []]}
                                        if category is not None else {})} for c in rows],
-                    "policy": "verified_safe runs directly; unverified needs allow_unverified=true (the bridge still refuses its deny list); "
-                              "lifecycle (File|Close, File|Quit) only through project_close."}
+                    "policy": "native_edit runs on the UI thread with project history readback. dialog returns choices. "
+                              "Use dedicated tools for disk/lifecycle. effect_unverified remains refused."}
         if not category or not command:
             raise ValueError("state/run need category and command (see action='list').")
         wire = ui_ops.command_wire(category, command)
         policy = ui_ops.command_policy(category, command)
+        if policy == "unsafe_state_probe":
+            info = dict(category=category, command=command, policy=policy, enabled=None,
+                        outcome="not_submitted", executed=False)
+            from .core import mixer_history
+            verb = mixer_history.PAIR.get(command.strip().casefold())
+            if verb and hasattr(self, "mailbox") and "\0" not in category + command:
+                with self.mailbox.session() as session:
+                    project = active_project(session)
+                    if project.supports(mixer_history.OP):
+                        if action == "state":
+                            top = mixer_history.inspect(session, project)
+                            return dict(info, policy="direct_history_read", enabled=top.get(verb+"_available"),
+                                        mixconsole_history=top)
+                        if action == "run":
+                            _forget_track_joins()
+                            return dict(mixer_history.step(session, project, self.mailbox, verb, checkpoint=checkpoint),
+                                        category=category, command=command, policy="single_history_dispatch")
+            if action == "state":
+                return dict(info, reason="Cubase 15 may execute this command even on a state query.")
+            return dict(info, status="refused", error="MixConsole History can run twice on this bridge. "
+                        "Use the MixConsole History panel for a single undo or redo.")
         if action == "state":
             with self.mailbox.session() as session:
                 st = checked(session, f"query_command_state:{wire}")
             return {"category": category, "command": command, "enabled": st.get("enabled"),
-                    "bridge_modal_risk": st.get("modal_risk"), "policy": policy}
+                    "bridge_modal_risk": st.get("modal_risk"), "policy": policy,
+                    "worker_refusal_reason": st.get("worker_refusal_reason")}
         if policy == "lifecycle":
             # Pass 2 (owner: do the redirect yourself): Close/Quit run through project_close, which answers the save
             # prompt by its default policy and verifies the result.
@@ -13926,21 +15090,97 @@ class CubaseStudio:
             out = self.project_close(quit_cubase=quit_cubase, checkpoint=checkpoint)
             return {**out, "routed_to": f"project_close(quit_cubase={quit_cubase})", "category": category,
                     "command": command}
+        if policy in ("disk_or_lifecycle", "effect_unverified"):
+            return dict(category=category, command=command, policy=policy, status="refused",
+                        outcome="not_submitted", executed=False,
+                        error=("command_effect_unverified" if policy == "effect_unverified" else
+                               "command_refused_disk_or_lifecycle"),
+                        hint="Use a dedicated tool when available.")
         unverified_note = None
         if policy == "unverified" and not allow_unverified:
             # Pass 2: a key command the person can simply run is run; the result says it is outside the measured list.
             unverified_note = (f"{category}|{command} is not on the verified-safe list; it was run anyway and its effect "
                                "is read back where possible.")
-        before = self._command_readback(category)
-        if ui_ops.runs_on_ui_thread(category, command) and self._ui_status_quiet() is not None:
+        ui_status = self._ui_status_quiet() if ui_ops.runs_on_ui_thread(category, command) else None
+        use_ui = ui_status is not None
+        edit = policy == "native_edit"
+        guarded = edit or policy == "dialog"
+        if guarded and not use_ui:
+            return dict(category=category, command=command, policy=policy, status="refused",
+                        outcome="not_submitted", executed=False, error="command_requires_ui_thread")
+        if edit:
+            refusal = dict(category=category, command=command, policy=policy, status="refused",
+                           outcome="not_submitted", executed=False, automatic_retry_allowed=False)
+            if ui_status.get("project_bound_ui_edits") is not True:
+                return dict(refusal, error="project_bound_ui_edits_unavailable",
+                            hint="This edit needs a bridge with project-bound UI dispatch.")
+            before = self._command_history_snapshot(edit=True)
+            if not before or any(before[k] != ui_status.get(k) for k in ("pid", "thread")):
+                return dict(refusal, error="command_project_or_history_unavailable_or_changed",
+                            hint="Check the intended active project. No command was queued.")
+            wire = f"project={before['project_id']}:{wire}"
+
+            def uncertain(error, request=None):
+                return dict(status="incomplete", category=category, command=command, policy=policy,
+                            project_id=before["project_id"], outcome="unknown", result_unknown=True,
+                            automatic_retry_allowed=False, effect_verified=False, error=error,
+                            request_id=str(request) if request is not None else None)
+        else:
+            before = self._command_history_snapshot() if guarded else self._command_readback(category)
+        if use_ui:
             lane = self._ui_lane()
-            queued = lane.call(f"ui_command:{wire}")
+            if guarded:
+                # The UI lane bypasses MailboxSession. Mark even unknown delivery as a boundary,
+                # so neither a stale read nor a later batch step can replay or fold across it.
+                from .core.prewrite_refusals import current_tool_writes
+                writes = current_tool_writes()
+                if writes is not None:
+                    writes.append("ui_command")
+                _batch_scope.note_write("ui_command")
+                if (scope := _batch_scope.current()) is not None:
+                    scope.reset()
+                _txn.note_history("ui_command", True, {})
+            try:
+                queued = lane.call(f"ui_command:{wire}")
+            except (BridgeError, OSError) as exc:
+                if not edit:
+                    raise
+                return uncertain(str(exc), getattr(exc, "request_id", None))
+            if edit:
+                rid = queued.get("id")
+                if (not rid or any(queued.get(k) != before[k] for k in ("pid", "thread")) or
+                        queued.get("error") == "ui_handler_exception"):
+                    return uncertain("Unconfirmed UI edit delivery. Do not replay.", rid)
+                if queued.get("ok") is False and queued.get("error") and not queued.get("queued"):
+                    return dict(refusal, error=queued["error"], request_id=str(rid), project_id=before["project_id"])
+                if queued.get("ok") is not True or queued.get("queued") is not True:
+                    return uncertain("Unconfirmed UI edit queue response. Do not replay.", rid)
             if queued.get("ok") is not True:
-                return {"status": "refused", "category": category, "command": command, "error": queued.get("error")}
+                return {"status": "refused", "category": category, "command": command, "policy": policy,
+                        "outcome": "not_submitted", "executed": False, "error": queued.get("error")}
             deadline, state, answered = time.monotonic() + 15.0, {}, []
             blocked: dict | None = None
             while time.monotonic() < deadline:
-                state = lane.call("ui_status").get("deferred_command") or {}
+                try:
+                    poll = lane.call("ui_status")
+                except (BridgeError, OSError) as exc:
+                    if not edit:
+                        raise
+                    return uncertain(str(exc), rid)
+                state = poll.get("deferred_command") or {}
+                if edit:
+                    if (not isinstance(state, dict) or state.get("request") != rid or
+                            any(poll.get(k) != before[k] for k in ("pid", "thread"))):
+                        return uncertain("The UI command changed before readback. Do not replay.", rid)
+                    if state.get("state") == "refused":
+                        if state.get("executed") is not False:
+                            return uncertain("Unconfirmed UI edit refusal. Do not replay.", rid)
+                        return dict(refusal, request_id=str(rid), project_id=before["project_id"],
+                                    deferred_command=state, error=state.get("error"))
+                if guarded and (not queued.get("id") or queued.get("id") != state.get("request")):
+                    return dict(status="incomplete", category=category, command=command, policy=policy,
+                                request_id=str(queued.get("id")), outcome="unknown", result_unknown=True,
+                                error="The UI command changed before readback. Do not replay.")
                 if state.get("state") == "returned":
                     break
                 if int(state.get("running_ms") or 0) >= 300:
@@ -13964,13 +15204,17 @@ class CubaseStudio:
             via = {"runs_on": "host UI thread", "deferred_command": state,
                    **({"dialogs_answered": answered} if answered else {})}
             if blocked is not None or state.get("state") != "returned":
+                if edit and not blocked:
+                    return {**via, **uncertain("UI edit did not return within 15 s. Do not replay.", rid)}
                 if blocked:
                     self._command_waiting = {"category": category, "command": command, "before": before,
-                                             "policy": policy, "dialog": blocked.get("handle")}
+                                             "policy": policy, "dialog": blocked.get("handle"),
+                                             "request": queued.get("id")}
                     choices = blocked.get("answers") or blocked.get("buttons") or []
                     blocked = {**blocked, "available_answers": choices}
                 return {"status": "blocked_by_dialog" if blocked else "incomplete", "category": category,
                         "command": command, "policy": policy, **via, "effect_verified": False,
+                        **({"result_unknown": True, "outcome": "unknown"} if not blocked else {}),
                         **({"dialog": blocked} if blocked else {}),
                         "error": (f"The command opened Cubase's dialog {blocked.get('title')!r} and is waiting for its "
                                   f"answer ({', '.join(map(str, choices)) or 'no buttons listed'}). It is left open: "
@@ -13982,6 +15226,8 @@ class CubaseStudio:
                 queued = checked(session, f"dispatch_command:{wire}", writes=True)
             time.sleep(0.6)
             via = {"runs_on": "bridge worker thread", "queued": queued.get("queued")}
+        if guarded:
+            return self._command_history_result(category, command, before, policy, via)
         after = self._command_readback(category)
         changed = None if before is None or after is None else before != after
         return {"status": "applied" if changed else ("dispatched_unverified" if changed is None else "no_observed_change"),
@@ -14024,6 +15270,11 @@ class CubaseStudio:
         self._command_waiting = None
         cat = category or waiting.get("category")
         before = waiting.get("before") if (category is None or category == waiting.get("category")) else None
+        if (waiting.get("policy") in ("dialog", "native_edit") and waiting.get("request") and
+                state.get("request") == waiting["request"] and state.get("state") == "returned" and
+                handle == waiting.get("dialog") and cat == waiting.get("category")):
+            return self._command_history_result(cat, waiting["command"], before, waiting["policy"],
+                                                {**out, "deferred_command": state})
         after = self._command_readback(cat) if cat else None
         changed = None if before is None or after is None else before != after
         return {"status": "applied" if changed else ("answered" if changed is None else "no_observed_change"),
@@ -14077,6 +15328,60 @@ class CubaseStudio:
         if not restored:
             out["warning"] = "The right zone was shown but could not be hidden again; hide it with Window Zones|Show/Hide Right Zone."
         return out
+
+    def _command_history_snapshot(self, *, edit=False) -> dict | None:
+        try:
+            with _batch_scope.fresh_reads(), self.mailbox.session() as session:
+                tops = session.call("inspect_project_history_tops")
+                if not (tops and tops.get("ok") and tops.get("root") and "undo_entry" in tops and "redo_entry" in tops):
+                    return None
+                frame = {k: tops.get(k) for k in ("pid", "thread", "root", "undo_entry", "undo_label",
+                                                  "redo_entry", "redo_label", "inhibited_or_active_group")}
+                if edit:
+                    # The fresh history read already carries the current host and project identity.
+                    from .core.host import _bound_project
+                    if (tops["ok"] is not True or not isinstance(frame["root"], str)
+                            or not HEX_HANDLE.fullmatch(frame["root"])
+                            or any(type(frame[k]) is not int or frame[k] <= 0 for k in ("pid", "thread"))
+                            or any(frame[k] is None for k in ("undo_entry", "redo_entry"))):
+                        return None
+                    project = Project(frame["pid"], frame["thread"], frame["root"])
+                    scope, turn = _batch_scope.current(), _cooperation.current()
+                    if ((scope and scope.project and scope.project.id != project.id)
+                            or (turn and turn.project_id and turn.project_id != project.id)):
+                        if turn:
+                            turn.changed_project()
+                        return None
+                    _bound_project(session, project)  # --project-id, handoff and marker bindings
+                    if turn:
+                        turn.project_id = project.id
+                    frame["project_id"] = project.id
+                return frame
+        except (BridgeError, OSError, ValueError):
+            pass
+        return None
+
+    def _command_history_result(self, category, command, before, policy, via):
+        edit = policy == "native_edit"
+        after = self._command_history_snapshot(edit=True) if edit else self._command_history_snapshot()
+        state = via["deferred_command"]
+        if edit and (not before or not after or not before.get("project_id")
+                     or before["project_id"] != after.get("project_id")):
+            return dict(status="incomplete", category=category, command=command, policy=policy,
+                        project_id=(before or {}).get("project_id"), request_id=str(state.get("request")),
+                        outcome="unknown", result_unknown=True, automatic_retry_allowed=False,
+                        before=before, after=None, history_changed=None, effect_verified=False,
+                        error="Project history unavailable or changed after dispatch. Do not replay.", **via)
+        changed = None
+        if (before and after and all(before.get(k) == after.get(k) for k in ("pid","thread","root"))
+                and not before.get("inhibited_or_active_group") and not after.get("inhibited_or_active_group")):
+            changed = before["undo_entry"] != after["undo_entry"]
+        applied = bool(changed and after["undo_entry"] not in (None,"0") and state.get("result") == 0)
+        return dict(status="applied" if applied else "dispatched_unverified", category=category,
+                    command=command, policy=policy, before=before, after=after, history_changed=changed,
+                    request_id=str(state.get("request")), effect_verified=False, **via,
+                    **({"project_id": before["project_id"], "automatic_retry_allowed": False} if edit else {}),
+                    note="Native command result and project history only. Selection and musical effect were not checked.")
 
     def _command_readback(self, category: str) -> dict | None:
         try:
@@ -14278,22 +15583,28 @@ class CubaseStudio:
         req_end = end
         zoom_reply: dict[str, Any] = {}
         locators_restored: bool | None = None
+        restore_result = None
         if use_range:
             if req_end is None:
                 last_b = project_timeline["content_last_bar"] or 17
                 req_end = f"{last_b + 1}:1"
-            self.transport_control("set_locators", left=req_start, right=req_end, checkpoint=checkpoint)
+            change = self.transport_control("set_locators", left=req_start, right=req_end, checkpoint=checkpoint)
+            if change.get("status") not in ("applied", "unchanged"):
+                return {"status": "incomplete", "project_timeline": project_timeline, "locator_change": change,
+                        "automatic_retry_allowed": False, "error": change.get("error") or "Zoom range unconfirmed.",
+                        "window_view": {"window_handle": win_handle, "zoom_dispatched": False,
+                                        "locators_restored": None, "lower_zone_toggled": lower_zone_toggled}}
             lane.call(f"ui_activate:{win_handle}")
             time.sleep(0.1)
             with self.mailbox.session() as session:
                 zoom_reply = session.call("zoom_view:to_locators", writes=True, checkpoint=checkpoint)
-            if restore_locators and isinstance(prev_left_sec, (int, float)) and isinstance(prev_right_sec, (int, float)) and prev_right_sec > prev_left_sec:
-                try:
-                    self.transport_control("set_locators", left_seconds=float(prev_left_sec),
-                                           right_seconds=float(prev_right_sec), checkpoint=checkpoint)
-                    locators_restored = True
-                except (BridgeError, ValueError):
-                    locators_restored = False
+                if restore_locators and change["status"] == "applied":
+                    from .adapters.transport_ops import restore_view_locators
+                    try:
+                        restore_result = restore_view_locators(session, active_project(session), change, checkpoint)
+                    except (BridgeError, ValueError) as exc:
+                        restore_result = {"status": "unconfirmed", "error": str(exc), "automatic_retry_allowed": False}
+                    locators_restored = restore_result.get("status") in ("applied", "unchanged")
         else:
             with self.mailbox.session() as session:
                 zoom_reply = session.call("zoom_view:full", writes=True, checkpoint=checkpoint)
@@ -14307,6 +15618,7 @@ class CubaseStudio:
             "zoom_dispatched": zoom_reply.get("ok") is True and zoom_reply.get("dispatched") is True,
             "zoom_history_changed": zoom_reply.get("verified"),
             "locators_restored": locators_restored,
+            **({"locator_restore": restore_result} if restore_result is not None else {}),
             "lower_zone_toggled": lower_zone_toggled,
             "lower_zone_before": lower_zone_before,
         }
@@ -14345,7 +15657,7 @@ class CubaseStudio:
                         est_min <= req_s_bar and (visible_bars[-1] + step) >= req_e_bar
                     )
         return {
-            "status": "applied" if window_view["zoom_dispatched"] else "incomplete",
+            "status": "applied" if window_view["zoom_dispatched"] and locators_restored is not False else "incomplete",
             "project_timeline": project_timeline,
             "window_view": window_view,
         }
@@ -14429,6 +15741,16 @@ class CubaseStudio:
             return {"status": "refused", "open_projects": others, "error": "No active project to close." + (
                 " Other projects are open but none is active: pass target_root=<root> from open_projects, "
                 "or use quit_cubase=true." if others else ""), **({"activation": activation} if activation else {})}
+        if unsaved == "refuse":
+            with self.mailbox.session() as session:
+                current = active_project(session)
+                if current.id != before.get("project_id"):
+                    return {"status": "refused", "closed_project": None, "error": "Active project changed before close."}
+                dirty = self._document_modified(session, current)
+                if dirty["modified"] is True:
+                    return {**dirty, "status": "refused", "closed_project": None, "prompts": [],
+                            "project": before.get("document_path"), "project_id": current.id,
+                            "error": "Project has unsaved changes. Save it or explicitly choose how to close it."}
         doc = before.get("document_path")
         name = Path(doc).stem if isinstance(doc, str) else None
         rows = ui_ops.windows(lane)
@@ -14504,37 +15826,28 @@ class CubaseStudio:
 
     def undo_edit(
         self,
-        scope: Literal["midi_batch", "track_creation", "track_removal", "project_undo", "project_redo"],
+        scope: Literal["midi_batch", "track_creation", "track_removal", "project_undo", "project_redo", "mixer_undo", "mixer_redo"],
         *,
         request_id: str | None = None,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
         """Undo a verified owned MIDI/track batch or a tracks_delete by request ID, or dispatch explicit Cubase Edit|Undo/Redo."""
+        if scope not in ("midi_batch", "track_creation", "track_removal", "project_undo", "project_redo", "mixer_undo", "mixer_redo"):
+            raise ValueError("Specify a known undo_edit scope. No Undo or Redo was sent.")
+        if scope in ("project_undo", "project_redo") and request_id is not None:
+            raise ValueError("No command sent. To undo a registered edit by ID use scope='midi_batch'. "
+                             "Project Undo/Redo acts on the current project step and takes no request_id.")
         if scope != "midi_batch":
             _forget_track_joins()
         if scope == "midi_batch":
             if not request_id:
                 raise ValueError("scope='midi_batch' requires request_id (the request_id or retain_request_id of the MIDI edit).")
-            try:
-                return dict(self.core.undo_midi_edit(request_id, checkpoint))
-            except BridgeError as exc:
-                from .core.transaction import TXN_ENTRY as _entries
-                if "as one Cubase History entry" in str(exc) or str(request_id) in _entries:
-                    # a transaction batch, or (build 46) a standalone write whose receipt went with :retain=1
-                    return self._undo_transaction_entry(str(request_id), checkpoint)
-                if "Provide the retain_request_id" not in str(exc):
-                    raise
-                # Blind d2-b31: models hold the edit's request_id. Map it to its retain request; if this server has no
-                # record of it at all, use Cubase's own Edit > Undo (its last step) and say so.
-                journal = getattr(self.mailbox, "journal", None)
-                retain = journal.retain_for(request_id) if journal is not None and str(request_id).isdigit() else None
-                if retain is not None:
-                    out = dict(self.core.undo_midi_edit(retain, checkpoint))
-                    return {**out, "request_id_mapped": {"given": request_id, "retain_request_id": retain}}
-                out = self.undo_edit("project_undo", checkpoint=checkpoint)
-                return {**out, "fell_back_to": "project_undo",
-                        "note": (f"{request_id!r} is not a MIDI edit this server finalized, so Cubase's Edit > Undo was "
-                                 "used: it undid Cubase's last undo step (check it with the relevant read tool).")}
+            return self._undo_transaction_entry(str(request_id), checkpoint)
+        if scope in ("mixer_undo", "mixer_redo"):
+            from .core import mixer_history
+            with self.mailbox.session() as session:
+                project = active_project(session)
+                return mixer_history.step(session, project, self.mailbox, scope[6:], request_id, checkpoint)
         if scope == "track_creation":
             if not request_id:
                 raise ValueError("scope='track_creation' requires request_id (the creation request_id from tracks_create).")
@@ -14569,26 +15882,17 @@ class CubaseStudio:
                         "undo the earlier step.")
                 _REMOVAL_UNDO_TOP.pop(project.id, None)
             action: Literal["undo", "redo"] = "undo" if scope == "project_undo" else "redo"
-            return dict(dispatch_project_undo_redo(session, action, checkpoint))
+            return dict(dispatch_project_undo_redo(session, action, checkpoint, project=project))
 
     def _undo_transaction_entry(self, request_id: str, checkpoint: Callable[[], None] | None) -> dict:
-        """Regress d2d: a MIDI batch that ran inside a transaction is one Cubase History entry (no per-batch owner
-        record). It is undone with Cubase's own Undo only when that entry is the top of the History; otherwise
-        nothing is undone and the result says what is on top of it."""
-        from .core.transaction import TXN_ENTRY
-        entry = TXN_ENTRY.get(request_id)
-        with self.mailbox.session() as session:
-            active_project(session)
-            top = read_history_tops(session).get("undo_entry")
-        if entry is None or top is None or str(top).lower() != str(entry).lower():
-            raise ValueError(
-                f"Nothing was undone: the MIDI edit {request_id} is one Cubase History entry "
-                + ("this server did not record" if entry is None else f"({entry})")
-                + f", and it is not the last undo step (top: {top}). Undo the later steps first with "
-                  "undo_edit(scope='project_undo'), or edit the notes back with midi_edit.")
-        out = self.undo_edit("project_undo", checkpoint=checkpoint)
-        return {**out, "undid_history_entry": entry, "request_id": request_id, "via": "project_undo",
-                "note": "This MIDI edit ran as one Cubase History entry, the top one; Cubase's Undo undid it."}
+        """Resolve aliases and submit only a guarded History operation within one mailbox session."""
+        from .core.midi_undo import undo_registered
+        with _batch_scope.fresh_reads(), self.mailbox.session() as session:
+            project = active_project(session)
+            mark = _REMOVAL_UNDO_TOP.get(project.id)
+            if project.id in _UNDO_BLOCKED_BY_REMOVAL or (mark and read_history_tops(session)["undo_entry"] == mark[0]):
+                raise ValueError("Nothing was undone. A plug-in removal has no native Undo step in this project.")
+            return undo_registered(self.mailbox, session, project, request_id, checkpoint)
 
     # ---- Internal Resolution & Enrichment Helpers ------------------------
 
@@ -14717,6 +16021,53 @@ class CubaseStudio:
             "(arrangement_read lists them; part_create returns part_id for new parts)."
         )
 
+    def _midi_target(self, session, project, rows, part, track=None, part_at=None, axis=None):
+        parts = midi_parts(rows, project)
+        if track is None and part_at is None:
+            return self._resolve_part(session, project, parts, part)
+        from .core import midi_program
+        if track is not None:
+            tid = self._resolve_track_id(project, rows, track,
+                  allowed_families=("native_midi_track_event", "native_instrument_track_event"))
+            parts = [p for p in parts if tid == f"{project.id}.{p.node.get('parent_event_ref')}"]
+        if part is not None:
+            parts = [p for p in parts if p.id == part or
+                     (not part.startswith(project.id+".") and (p.node.get("name") or "").casefold() == part.casefold())]
+        if part_at is not None:
+            if axis is None:
+                axis = TimeAxis(*read_grid_and_tempo(session,project))
+            when = midi_program.tick(part_at,axis)
+            ids = {p.id for p in parts}
+            candidates = {f"{project.id}.{p.node.get('parent_event_ref')}" for p in parts}
+            covering = {r["id"] for tid in candidates for r in track_midi_bounds(session,project,tid,rows,requested=ids)
+                        if type(r.get("project_start_tick")) in (int,float) and type(r.get("project_end_tick")) in (int,float)
+                        and r["project_start_tick"] <= when < r["project_end_tick"]}
+            parts = [p for p in parts if p.id in covering]
+        if not parts:
+            raise BridgeError("No existing MIDI Part matches part, track and part_at. Refresh arrangement_read.")
+        if part is None and len(parts) != 1:
+            raise ValueError(f"{len(parts)} MIDI Parts match this track/position. Specify part or part_at. "
+                             + self._midi_candidates(session,project,parts,rows))
+        return self._resolve_part(session,project,parts,part or parts[0].id)
+
+    @staticmethod
+    def _midi_candidates(session,project,parts,rows=None):
+        options=parts[:8]
+        names, times = {}, {}
+        try:
+            if rows is None:
+                rows=checked(session,track_rows_wire(project,"midi"))
+            names={n.get("event_ref"):n.get("name") for n in rows.get("tree",())}
+            ids={p.id for p in options}
+            for ref in dict.fromkeys(p.node.get("parent_event_ref") for p in options):
+                if ref:
+                    for item in track_midi_bounds(session,project,f"{project.id}.{ref}",rows,requested=ids):
+                        times[item["id"]]=item.get("project_start_tick")
+        except (BridgeError, ValueError, AttributeError, TypeError):
+            pass  # Keep the ambiguity error even when the optional time read was unavailable.
+        return ", ".join(f"{p.node.get('name')!r} (id={p.id}, track={names.get(p.node.get('parent_event_ref'))!r}, "
+                         f"track_id={project.id}.{p.node.get('parent_event_ref')}, start_tick={times.get(p.id)})" for p in options)
+
     @staticmethod
     def _resolve_part(session: MailboxSession, project: Project, parts: list[Part], target: str | None) -> Part:
         _cooperation.verify_part(project, parts, target)
@@ -14737,14 +16088,15 @@ class CubaseStudio:
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1:
-            options = ", ".join(f"{p.node.get('name')!r} (id={p.id})" for p in matches[:8])
-            raise ValueError(f"MIDI part name {target!r} is ambiguous. Pass an exact part ID: {options}")
+            options = CubaseStudio._midi_candidates(session,project,matches)
+            raise ValueError(f"MIDI part name {target!r} is ambiguous. Specify track, part_at, or an exact part ID: {options}")
         raise BridgeError(
             f"No MIDI part matching {target!r} in the active project. " + CubaseStudio._midi_part_choices(parts)
         )
 
     @staticmethod
-    def _bus_channel_for_track(session: MailboxSession, project: Project, ref: str, channels: list[dict]) -> str | None:
+    def _bus_channel_for_track(session: MailboxSession, project: Project, ref: str, channels: list[dict],
+                               *, automation: bool = False, mixer_complete: bool = False) -> str | None:
         """Mixer id of the Group/FX channel behind a Group/FX channel track (by its unique name), else None."""
         try:
             rows = checked(session, track_rows_wire(project, "tracks"))
@@ -14756,10 +16108,34 @@ class CubaseStudio:
         # Blind r34: Cubase lists output/input channels as tracks in an "Input/Output" folder; such a track is the
         # mixer channel of the same (unique) name. MIDI/folder/marker-like tracks never map to a channel.
         family = str(nodes[0].get("native_class_family") or (nodes[0].get("typed_content_identity") or {}).get("kind") or "")
+        if automation and family == "native_midi_track_event":
+            raise BridgeError(_MIDI_TRACK_AUTOMATION.format(track=nodes[0]["name"]))
         if any(k in family for k in ("midi", "folder", "marker", "chord", "arranger", "ruler", "video", "tempo",
                                      "signature", "transpose")):
             return None
         hits = [ch for ch in channels if ch.get("name") == nodes[0]["name"]]
+        if automation and any(ch.get("role") == "VCAChannel" for ch in hits):
+            # MDeviceTrackEvent also represents FX, Group and I/O. Name alone
+            # cannot distinguish them. Reuse a role inspected on this very ID,
+            # never register it as a native join or as a successor of a stale ID.
+            from .core.track_delete import RVA_KIND
+            node = nodes[0]
+            handles = [ch["id"] for ch in hits if ch.get("role") == "VCAChannel"]
+            candidates = [n for n in rows.get("tree") or []
+                          if n.get("formal_track_compatible") is True
+                          and RVA_KIND.get(n.get("native_class_rva")) == "channel" and n.get("name") == node.get("name")]
+            if (mixer_complete and len(hits) == 1 and len(candidates) == 1 and candidates[0] is node
+                    and node.get("name") and node.get("name_complete") is not False
+                    and project.supports("inspect_project_track_color")):
+                # This read-only observation already captures deviceRole twice.
+                # Neither palette availability nor the current colour identifies a channel.
+                proof = session.call(f"inspect_project_track_color:{project.wire}:track_ref={ref}")
+                if (proof.get("ok") is True and proof.get("read_only") is True
+                        and proof.get("track_ref") == ref and proof.get("two_reads_stable") is True
+                        and proof.get("device_track_role") == "vca" and proof.get("native_mutation_calls") == 0):
+                    return hits[0]["id"]
+            raise BridgeError(f"Could not identify exactly one VCA channel for track {ref}. "
+                              f"Use the current mixer_read channel ID. Matching VCA IDs: {handles}.")
         if len(hits) == 1 and hits[0].get("role") in ("GroupChannel", "FxChannel", "OutputChannel", "InputChannel"):
             return hits[0]["id"]
         return None
@@ -14771,6 +16147,7 @@ class CubaseStudio:
         target: str,
         *,
         mixer: MixerState | None = None,
+        automation: bool = False,
     ) -> str:
         state = mixer if mixer is not None else read_mixer_state(session, project)
         channels = state["channels"]
@@ -14838,9 +16215,14 @@ class CubaseStudio:
                     return joined
                 # Blind r25: the native track->mixer join covers Audio/Instrument tracks only; a Group/FX channel
                 # track is the mixer channel of the same (unique) name.
-                bus = CubaseStudio._bus_channel_for_track(session, project, suffix, channels)
+                bus = CubaseStudio._bus_channel_for_track(session, project, suffix, channels,
+                                                           automation=automation, mixer_complete=state.get("complete") is True)
                 if bus:
                     return bus
+                if automation:
+                    # Never treat an unbound project object ID as a textual channel name.
+                    raise BridgeError(f"No verified automation channel for this track ID {target!r}. "
+                                      "Use the current channel ID from mixer_read.")
         # 3) Exact name, then case-insensitive name
         exact = [ch for ch in channels if ch.get("name") == target]
         matches = exact or [
@@ -14886,6 +16268,8 @@ class CubaseStudio:
                         detail = f"Cubase could not verify the native mixer-channel identity for track {tname or target!r} ({tkind})."
                     else:
                         detail = f"Track {tname or target!r} ({tkind}) has no audio mixer channel or VST3 insert/automation slots."
+                        if "midi" in str(tkind).lower():
+                            detail = _MIDI_TRACK_AUTOMATION.format(track=tname or target)
                     raise BridgeError(f"{detail} Available mixer channels: {avail}.")
         except BridgeError as exc:
             if "has no audio mixer channel" in str(exc) or "could not verify the native mixer-channel identity" in str(exc):
@@ -14914,13 +16298,28 @@ class CubaseStudio:
         ]
 
     @staticmethod
-    def _match_audio_event(project: Project, target: str, audio_nodes: list[dict]) -> tuple[list[int], str]:
+    def _audio_events_by_ref(nodes: list[dict]) -> dict[str, dict]:
+        # One index per fresh tree for bulk operations. Keep the same first
+        # match as the single-ID path and never reuse a path across snapshots.
+        by_ref = {}
+        for node in nodes:
+            by_ref.setdefault(node["event_ref"], node)
+        return by_ref
+
+    @staticmethod
+    def _match_audio_event(project: Project, target: str, audio_nodes: list[dict], *,
+                           by_ref: dict[str, dict] | None = None) -> tuple[list[int], str]:
         prefix = f"{project.id}."
         if target.startswith(prefix):
             ref = target[len(prefix) :]
-            matched = next((n for n in audio_nodes if n["event_ref"] == ref), None)
+            matched = (by_ref.get(ref) if by_ref is not None
+                       else next((n for n in audio_nodes if n["event_ref"] == ref), None))
             if matched is not None:
                 return matched["event_path"], ref
+            from .core.arrangement import audio_child_refs
+            if audio_child_refs(project, target):
+                raise BridgeError("This Audio Part child is read-only for this operation. Use audio_event_read "
+                                  "or audio_event_edit(action='set_properties') for supported gain_db/muted edits.")
             pieces = _SPLIT_PIECES.get(target)
             split_hint = (f"An earlier split replaced it with left_event_id {pieces[0]!r} and right_event_id "
                           f"{pieces[1]!r} (a split gives both pieces new IDs). " if pieces else "")

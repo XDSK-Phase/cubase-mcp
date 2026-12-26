@@ -39,7 +39,29 @@ static unsigned long long lastUiRequest=0;
 static bool laneActive=false;
 static const UINT commandMessage=WM_APP+0x5a;
 static HWND commandWindow=nullptr;
+// Only commandOrdinaryEdit uses ui_command:project=<pid>.<thread>.<root>:<encoded category>|<encoded command>.
+// Tokens are compared as identities only. Do not retain, dereference or activate an earlier document.
+struct EditProjectWitness { DWORD pid,thread; uintptr_t root,object; };
+static bool currentEditProject(EditProjectWitness& out){
+#ifdef NATIVE_ACTIVATION_RUNTIME
+    NATIVE_ACTIVATION_RUNTIME runtime;
+    const auto a=runtime.snapshot();
+    if(!a.available||a.busy||a.blocked||!a.activeRoot||!a.activeObject||!runtime.brokerMatches(a.activeRoot))return false;
+    if(!nativeActivationSameRegistry(a,runtime.snapshot()))return false;
+    out={GetCurrentProcessId(),GetCurrentThreadId(),a.activeRoot,a.activeObject};
+    return true;
+#else
+    (void)out;return false;
+#endif
+}
+static bool editProjectMatches(const EditProjectWitness& expected){
+    EditProjectWitness now{};
+    return currentEditProject(now)&&now.pid==expected.pid&&now.thread==expected.thread&&
+        now.root==expected.root&&now.object==expected.object;
+}
 struct DeferredCommand {
+    EditProjectWitness project;
+    const char* refusal;
     char category[128]; char command[192]; unsigned long long request; int state; // 0 none 1 queued 2 running 3 returned 4 refused
     DWORD queuedAt,startedAt,returnedAt; int stateBefore; int result;
 };
@@ -102,7 +124,12 @@ static void windows(FILE* f,const char* arg){
     Census c={};c.all=arg&&!strcmp(arg,"all=1");
     if(arg&&*arg&&!c.all){controlError(f,"ui_windows_argument_must_be_all_1");return;}
     EnumWindows(collectTop,(LPARAM)&c);
-    int disabledVisible=0;for(int i=0;i<c.count;++i)if(IsWindowVisible(c.windows[i])&&!IsWindowEnabled(c.windows[i]))++disabledVisible;
+    int disabledVisible=0;
+    bool overlay[sizeof(c.windows) / sizeof(c.windows[0])]{};
+    for(int i=0;i<c.count;++i){
+        overlay[i]=plugin_file_drop::isSystemInputOverlay(c.windows[i], bridgeThread);
+        if(!overlay[i] && IsWindowVisible(c.windows[i]) && !IsWindowEnabled(c.windows[i]))++disabledVisible;
+    }
     fprintf(f,"\"ok\":true,\"read_only\":true,\"scope\":\"top_level_windows_of_this_process\",\"visible_only\":%s,\"truncated\":%s,\"disabled_visible_windows\":%d,\"windows\":[",c.all?"false":"true",c.truncated?"true":"false",disabledVisible);
     for(int i=0;i<c.count;++i){
         HWND h=c.windows[i];if(i)fputc(',',f);
@@ -115,7 +142,8 @@ static void windows(FILE* f,const char* arg){
             visible?"true":"false",enabled?"true":"false",IsIconic(h)?"true":"false",(unsigned long long)(uintptr_t)owner,tid,tid==bridgeThread?"true":"false",r.left,r.top,r.right,r.bottom);
         // A window is reported as MODAL when it is the enabled one while other visible windows of this
         // process are disabled -- that is what a modal loop does to its owners. A label never decides it.
-        fprintf(f,",\"likely_modal\":%s",visible&&enabled&&disabledVisible>0?"true":"false");
+        fprintf(f,",\"system_overlay\":%s,\"likely_modal\":%s",overlay[i]?"true":"false",
+                !overlay[i]&&visible&&enabled&&disabledVisible>0?"true":"false");
         Children ch={f,0,0,0,0,true,true,true,0};EnumChildWindows(h,eachChild,(LPARAM)&ch);
         fprintf(f,",\"standard_controls\":{\"buttons\":%d,\"edits\":%d,\"statics\":%d},\"other_children\":%d,\"custom_drawn_body\":%s",ch.buttons,ch.edits,ch.statics,ch.others,ch.statics==0?"true":"false");
         if(visible){
@@ -313,6 +341,7 @@ static void activeWindow(FILE* f){
 // message-only window), never inside a mailbox handler: a save prompt they raise is then an ordinary modal
 // loop the bridge keeps answering through. The list is closed and compiled in.
 static bool deferredAllowed(const char* category,const char* command){
+    if(commandIsOrdinaryEdit(category,command)||commandUsesUIDialog(category,command))return true;
     static const char* const exact[]={"File|Close","File|Quit","AddTrack|Chord","AddTrack|Tempo","AddTrack|Signature",
         "AddTrack|VCA Fader","AddTrack|Sampler","AddTrack|Marker","AddTrack|Arranger","AddTrack|Ruler",
         "Devices|Mixer","Devices|MixConsole Lower Zone","Devices|VST Instruments"};
@@ -326,11 +355,21 @@ static LRESULT CALLBACK commandProc(HWND h,UINT m,WPARAM w,LPARAM l){
         using Lookup=Result(*)(void*,const unsigned char*,void**);using Command=Result(*)(void*,const char*,const char*);
         BridgeUnknown* service=nullptr;
         if(liveBroker&&slot<Lookup>(liveBroker,3)(liveBroker,commandServiceID,reinterpret_cast<void**>(&service))==OK&&service){
+            // This is a later message-loop turn. Even the service lookup can run host code.
+            if(deferred.project.root&&!editProjectMatches(deferred.project)){
+                service->release();
+                deferred.refusal="project_context_changed_before_dispatch";
+                deferred.result=-1;deferred.returnedAt=GetTickCount();deferred.state=4;return 0;
+            }
             logEvent("ui.deferred_command_begin",0);
             deferred.result=(int)slot<Command>(service,7)(service,deferred.category,deferred.command);
             service->release();logEvent("ui.deferred_command_returned",deferred.result);
-        }else deferred.result=-1;
-        deferred.returnedAt=GetTickCount();deferred.state=3;return 0;
+        }else{
+            if(service)service->release();
+            deferred.result=-1;
+            if(deferred.project.root)deferred.refusal="command_service_unavailable_before_dispatch";
+        }
+        deferred.returnedAt=GetTickCount();deferred.state=deferred.refusal?4:3;return 0;
     }
     return DefWindowProcW(h,m,w,l);
 }
@@ -344,10 +383,24 @@ static bool ensureCommandWindow(){
 }
 static void command(FILE* f,unsigned long long id,const char* payload){
     char category[128]={},cmd[192]={};
-    if(!parseCommandPayload(payload,category,sizeof(category),cmd,sizeof(cmd))){controlError(f,"invalid_command_payload");return;}
+    const bool tagged=payload&&!strncmp(payload,"project=",8);
+    const char* sep=tagged?strchr(payload,':'):nullptr;
+    if(!parseCommandPayload(sep?sep+1:payload,category,sizeof(category),cmd,sizeof(cmd))){controlError(f,"invalid_command_payload");return;}
+    const bool scoped=commandIsOrdinaryEdit(category,cmd);
+    if(scoped&&!sep){controlError(f,"project_bound_ui_command_required");return;}
+    if(!scoped&&tagged){controlError(f,"invalid_command_project_scope");return;}
+    if(isMixerHistoryCategory(category)){controlError(f,"use_project_scoped_mixconsole_step");return;}
     if(!deferredAllowed(category,cmd)){controlError(f,"command_not_in_ui_thread_list_use_dispatch_command");return;}
     if(bridgeBusy){controlError(f,"main_lane_busy_retry_after_it_answers");return;}
     if(deferred.state==1||deferred.state==2){controlError(f,"a_deferred_command_is_still_running");return;}
+    EditProjectWitness expected{};
+    if(scoped){
+        if(!currentEditProject(expected)){controlError(f,"project_context_unavailable_before_queue");return;}
+        char prefix[64]={};
+        const int n=_snprintf_s(prefix,sizeof(prefix),_TRUNCATE,"project=%lu.%lu.%llx:",
+            (unsigned long)expected.pid,(unsigned long)expected.thread,(unsigned long long)expected.root);
+        if(n<=0||strncmp(payload,prefix,(size_t)n)){controlError(f,"project_context_changed_before_queue");return;}
+    }
     using Lookup=Result(*)(void*,const unsigned char*,void**);using State=Result(*)(void*,const char*,const char*);
     BridgeUnknown* service=nullptr;
     if(!liveBroker||slot<Lookup>(liveBroker,3)(liveBroker,commandServiceID,reinterpret_cast<void**>(&service))!=OK||!service){if(service)service->release();controlError(f,"command_service_unavailable");return;}
@@ -355,6 +408,7 @@ static void command(FILE* f,unsigned long long id,const char* payload){
     if(before!=0){fprintf(f,"\"ok\":false,\"error\":\"command_not_enabled\",\"raw_state_before\":%d,\"queued\":false}",(int)before);return;}
     if(!ensureCommandWindow()){controlError(f,"ui_command_window_unavailable");return;}
     deferred={};memcpy(deferred.category,category,strlen(category)+1);memcpy(deferred.command,cmd,strlen(cmd)+1);
+    deferred.project=expected;
     deferred.request=id;deferred.state=1;deferred.queuedAt=GetTickCount();deferred.stateBefore=(int)before;
     journal("command_queued",id,commandWindow,nullptr,payload);
     if(!PostMessageW(commandWindow,commandMessage,0,0)){deferred.state=4;controlError(f,"post_failed_nothing_queued");return;}
@@ -366,9 +420,13 @@ static void status(FILE* f){
     const DWORD now=GetTickCount();
     fprintf(f,"\"ok\":true,\"read_only\":true,\"main_lane_busy\":%s,\"main_lane_busy_ms\":%lu,\"main_lane_last_request\":%llu,\"worker_dispatch_pending\":%s,",
         bridgeBusy?"true":"false",bridgeBusy?(unsigned long)(now-bridgeBusySince):0ul,lastRequest,pendingDispatchBusy()?"true":"false");
+#ifdef NATIVE_ACTIVATION_RUNTIME
+    fputs("\"project_bound_ui_edits\":true,",f);
+#endif
     static const char* const names[]={"none","queued","running","returned","refused"};
     fprintf(f,"\"deferred_command\":{\"request\":%llu,\"state\":\"%s\",\"category\":",deferred.request,names[deferred.state<0||deferred.state>4?0:deferred.state]);
     jsonString(f,deferred.category);fputs(",\"command\":",f);jsonString(f,deferred.command);
+    if(deferred.refusal){fputs(",\"executed\":false,\"error\":",f);jsonString(f,deferred.refusal);}
     fprintf(f,",\"running_ms\":%lu,\"result\":%d}}",deferred.state==2?(unsigned long)(now-deferred.startedAt):0ul,deferred.result);
 }
 

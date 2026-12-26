@@ -9,6 +9,17 @@
 #include "plugin-file-activity.hpp"
 #include <vector>
 
+// Numeric breadcrumbs only. Never dereference a token from a later request.
+namespace mixconsole_history {
+    struct Head { uintptr_t mixer=0, history=0, entry=0; bool read=false; uintptr_t candidate=0; bool pending=false; size_t values=0,actions=0,depth=0; uintptr_t tracked=0,timed=0,cursor=0; bool known=false;
+        bool stable=false,stampKnown=false; uint32_t stamp=0; };
+    static Head head();
+    static void resetInsertGuard();
+    static void transferWitness(FILE*, const Head&, unsigned long long, uintptr_t, bool, unsigned,
+        unsigned long long, unsigned long long, unsigned, int, uintptr_t, const NativePluginUID&, const NativePluginUID*, unsigned long long);
+    static void confirmInsert(FILE*,unsigned long long,const p0_background_plugin_load::Request&,uintptr_t,
+                              uintptr_t,const NativePluginUID&);
+}
 namespace p0_background_plugin_load {
 
 // WHY THE SLOT IS SWITCHED ON AFTER SetFx (twelfth deploy, live-proven 2026-12-03).
@@ -32,6 +43,8 @@ static constexpr const char* receiptKind = "scoped_suppress_editor_load";
 struct Snapshot {
     Ref project, channelIdentity, parameter, service, instance;
     uintptr_t slotOwner = 0, device = 0;
+    // Receipt evidence only. This integer is never used to access a released plug-in.
+    uintptr_t releasedInstanceToken = 0;
     void* channel = nullptr;
     NativePluginUID cid{};
     int32_t category = 0;
@@ -49,9 +62,10 @@ struct Snapshot {
         return project == other.project && channelIdentity == other.channelIdentity && channel == other.channel &&
                slotOwner == other.slotOwner && parameter == other.parameter && category == other.category;
     }
-    bool sameState(const Snapshot& other) const {
+    bool sameState(const Snapshot& other, bool compareEditor = true) const {
         return sameSlot(other) && device == other.device && instance == other.instance && pluginUIDEqual(cid, other.cid) &&
-               raw == other.raw && empty == other.empty && editorKnown == other.editorKnown && editorOpen == other.editorOpen &&
+               raw == other.raw && empty == other.empty &&
+               (!compareEditor || (editorKnown == other.editorKnown && editorOpen == other.editorOpen)) &&
                powerKnown == other.powerKnown && powerOn == other.powerOn;
     }
 };
@@ -101,11 +115,26 @@ struct Record {
     // afterChangeSlot(slot, previousSlot, bool)). The host's MixConsole history is the safety net; our own
     // receipt undo (which can only load "empty") is not offered for a replace.
     bool replaced = false;
+    bool verifiedLoad = false, deferredJournal = false;
 };
 
 static std::shared_ptr<Record>& owned() {
     static auto* p = new std::shared_ptr<Record>();
     return *p;
+}
+static bool settledLoad() {
+    const auto& r = owned();
+    return r && r->verifiedLoad && r->loadedInstance.get() &&
+           (!r->deferredJournal || pendingReply.lastCommittedSlot() == r->number);
+}
+static bool confirmedHistoryPeer(uint64_t id, unsigned matches,
+                                 const plugin_recovery_disposition::Context& current) {
+    const auto& r = owned();
+    if (!r || r->request.action != Action::Load) return false;
+    const auto& s = r->request.scope;
+    return plugin_recovery_disposition::settledPeerForHistory(
+        current, {s.epoch, (uintptr_t)s.root, (uintptr_t)r->original.project.get()},
+        r->number, id, matches, settledLoad(), s.pid == GetCurrentProcessId());
 }
 static unsigned long long pendingSerial() { return owned() ? owned()->number : 0; }
 static BridgeUnknown* ownerCanonical() { return owned() ? owned()->original.project.get() : nullptr; }
@@ -126,7 +155,8 @@ static bool sameActiveProject(const Request& request) {
 }
 
 static bool synthSlot(const Request& request, const Snapshot& observation, uintptr_t image,
-                      uintptr_t& owner, uintptr_t& device, project_track_tree::TrackRoute& route) {
+                      uintptr_t& owner, uintptr_t& device, project_track_tree::TrackRoute& route,
+                      uintptr_t* controllerID) {
     Ref project(currentProjectOwned());
     if (!project || uintptr_t(project.get()) != request.scope.root) return false;
     uintptr_t primary = 0;
@@ -145,10 +175,21 @@ static bool synthSlot(const Request& request, const Snapshot& observation, uintp
     if (!canonical || canonical != observation.channelIdentity) return false;
     owner = receiver.slot;
     device = receiver.device;
+    if (controllerID && !receiver.empty && device) {
+        // Reuse the receiver already resolved for SetFx. Read only the identities,
+        // never a parameter table, and release all extra references before submit.
+        const auto roles = instrument_state_reader::borrowed(read, image, receiver);
+        instrument_state_reader::NativeOps api([&]{ return sameActiveProject(request); });
+        uintptr_t component = 0, controller = 0;
+        if (roles.complete && api.acquireOfficial(roles, component, controller)) {
+            Ref identity(pluginStandardIdentity(api.controller));
+            *controllerID = uintptr_t(identity.get());
+        }
+    }
     return owner != 0;
 }
 
-static bool captureSlotState(void* channels, const Request& request, Snapshot& out, const char*& error, project_track_tree::TrackRoute& route) {
+static bool captureSlotState(void* channels, const Request& request, Snapshot& out, const char*& error, project_track_tree::TrackRoute& route, bool checkPrevious) {
     error = "same_active_PID_root_and_scope_required";
     if (!sameActiveProject(request)) return false;
     const auto image = uintptr_t(GetModuleHandleW(nullptr));
@@ -160,8 +201,11 @@ static bool captureSlotState(void* channels, const Request& request, Snapshot& o
 
     error = "exact_SetFx_Insert_or_Synth_receiver_required";
     const bool instrument = request.kind == TargetKind::Instrument;
+    uintptr_t observedController = 0;
+    const bool guarded = checkPrevious && request.previous.present;
     if (instrument) {
-        if (!synthSlot(request, out, image, out.slotOwner, out.device, route)) return false;
+        if (!synthSlot(request, out, image, out.slotOwner, out.device, route,
+                       guarded ? &observedController : nullptr)) return false;
         out.parameter.reset(parameter(out.channel, "effectType"));
         if (out.device) out.instance.reset(pluginStandardIdentity((BridgeUnknown*)out.device));
     } else {
@@ -202,15 +246,23 @@ static bool captureSlotState(void* channels, const Request& request, Snapshot& o
     }
     if (!sameActiveProject(request) || !pluginSameProject(out.project.get()) ||
         pluginResolveChannel(channels, 0, out.channelIdentity.get()) != out.channel) return false;
+    if (guarded) {
+        NativePluginUID previous{};
+        error = plugin_target_guard::instanceChanged;
+        if (out.empty || !parsePluginCID(request.previousClass, &previous) || !pluginUIDEqual(previous, out.cid) ||
+            plugin_target_guard::compare(request.previous, GetCurrentProcessId(), request.scope.root,
+                                         uintptr_t(out.instance.get()), observedController)) return false;
+    }
     error = nullptr;
     return true;
 }
 
 // D104. Each read of existing slot state has an independent guarded
 // metadata window. It ends before journal, SetFx, power, or the next read.
-static bool capture(void* channels, const Request& request, Snapshot& out, const char*& error, project_track_tree::TrackRoute& route) {
+static bool capture(void* channels, const Request& request, Snapshot& out, const char*& error, project_track_tree::TrackRoute& route,
+                    bool checkPrevious = false) {
     bool ok=false;
-    auto read=[&]{NativeRegionCacheScope regions;ok=captureSlotState(channels,request,out,error,route);};
+    auto read=[&]{NativeRegionCacheScope regions;ok=captureSlotState(channels,request,out,error,route,checkPrevious);};
     if(!nativeGuardedWindow(read,"slot_snapshot")){error="slot_snapshot_host_fault";return false;}
     return ok;
 }
@@ -257,7 +309,7 @@ static void stateJson(FILE* file, const Snapshot* state) {
     fprintf(file, "{\"empty\":%s,\"class_id\":\"%s\",\"raw\":%.9g,\"device\":\"%llx\",\"instance\":\"%llx\",\"editor_open\":%s,"
                   "\"slot_power_on\":%s,\"processor_active\":%s",
             jsonBool(state->empty), cid, double(state->raw), (unsigned long long)state->device,
-            (unsigned long long)uintptr_t(state->instance.get()), state->editorKnown ? jsonBool(state->editorOpen) : "null",
+            (unsigned long long)(state->instance ? uintptr_t(state->instance.get()) : state->releasedInstanceToken), state->editorKnown ? jsonBool(state->editorOpen) : "null",
             state->powerKnown ? jsonBool(state->powerOn) : "null",
             state->activationKnown ? jsonBool(state->processorActive()) : "null");
     if (state->activationKnown) {
@@ -308,7 +360,8 @@ static void emit(FILE* file, const Request& request, const Snapshot* state, cons
                   "\"requires_foreground_ui\":%s,\"native_undo_verified\":false,\"slot_power_on_submitted\":%s,"
                   "\"slot_power_contract\":\"after_SetFx_slot_on_set_like_host_handler_0x1d45eef\",\"after\":",
             jsonBool(ok), jsonBool(!submitted), jsonBool(submitted), jsonBool(verified), receipt, jsonBool(released),
-            jsonBool(unknown), jsonBool(submitted && request.action == Action::Load), focus, prefs, requiresUI ? "true" : "null",
+            jsonBool(unknown), !submitted || request.action != Action::Load ? "false" :
+            state && state->editorKnown ? jsonBool(!state->editorOpen) : "null", focus, prefs, requiresUI ? "true" : "null",
             jsonBool(powerSubmitted));
     stateJson(file, state);
     if (receipt) {
@@ -328,20 +381,8 @@ static void emit(FILE* file, const Request& request, const Snapshot* state, cons
     if (owned() && owned()->replaced && sameScope(request, owned()->request)) {
         fputs(",\"replaced\":", file);
         stateJson(file, &owned()->original);
-        // d42 live (build 44): undo_mixconsole_step after a bridge replace left the NEW plug-in (as a new instance) and did
-        // not bring the replaced one back. Until the MixConsole history object is read, no undo route is claimed.
-        // Build 45 (d42 second half): the MixConsole Undo does restore the replaced class (as a new instance) -- after
-        // the reply. The undo wire carries the slot clause, so the step waits for and verifies the slot content.
-        if (request.kind == TargetKind::Insert) {
-            char original[34]{};
-            instrumentLoadUidText(owned()->original.cid, original, sizeof(original));
-            const auto& s = request.scope;
-            fprintf(file, ",\"undo_route\":\"mixconsole_history\",\"replace_undo\":\"undo_mixconsole_step:expected_pid=%u:expected_root=%llx:track_id=%llx-%u:slot=%d:expect_cid=%s\",\"replace_undo_available\":true,"
-                          "\"replace_undo_verified_by\":\"slot_plugin_class_read_back_polled_up_to_2000ms\",\"replace_undo_note\":\"undoes the TOP MixConsole step: send it before any other MixConsole change; the replaced plug-in comes back as a new instance; whether its parameter values come back is not verified\"",
-                    s.pid, s.root, s.epoch, s.serial, s.index, original);
-        } else {
-            fputs(",\"undo_route\":null,\"replace_undo\":null,\"replace_undo_available\":false,\"replace_undo_note\":\"instrument slot: the MixConsole step verification reads Insert slots only\"", file);
-        }
+        fputs(",\"undo_route\":\"mixconsole_history\",\"replace_undo\":null,"
+              "\"replace_undo_note\":\"Only the matching mixer_undo receipt identifies this replacement. Parameter state is not inferred from the restored class.\"",file);
     }
     if (withParameters().limit && request.action == Action::Load) {
         if (ok && withParameters().channels) {
@@ -369,10 +410,11 @@ static bool matchesLoaded(const Record& record, const Snapshot& state) {
 // "No VST Instrument"). Same pinned entry, params block and empty-UID construction as the live-proven
 // rollback above (undo_scoped_plugin_load: Inserts x2, Synth x1, journal after_undo empty), generalised
 // from "our own receipt" to "the slot holds exactly the class the caller names". No receipt is created:
-// the removal is final for the bridge; restoring = plugin_load again (settings are not restored).
+// no bridge-side replay. Inserts with a fresh MixConsole witness can conditionally
+// undo that native step. Class verification alone cannot prove parameter restoration.
 static void emitClear(FILE* file, const Request& request, const Snapshot* before, const Snapshot* after,
                       const char* error, bool ok, bool submitted, bool verified, bool alreadyEmpty, bool unknown,
-                      const char* focus = "null", const char* prefs = "null", bool editorOpen = false) {
+                      const char* focus = "null", const char* prefs = "null") {
     char removed[34]{};
     if (before && !before->empty) instrumentLoadUidText(before->cid, removed, sizeof(removed));
     fprintf(file, "\"ok\":%s,\"operation\":\"clear_scoped_plugin_slot\",\"section\":\"%s\",\"read_only\":%s,"
@@ -382,9 +424,10 @@ static void emitClear(FILE* file, const Request& request, const Snapshot* before
                   "\"requires_foreground_ui\":%s,\"native_undo_verified\":false,\"settings_restorable\":false,"
                   "\"removed_class_id\":",
             jsonBool(ok), section(request.kind), jsonBool(!submitted), jsonBool(submitted), jsonBool(verified),
-            jsonBool(alreadyEmpty), jsonBool(unknown), jsonBool(submitted), focus, prefs, editorOpen ? "true" : "null");
+            jsonBool(alreadyEmpty), jsonBool(unknown), jsonBool(submitted), focus, prefs, "null");
     if (removed[0]) jsonString(file, removed);
     else fputs("null", file);
+    fprintf(file, ",\"editor_was_open\":%s", before && before->editorKnown ? jsonBool(before->editorOpen) : "null");
     fputs(",\"before\":", file);
     stateJson(file, before);
     fputs(",\"after\":", file);
@@ -394,22 +437,27 @@ static void emitClear(FILE* file, const Request& request, const Snapshot* before
     fputc('}', file);
 }
 
+#include "p0_plugin_editor_native.inc"
+
 static void runClear(FILE* file, void* channels, unsigned long long id, const Request& request) {
     native_phases::next("clear_check");
     const auto image = uintptr_t(GetModuleHandleW(nullptr));
     auto read = [](uintptr_t address, void* output, size_t size) { return nativeWindowContextRead(address, output, size); };
     const char* error = nullptr;
-    // No scoped load may be in flight or awaiting retain/undo (that path owns the same SetFx machinery).
-    if (owned()) {
+    // A verified load owns a cleanup reference. Only the exact instance being
+    // cleared loses that reference, immediately before the requested SetFx.
+    const auto peer = pendingSerial();
+    if (peer && (!settledLoad() || owned()->request.scope.root != request.scope.root ||
+                 owned()->request.scope.epoch != request.scope.epoch)) {
         emitClear(file, request, nullptr, nullptr, "settle_scoped_plugin_load_receipt_before_clear",
                   false, false, false, false, false);
         return;
     }
-    // Stricter than load: no blocker AND no advisory recovery record (an old retained load receipt may hold
-    // a strong reference to the very instance this would destroy).
+    // Verified advisory peers are harmless. Unknown results, foreign roots,
+    // other pending mutations and incomplete inventories still block.
     {
         const auto inventory = collectNativeEditInventory(NativeEditConflictDomain::MixerParameter);
-        if (!inventory.ownerVerified || inventory.blockers.any() || inventory.recoveries.count ||
+        if (!inventory.ownerVerified || !pendingOnly(peer) ||
             inventory.recoveries.overflow || !p0_insert_slots::notRecording()) {
             emitClear(file, request, nullptr, nullptr, "resolve_pending_changes_before_SetFx_clear",
                       false, false, false, false, false);
@@ -448,18 +496,12 @@ static void runClear(FILE* file, void* channels, unsigned long long id, const Re
         emitClear(file, request, &before, nullptr, plugin_target_guard::instanceChanged, false, false, false, false, false);
         return;
     }
-    if (!before.editorKnown || before.editorOpen) {
-        // Same precondition as the proven background undo: the host would otherwise close a visible window.
-        emitClear(file, request, &before, nullptr, "verified_closed_plugin_editor_required_for_background_clear",
-                  false, false, false, false, false, "null", "null", before.editorKnown && before.editorOpen);
-        return;
-    }
     const auto foreground = GetForegroundWindow();
     unsigned char preferencesBefore[2]{};
     native_phases::next("journal_prepare");
     const bool prepared=volume_wal::writer.pluginActive(id);
-    if (!read(image + 0x75ee7f0, preferencesBefore, sizeof(preferencesBefore)) ||
-        !(prepared ? takePrepared(id,request,0,"before_clear",before.cid,before,foreground,preferencesBefore)
+    const bool prefsBeforeKnown = read(image + 0x75ee7f0, preferencesBefore, sizeof(preferencesBefore));
+    if (!(prepared ? takePrepared(id,request,0,"before_clear",before.cid,before)
                    : journal(request,id,0,"before_clear",before.cid,&before))) {
         emitClear(file, request, &before, nullptr, prepared?"SetFx_clear_context_changed_during_journal":"durable_SetFx_clear_write_ahead_required",
                   false, false, false, false, false);
@@ -467,9 +509,10 @@ static void runClear(FILE* file, void* channels, unsigned long long id, const Re
     }
     native_phases::next("capture_confirm");
     Snapshot confirmed;
-    if (!capture(channels, request, confirmed, error, route) || !before.sameState(confirmed) || owned() ||
-        !pendingOnly(0) || !p0_insert_slots::notRecording() || bridgeStopping || foreground != GetForegroundWindow()) {
-        emitClear(file, request, &before, nullptr, "SetFx_slot_transport_or_foreground_changed_before_clear",
+    if (!capture(channels, request, confirmed, error, route) || !before.sameState(confirmed, false) ||
+        pendingSerial() != peer || (peer && !settledLoad()) || !pendingOnly(peer) ||
+        !p0_insert_slots::notRecording() || bridgeStopping) {
+        emitClear(file, request, &before, nullptr, "SetFx_slot_or_transport_changed_before_clear",
                   false, false, false, false, false);
         return;
     }
@@ -478,9 +521,50 @@ static void runClear(FILE* file, void* channels, unsigned long long id, const Re
     // Do not keep the plug-in pinned across its destruction: drop the instance reference first.
     native_phases::next("clear_release");
     const auto removedCid = confirmed.cid;
+    const auto instance = confirmed.instance.get();
+    const auto project = confirmed.project.get();
+    if (peer && (owned()->original.project.get() != project ||
+                 owned()->original.instance.get() == instance)) {
+        emitClear(file, request, &before, nullptr, "settle_original_instance_reference_before_clear",
+                  false, false, false, false, false);
+        return;
+    }
+    // The inventory above required a committed load. Check exact identities
+    // again before releasing any retained instance, including a moved insert.
+    auto matching = [&](const PluginReceipt& r) {
+        return r.number && r.instance == instance && r.project == project && r.epoch == request.scope.epoch;
+    };
+    for (const auto& r : pluginReceipts) if (matching(r) &&
+            (!r.loadVerifiedAndJournalCommitted || !pluginUIDEqual(r.cid, removedCid))) {
+        emitClear(file, request, &before, nullptr, "original_cleanup_identity_changed_before_clear",
+                  false, false, false, false, false);
+        return;
+    }
+    if (!releaseEditorForSetFx(file, confirmed)) {
+        emitClear(file, request, &before, nullptr, "plugin_editor_input_or_drop_in_progress",
+                  false, false, false, false, false);
+        return;
+    }
+    fputs("\"released_matching_load_receipts\":[", file);
+    bool printed = false;
+    if (peer && owned()->loadedInstance.get() == instance) {
+        fprintf(file,"{\"kind\":\"scoped\",\"id\":\"%llu\"}",peer);
+        printed = true;
+        clear();
+    }
+    for (auto& r : pluginReceipts) if (matching(r)) {
+        fprintf(file,"%s{\"kind\":\"insert\",\"id\":\"%llu\"}",printed ? "," : "",r.number);
+        printed = true;
+        releasePluginReceipt(r);
+    }
+    fputs("],",file);
+    before.releasedInstanceToken = uintptr_t(before.instance.get());
     confirmed.instance.reset();
     before.instance.reset();
     uintptr_t returned = 0;
+    mixconsole_history::resetInsertGuard();
+    const auto clearHead = mixconsole_history::head();
+    if (bridge_edit::fault().any) { emitClear(file,request,&before,nullptr,"history_read_host_fault",false,false,false,false,false);return; }
     native_phases::next("setfx");
     if (!submitGuarded(confirmed.slotOwner, &empty, &returned)) {
         // An access violation inside the host's own teardown: never retried, state unknown. The caller must
@@ -499,22 +583,22 @@ static void runClear(FILE* file, void* channels, unsigned long long id, const Re
     const auto afterFocus = GetForegroundWindow();
     const bool focusSame = foreground == afterFocus;
     unsigned char preferencesAfter[2]{};
-    const bool prefsKnown = read(image + 0x75ee7f0, preferencesAfter, sizeof(preferencesAfter));
+    const bool prefsKnown = prefsBeforeKnown && read(image + 0x75ee7f0, preferencesAfter, sizeof(preferencesAfter));
     const bool prefsSame = prefsKnown && ! compat_pins::compare(preferencesAfter, preferencesBefore, sizeof(preferencesAfter));
     const bool recorded = journal(request, id, 0, "after_clear", removedCid, stable ? &after : nullptr);
     native_phases::next("emit");
-    const bool okay = verified && recorded && focusSame && prefsSame;
+    const bool okay = verified && recorded;
     const bool unknown = !stable || (!verified && !after.empty);
     const char* failure = !stable ? "SetFx_clear_slot_unreadable_after_submit" :
                           !verified ? "SetFx_clear_independent_readback_not_empty" :
-                          !recorded ? "SetFx_clear_after_journal_failed" :
-                          !focusSame ? "foreground_changed_during_SetFx_clear" :
-                          !prefsSame ? "preferences_changed_or_unobserved_during_SetFx_clear" : nullptr;
+                          !recorded ? "SetFx_clear_after_journal_failed" : nullptr;
+    if (verified && recorded && request.kind==TargetKind::Insert)
+        mixconsole_history::transferWitness(file, clearHead, id, after.slotOwner, false,
+        request.scope.pid, request.scope.root, request.scope.epoch, request.scope.serial, request.scope.index, 0, removedCid, nullptr,0);
     emitClear(file, request, &before, stable ? &after : nullptr, failure, okay, true, verified, false, unknown,
               foreground || afterFocus ? jsonBool(focusSame) : "null", prefsKnown ? jsonBool(prefsSame) : "null");
 }
 
-#include "p0_plugin_editor_native.inc"
 
 static void run(FILE* file, void* channels, unsigned long long id, const char* operation) {
     Request request;
@@ -532,7 +616,7 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
     native_phases::next("plugin_check");
     const auto queryStart=std::chrono::steady_clock::now();
     const bool isActiveProject = sameActiveProject(request);
-    if (!isActiveProject && request.action != Action::Retain) {
+    if (!isActiveProject && request.action != Action::Retain && request.action != Action::EditorClose) {
         emit(file, request, nullptr, "invalid_or_stale_scoped_SetFx_request");
         return;
     }
@@ -549,6 +633,12 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
     if (!host || GetWindowThreadProcessId(host, nullptr) != GetCurrentThreadId() ||
         !p0_background_plugin_load_profile::binary(image, read)) {
         emit(file, request, nullptr, "pinned_SetFx_binary_and_host_dispatch_thread_required");
+        return;
+    }
+    if (!isActiveProject && request.action == Action::EditorClose) {
+        // Only stale receipt cleanup is possible for a closed project. No hidden project switch.
+        if (request.scope.pid == GetCurrentProcessId()) runEditorClose(file, channels, id, request);
+        else emit(file, request, nullptr, "invalid_or_stale_scoped_SetFx_request");
         return;
     }
     if (!isActiveProject) {
@@ -626,7 +716,7 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
     project_track_tree::TrackRoute route;
     Snapshot before;
     native_phases::next("capture_before");
-    if (!capture(channels, request, before, error, route)) { emit(file, request, nullptr, error); return; }
+    if (!capture(channels, request, before, error, route, loading)) { emit(file, request, nullptr, error); return; }
     NativePluginUID wanted{};
     native_phases::next("class_check");
     const auto checked=std::chrono::steady_clock::now();
@@ -655,19 +745,17 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
                 return;
             }
             Snapshot confirmed;
-            if (!capture(channels, request, confirmed, error, route) || !before.sameState(confirmed) || pendingSerial() != receipt) {
+            if (!capture(channels, request, confirmed, error, route) || !before.sameState(confirmed, false) || pendingSerial() != receipt) {
                 emit(file, request, nullptr, "SetFx_target_changed_during_settlement");
                 return;
             }
             const bool desired = request.action == Action::Undo ? originalEmpty : !originalEmpty;
+            if (desired && record->replaced && request.action==Action::Retain)
+                mixconsole_history::confirmInsert(file,receipt,request,confirmed.slotOwner,
+                    uintptr_t(confirmed.instance.get()),confirmed.cid);
             clear();
             emit(file, request, &confirmed, desired ? nullptr : "original_empty_slot_observed_receipt_released",
                  desired, false, desired, true);
-            return;
-        }
-        if (!before.editorKnown || before.editorOpen) {
-            emit(file, request, &before, "verified_closed_original_plugin_editor_required_for_background_undo",
-                 false, false, false, false, false, "null", "null", before.editorKnown && before.editorOpen);
             return;
         }
     }
@@ -676,8 +764,8 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
     unsigned char preferencesBefore[2]{};
     native_phases::next("journal_prepare");
     const bool prepared=volume_wal::writer.pluginActive(id);
-    if (!read(image + 0x75ee7f0, preferencesBefore, sizeof(preferencesBefore)) ||
-        !(prepared ? takePrepared(id,request,receipt,"before_load",wanted,before,foreground,preferencesBefore)
+    const bool prefsBeforeKnown = read(image + 0x75ee7f0, preferencesBefore, sizeof(preferencesBefore));
+    if (!(prepared ? takePrepared(id,request,receipt,"before_load",wanted,before)
                    : journal(request,id,receipt,loading?"before_load":"before_undo",wanted,&before))) {
         emit(file,request,&before,prepared?"SetFx_context_changed_during_journal":"durable_scoped_SetFx_write_ahead_required");
         return;
@@ -685,10 +773,15 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
     native_phases::next("capture_confirm");
     const auto journaled=std::chrono::steady_clock::now();
     Snapshot confirmed;
-    if (!capture(channels, request, confirmed, error, route) || !before.sameState(confirmed) ||
-        (request.requireEmpty && !confirmed.empty) || !pendingOnly(loading ? 0 : receipt) || !p0_insert_slots::notRecording() || bridgeStopping || foreground != GetForegroundWindow()) {
-        emit(file,request,nullptr,prepared || request.requireEmpty ?
-             "SetFx_prepared_target_changed_before_submit":"SetFx_slot_transport_or_foreground_changed_before_submit");
+    if (!capture(channels, request, confirmed, error, route, loading) || !before.sameState(confirmed, false) ||
+        (request.requireEmpty && !confirmed.empty) || !pendingOnly(loading ? 0 : receipt) || !p0_insert_slots::notRecording() || bridgeStopping) {
+        emit(file,request,nullptr,(error && !strcmp(error,plugin_target_guard::instanceChanged)) ? error :
+             (prepared || request.requireEmpty ? "SetFx_prepared_target_changed_before_submit" :
+              "SetFx_slot_or_transport_changed_before_submit"));
+        return;
+    }
+    if (!confirmed.empty && !releaseEditorForSetFx(file, confirmed)) {
+        emit(file, request, &before, "plugin_editor_input_or_drop_in_progress");
         return;
     }
     if (loading) {
@@ -705,7 +798,12 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
     // A replace skips the host's "replace the plug-in?" question (the same flag the clear uses); the
     // MixConsole history entry, not the question, is what makes it reversible.
     native_phases::next("setfx");
+    const bool watchInsert=loading && record->replaced;
+    mixconsole_history::resetInsertGuard();
+    const auto replaceHead=watchInsert ? mixconsole_history::head() : mixconsole_history::Head{};
+    if (bridge_edit::fault().any) { emit(file,request,nullptr,"history_read_host_fault");return; }
     const auto nativeStart=std::chrono::steady_clock::now();
+    record->verifiedLoad = false;  // never carry a previous verdict through another mutation
     const auto returned = submit(confirmed.slotOwner, loading ? wanted : empty, !loading || record->replaced);
     const auto nativeEnd=std::chrono::steady_clock::now();
 
@@ -740,28 +838,24 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
     const auto afterFocus = GetForegroundWindow();
     const bool focusSame = foreground == afterFocus;
     unsigned char preferencesAfter[2]{};
-    const bool prefsKnown = read(image + 0x75ee7f0, preferencesAfter, sizeof(preferencesAfter));
+    const bool prefsKnown = prefsBeforeKnown && read(image + 0x75ee7f0, preferencesAfter, sizeof(preferencesAfter));
     const bool prefsSame = prefsKnown && ! compat_pins::compare(preferencesAfter, preferencesBefore, sizeof(preferencesAfter));
     const auto finalizing=std::chrono::steady_clock::now();
-    const bool canDefer=loading&&stillOwned&&stable&&verified&&!after.empty&&focusSame&&prefsSame&&
-                         after.editorKnown&&!after.editorOpen&&powerSettled;
+    const bool canDefer=loading&&stillOwned&&stable&&verified&&!after.empty&&powerSettled;
     native_phases::next("journal_complete");
     const bool recorded = journal(request, id, receipt, loading ? "after_load" : "after_undo", wanted, stable ? &after : nullptr,canDefer);
     native_phases::next("settle");
     const bool release = stillOwned && recorded && stable && after.empty;
     if (release) clear();
     const bool open = stable && after.editorKnown && after.editorOpen;
-    const bool editorSettled = !loading || (stable && after.editorKnown && !after.editorOpen);
-    const bool okay = stillOwned && recorded && verified && stable && focusSame && prefsSame && editorSettled && powerSettled;
+    const bool okay = stillOwned && recorded && verified && stable && powerSettled;
     const bool resultUnknown = !stillOwned || !recorded || !stable || (!verified && !after.empty);
+    record->verifiedLoad = loading && okay && !resultUnknown;
+    record->deferredJournal = pendingReply.hasAfterJournal();
     const char* failure = !stillOwned ? "SetFx_owner_lost_after_submit" :
                           !recorded ? "SetFx_after_journal_failed" :
                           !verified ? "SetFx_independent_readback_not_verified" :
                           !stable ? "slot_changed_during_post_load_power_on" :
-                          !focusSame ? "foreground_changed_during_SetFx" :
-                          !prefsSame ? "preferences_changed_or_unobserved_during_SetFx" :
-                          open ? "plugin_editor_observed_open_after_scoped_SetFx" :
-                          !editorSettled ? "plugin_editor_state_unverified_after_scoped_SetFx" :
                           !powerSettled ? p0_background_plugin_load_power::failure(loading, after.power()) : nullptr;
     native_phases::next("emit");
     const auto elapsed=[](auto a,auto b)->long long{return std::chrono::duration_cast<std::chrono::microseconds>(b-a).count();};
@@ -773,6 +867,10 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
     fprintf(file,"\"post_journal_at_publication\":%s,",jsonBool(canDefer&&pendingReply.hasAfterJournal()));
     const auto setFxUs=std::chrono::duration_cast<std::chrono::microseconds>(nativeEnd-nativeStart).count();
     fprintf(file,"\"setfx_call_us\":%lld,",static_cast<long long>(setFxUs));
+    if (watchInsert && stillOwned && verified && stable && recorded) {
+        mixconsole_history::transferWitness(file,replaceHead,id,after.slotOwner,true,request.scope.pid,request.scope.root,request.scope.epoch,
+            request.scope.serial,request.scope.index,uintptr_t(after.instance.get()),record->original.cid,&after.cid,request.trackRef);
+    }
     emit(file, request, stable ? &after : nullptr, failure, okay, true, verified, release, resultUnknown,
          foreground || afterFocus ? jsonBool(focusSame) : "null", prefsKnown ? jsonBool(prefsSame) : "null", open,
          powerSubmitted);

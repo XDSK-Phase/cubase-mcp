@@ -302,7 +302,7 @@ static void start(FILE* f, const char* arg) {
     struct Hold { BridgeUnknown* p; ~Hold() { if (p) p->release(); } } hold{project};
     const auto image = (uintptr_t)GetModuleHandleW(nullptr);
     if (receipt.valid) { controlError(f, "previous_render_in_place_receipt_must_be_retained_or_undone"); return; }
-    if (collectNativeOrdinaryEditPending().any()) {
+    if (collectNativeOrdinaryEditInventory().blockers.any()) {
         controlError(f, "finish_pending_receipts_before_render_in_place");
         return;
     }

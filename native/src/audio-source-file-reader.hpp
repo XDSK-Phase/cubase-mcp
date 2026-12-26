@@ -111,7 +111,7 @@ static void operation(FILE*f,const char*arg){
   // Every byte match still runs. End before property emission or callbacks.
   const bool propertiesProfile=[&]{ NativeRegionCacheScope regions; return p0_audio_event_properties::profile(base); }();
   if(propertiesProfile && p0_audio_event_properties::linearGain(after.payload.gainBits)>=0){
-    fputs(",\"properties\":",f);p0_audio_event_properties::emitProperties(f,after);
+    fputs(",\"properties\":",f);p0_audio_event_properties::emitProperties(f,{&after},&propertyFrame);
   }
   native_phases::next("detail_fades");
   // D153: reuse only span queries across this pure profile check.

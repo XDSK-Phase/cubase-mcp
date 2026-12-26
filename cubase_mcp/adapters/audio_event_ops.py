@@ -197,7 +197,7 @@ def overlapping_events(
 def _overlap_note(project: Project, hits: list[dict[str, Any]], what: str) -> dict[str, Any]:
     ids = [f"{project.id}.{h['event_ref']}" for h in hits]
     stacked = [i for i, h in zip(ids, hits) if h["same_start"]]
-    note = (f"{what} overlaps {', '.join(ids)} on the same track; where events overlap Cubase plays the top one"
+    note = (f"{what} overlaps {', '.join(ids)} on the same track"
             + (f" ({', '.join(stacked)} starts at the same time: the two are stacked)" if stacked else "") + ".")
     return {"overlaps": ids, "overlap_note": note}
 
@@ -241,6 +241,7 @@ def _settle_p0_audio_receipt(
     undo_op: str,
     undo_reply: dict[str, Any] | None = None,
     kept: dict[str, Any] | None = None,
+    allow_legacy_undo: bool = True,
 ) -> tuple[bool, str | None, str | None]:
     """Validate and settle a verified P0 Audio Event receipt (`expected_entry` + `expected_request_id`).
 
@@ -267,7 +268,7 @@ def _settle_p0_audio_receipt(
     if txn.rolled_back(reply):
         return False, None, (reply.get("error") or "Cubase refused part of this edit") +             " - the whole edit was rolled back; nothing changed."
     if not verified:
-        if (reply.get("submitted") is True and isinstance(entry, str) and _HANDLE.fullmatch(entry)
+        if (allow_legacy_undo and reply.get("submitted") is True and isinstance(entry, str) and _HANDLE.fullmatch(entry)
                 and type(source_request) is int and not txn.retained(kept)):
             try:
                 undone = session.call(
@@ -347,15 +348,22 @@ def delete_audio_events(
     # receipt to settle, so such events are refused here before anything is selected or written.
     # Build 59: only targets overlapping another event on the same track can be crossfade-linked (skip isolated events),
     # and check all overlapped targets in ONE read_batch exchange instead of N serial exchanges.
-    if project.supports(_FADES_INSPECT):
+    linked = [f"{project.id}.{ref}" for ref in refs if states.get(ref, {}).get("crossfade_linked") is True]
+    if not linked and project.supports(_FADES_INSPECT):
         by_track: dict[tuple[int, ...], list[dict]] = {}
         for row in rows:
             if isinstance(row, dict) and isinstance(row.get("event_path"), list) and row["event_path"]:
                 by_track.setdefault(tuple(row["event_path"][:-1]), []).append(row)
+        # An unobserved direct event may be the other half. An unrelated
+        # Audio Part or MIDI Part never requires a fade probe on this path.
+        unknown_peers = any(isinstance(row, dict) and row.get("kind") == "audio_event"
+                            for row in (snapshot.get("not_compared") or []))
         overlapped_refs: list[str] = []
         for path, ref in targets:
             row = states.get(ref)
-            if not isinstance(row, dict):
+            if isinstance(row, dict) and row.get("crossfade_linked") is False:
+                continue
+            if not isinstance(row, dict) or unknown_peers:
                 overlapped_refs.append(ref)
                 continue
             peers = by_track.get(tuple(path[:-1]), ()) if path else rows
@@ -371,7 +379,6 @@ def delete_audio_events(
                 has_ov = True
             if has_ov:
                 overlapped_refs.append(ref)
-        linked = []
         if overlapped_refs:
             fade_wires = [f"{_FADES_INSPECT}:{project.wire}:event_id={ref}" for ref in overlapped_refs]
             batch_replies: list[dict] | None = None
@@ -384,24 +391,30 @@ def delete_audio_events(
                 except BridgeError:
                     batch_replies = None
             for idx, ref in enumerate(overlapped_refs):
+                fades = None
                 if batch_replies is not None:
-                    fades = batch_replies[idx]
-                    if fades.get("ok") is True and fades.get("crossfade_linked") is True:
-                        linked.append(f"{project.id}.{ref}")
-                else:
+                    reply = batch_replies[idx]
+                    # Current native read_batch items use the same properties
+                    # envelope as a single inspect. Also accept legacy flat rows.
+                    fields = reply.get("properties", reply)
+                    if (reply.get("ok") is True and isinstance(fields, dict)
+                            and fields.get("event_ref", ref if fields is reply else None) == ref
+                            and isinstance(fields.get("crossfade_linked"), bool)):
+                        fades = fields
+                if fades is None:
                     try:
                         fades = read_audio_event_fades(session, project, ref)
                     except BridgeError:
-                        continue  # unreadable fades: the native delete keeps its own verification
-                    if fades.get("crossfade_linked") is True:
-                        linked.append(f"{project.id}.{ref}")
-        if linked:
-            raise ValueError(
-                f"Nothing was deleted: audio event(s) {linked} are part of a crossfade, and deleting a crossfaded event "
-                "cannot be verified by the bridge. Remove the crossfade first (in Cubase: select the events, Audio > "
-                "Remove Fades), or delete the events in Cubase itself; then re-read with arrangement_read and retry "
-                "audio_events_delete(events=[...]) with events that are not crossfaded.")
-
+                        continue  # the native command still has its own link guard
+                if fades.get("crossfade_linked") is True:
+                    linked.append(f"{project.id}.{ref}")
+    if linked:
+        raise ValueError(
+            f"Nothing was deleted: audio event(s) {linked} are part of a crossfade, and deleting a crossfaded event "
+            "cannot be verified by the bridge. For an isolated pair, select just those events, then "
+            "audio_event_edit(action='remove_crossfade', event=left_id, right_event=right_id). "
+            "Otherwise use Cubase's fade controls. Read arrangement_read before retrying "
+            "audio_events_delete(events=[...]) with events that are not crossfaded.")
     prefix = f"{_DELETE_OPERATION}:{project.wire}:targets="
     batches: list[list[tuple[str, str]]] = [[]]
     size = len(prefix)
@@ -418,19 +431,55 @@ def delete_audio_events(
         batches[-1].append((ref, item))
 
     result: dict = {"status": "applied", "project_id": project.id, "deleted_event_ids": [], "operations": []}
-    for batch in batches:
+    if snapshot.get("not_compared"):
+        result["not_compared"] = snapshot["not_compared"]
+    def failed(index, outcome, request_id, error, *, pending=False, retain=False):
+        # A refusal, rollback or timeout applies only to the last native
+        # group. Never describe a committed prefix as "not submitted".
+        failed_ids = [f"{project.id}.{ref}" for ref, _ in batches[index]]
+        detail = dict(status="incomplete", outcome=outcome, request_id=request_id,
+                      events=failed_ids, index=index, stage="retain" if retain else "delete")
+        not_sent = [f"{project.id}.{ref}" for batch in batches[index+1:] for ref, _ in batch]
+        if not retain and outcome == "not_submitted":
+            not_sent = failed_ids + not_sent
+        if retain:
+            detail["retain_request_id"] = request_id
+            detail["request_id"] = result["operations"][-1]["request_id"]
+            detail["automatic_retry_allowed"] = False
+        if pending:
+            detail["receipt_pending"] = True
+        out = dict(result, status="incomplete", outcome=outcome, failed_batch=detail,
+                   failed_batch_outcome=outcome, not_sent_event_ids=not_sent, error=error)
+        for key in ("request_id","retain_request_id"):
+            if detail.get(key) is not None:
+                out[key] = detail[key]
+        if pending:
+            out.update(receipt_preserved=True, receipt_pending=True)
+        if outcome == "unknown":
+            out.update(result_unknown=True, automatic_retry_allowed=False)
+        if result["deleted_event_ids"]:
+            out.update(written=True, automatic_retry_allowed=False)
+            if not retain:
+                out.update(status="partial", outcome="partial")
+                if not pending and outcome in ("rolled_back", "not_submitted"):
+                    # No ambiguity about earlier groups. No need to stop
+                    # unrelated steps, but never replay the whole deletion.
+                    out["receipt_pending"] = False
+        return out
+
+    for index, batch in enumerate(batches):
         refs = [ref for ref, _ in batch]
         try:
             reply, kept = _p0_write(session, project, prefix + "|".join(item for _, item in batch), _DELETE_RETAIN,
                                     "audio_delete_request_id", checkpoint)
         except BridgeError as exc:
-            return dict(result, status="incomplete", outcome=exc.outcome, request_id=exc.request_id, error=str(exc))
+            return failed(index, exc.outcome, exc.request_id, str(exc), pending=bool(exc.pending_batch))
         if txn.outcome_unknown(reply):
-            return dict(result, status="incomplete", outcome="unknown", request_id=reply.get("id"),
-                        error=txn.unknown_text(reply))
+            return failed(index, "unknown", reply.get("id"), txn.unknown_text(reply),
+                          pending=reply.get("receipt_preserved") is True)
         if txn.rolled_back(reply):
-            return dict(result, status="incomplete", outcome="rolled_back", request_id=reply.get("id"),
-                        error=(reply.get("error") or "Cubase refused the deletion") + " - rolled back; nothing changed.")
+            return failed(index, "rolled_back", reply.get("id"),
+                          (reply.get("error") or "Cubase refused the deletion") + " - this group was rolled back.")
 
         request_id, source_request = reply["id"], reply.get("audio_delete_request_id")
         entry = reply.get("owned_entry")
@@ -448,14 +497,12 @@ def delete_audio_events(
             or type(source_request) is not int
             or source_request != request_id
         ):
-            return dict(
-                result,
-                status="incomplete",
-                outcome="not_submitted" if reply.get("submitted") is False else "unknown",
-                request_id=request_id,
-                receipt_preserved=reply.get("receipt_preserved") is True,
-                error=reply.get("error") or "Cubase did not verify the requested deletion and its history entry.",
-            )
+            empty = (reply.get("submitted") is False and not reply.get("result_unknown")
+                     and not reply.get("effect_verified") and not reply.get("submit_count")
+                     and not reply.get("deleted_event_refs") and not reply.get("receipt_preserved"))
+            return failed(index, "not_submitted" if empty else "unknown", request_id,
+                          reply.get("error") or "Cubase did not verify this group's deletion and history entry.",
+                          pending=reply.get("receipt_preserved") is True)
 
         ids = [f"{project.id}.{ref}" for ref in refs]
         result["deleted_event_ids"].extend(ids)
@@ -466,22 +513,50 @@ def delete_audio_events(
             if not (isinstance(kept, dict) and (kept.get("deferred_not_run") is not True or txn.retained(kept))):
                 kept = session.call(retention, writes=True)
         except BridgeError as exc:
-            return dict(
-                result,
-                status="incomplete",
-                outcome="applied_receipt_unconfirmed",
-                retain_request_id=exc.request_id,
-                error=str(exc),
-            )
+            operation["retain_request_id"] = exc.request_id
+            return failed(index, "applied_receipt_unconfirmed", exc.request_id,
+                          str(exc), retain=True, pending=bool(exc.pending_batch))
         operation["retain_request_id"] = kept.get("id")
         if kept.get("ok") is not True or kept.get("receipt_released") is not True:
-            return dict(
-                result,
-                status="incomplete",
-                outcome="applied_receipt_unconfirmed",
-                error=kept.get("error") or "The deletion applied, but its receipt was not released.",
-            )
+            return failed(index, "applied_receipt_unconfirmed", kept.get("id"),
+                          kept.get("error") or "The deletion applied, but its receipt was not released.",
+                          retain=True, pending=kept.get("receipt_preserved") is True)
         operation["receipt_released"] = True
+    return result
+
+
+def _property_target(ref: str) -> str:
+    """Internal reference is event or part.event, always scoped by the caller's project."""
+    part, sep, child = ref.partition(".")
+    if not _HANDLE.fullmatch(part) or sep and (part == child or not _HANDLE.fullmatch(child)):
+        raise ValueError("Invalid audio event reference.")
+    return f"part_id={part}:event_id={child}" if sep else f"event_id={ref}"
+
+
+def _property_identity(ref: str, props: Any) -> bool:
+    part, sep, child = ref.rpartition(".")
+    return (isinstance(props, dict) and props.get("event_ref") == child
+            and ((not sep and "part_ref" not in props)
+                 or (bool(sep) and props.get("part_ref") == part
+                     and props.get("parent_content_verified") is True
+                     and type(props.get("verified_part_children")) is int
+                     and props["verified_part_children"] > 0)))
+
+
+def _child_result(ref: str, result: dict, reply: Any, gain_db: float | None, muted: bool | None) -> dict:
+    if "." not in ref:
+        return result
+    from .audio_plan import _event_gain_matches
+    props = reply.get("after")
+    if _property_identity(ref, props):
+        result["after"] = {k: v for k, v in props.items() if k != "state_token"}
+        if (reply.get("effect_verified") is True and (muted is None or props.get("muted") is muted)
+                and (gain_db is None or _event_gain_matches(props, gain_db))):
+            return result
+    result.pop("after", None)
+    if result["status"] in ("applied", "no_change"):
+        result.update(status="incomplete", result_unknown=True, automatic_retry_allowed=False,
+                      error="The Audio Part child identity or property read-back did not match. Re-read the child.")
     return result
 
 
@@ -491,11 +566,9 @@ def read_audio_event_properties(
     event_ref: str,
 ) -> dict[str, Any]:
     """Read an audio event's gain (dB & native linear), mute state, and fresh state_token (f994+ bridge)."""
-    if not _HANDLE.fullmatch(event_ref):
-        raise ValueError("Invalid audio event reference.")
-    reply = session.call(f"{_PROPS_INSPECT}:{project.wire}:event_id={event_ref}")
+    reply = session.call(f"{_PROPS_INSPECT}:{project.wire}:{_property_target(event_ref)}")
     props = reply.get("properties")
-    if reply.get("ok") is not True or not isinstance(props, dict) or props.get("event_ref") != event_ref:
+    if reply.get("ok") is not True or not _property_identity(event_ref, props):
         raise BridgeError(
             reply.get("error") or "Cubase could not inspect audio event properties.",
             request_id=reply.get("id"),
@@ -743,6 +816,11 @@ def read_audio_event(
         "source_files": files,
         "state_token": row["state_token"],
     }
+    for key in ("crossfade_linked", "native_flags", "native_audio_flags", "selected"):
+        if key in row:
+            detail[key] = row[key]
+    if not bundle and geom.get("not_compared"):
+        detail["not_compared"] = geom["not_compared"]
     if not details:
         return detail
     if project.supports(_PROPS_INSPECT):
@@ -756,6 +834,11 @@ def read_audio_event(
         try:
             fades = dict(row["fades"]) if bundle else read_audio_event_fades(session, project, event_ref)
             fades.pop("state_token", None)
+            if fades.get("crossfade_linked") is True:
+                for side in ("next", "previous"):
+                    ref = fades.get(f"crossfade_{side}_ref")
+                    if isinstance(ref, str) and _HANDLE.fullmatch(ref) and ref != event_ref:
+                        fades[f"crossfade_{side}_event_id"] = f"{project.id}.{ref}"
             detail["fades"] = fades
         except BridgeError:
             pass
@@ -946,6 +1029,8 @@ def _settle_geometry(
     """Read the geometry reply and retain (or undo) its native receipt (`kept`: retained in the same transaction)."""
     request_id = str(reply["id"])
     result["request_id"] = request_id
+    if reply.get("not_compared"):
+        result["not_compared"] = reply["not_compared"]
     if type(reply.get("accepted_parent_boundary_seconds")) in (int, float):
         result["accepted_seconds"] = float(reply["accepted_parent_boundary_seconds"])
     after = reply.get("after") if isinstance(reply.get("after"), dict) else {}
@@ -1024,8 +1109,7 @@ def edit_audio_event_properties(
     checkpoint: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Edit an audio event's clip gain (-60..+24 dB) and/or mute state in one native transaction (f994+)."""
-    if not _HANDLE.fullmatch(event_ref):
-        raise ValueError("Invalid audio event reference.")
+    target = _property_target(event_ref)
     if gain_db is None and muted is None:
         raise ValueError("Specify gain_db (-60..+24) and/or muted (true/false).")
     if gain_db is not None and (type(gain_db) not in (int, float) or not math.isfinite(gain_db) or not -60.0 <= float(gain_db) <= 24.0):
@@ -1038,7 +1122,7 @@ def edit_audio_event_properties(
 
     gain_wire = "keep" if gain_db is None else f"{float(gain_db):.17g}"
     mute_wire = "keep" if muted is None else ("1" if muted else "0")
-    wire = f"{_PROPS_EDIT}:{project.wire}:event_id={event_ref}:gain_db={gain_wire}:muted={mute_wire}:token={token}"
+    wire = f"{_PROPS_EDIT}:{project.wire}:{target}:gain_db={gain_wire}:muted={mute_wire}:token={token}"
     result: dict[str, Any] = {"event_id": f"{project.id}.{event_ref}", "status": "incomplete"}
     try:
         reply, kept = _p0_write(session, project, wire, _PROPS_RETAIN, "audio_properties_request_id", checkpoint)
@@ -1047,6 +1131,8 @@ def edit_audio_event_properties(
         return result
 
     result["request_id"] = str(reply["id"]) if reply.get("id") is not None else None
+    if reply.get("not_compared"):
+        result["not_compared"] = reply["not_compared"]
     after = reply.get("after")
     if isinstance(after, dict):
         clean_after = dict(after)
@@ -1054,7 +1140,7 @@ def edit_audio_event_properties(
         result["after"] = clean_after
     if reply.get("ok") is True and reply.get("submitted") is False and reply.get("changed") is False:
         result["status"] = "no_change"
-        return result
+        return _child_result(event_ref, result, reply, gain_db, muted)
 
     ok, retain_id, err = _settle_p0_audio_receipt(
         session,
@@ -1064,6 +1150,7 @@ def edit_audio_event_properties(
         retain_op=_PROPS_RETAIN,
         undo_op=_PROPS_UNDO,
         kept=kept,
+        allow_legacy_undo="." not in event_ref,
     )
     if retain_id is not None:
         result["retain_request_id"] = retain_id
@@ -1071,7 +1158,7 @@ def edit_audio_event_properties(
         result["error"] = err
         return result
     result["status"] = "applied"
-    return result
+    return _child_result(event_ref, result, reply, gain_db, muted)
 
 
 def edit_audio_event_fades(
@@ -1152,16 +1239,20 @@ def edit_audio_events_many(
     state reads, one for every write + its receipt retain (one History entry); without: the same ops one by one.
     A fade that replaces a different non-zero fade takes the single-event two-step route."""
     fades = fade_in_seconds is not None or fade_out_seconds is not None
-    if not refs or len(set(refs)) != len(refs) or not all(_HANDLE.fullmatch(r) for r in refs):
+    if not refs or len(set(refs)) != len(refs) or (fades and not all(_HANDLE.fullmatch(r) for r in refs)):
         raise ValueError("Provide distinct audio event references.")
     if fades == (gain_db is not None or muted is not None):
         raise ValueError("Give fades (fade_in_seconds/fade_out_seconds) or properties (gain_db/muted), not both.")
     inspect = _FADES_INSPECT if fades else _PROPS_INSPECT
-    reads = [session.call(f"{inspect}:{project.wire}:event_id={r}") for r in refs]  # queued: one exchange
+    targets = {r: _property_target(r) for r in refs}
+    if (not fades and len(refs) > 1 and all("." not in ref for ref in refs)
+            and project.supports("audio_property_groups_v1")):
+        return _grouped_properties(session, project, refs, gain_db, muted, checkpoint)
+    reads = [session.call(f"{inspect}:{project.wire}:{targets[r]}") for r in refs]  # queued: one exchange
     states: dict[str, dict] = {}
     for r, reply in zip(refs, reads):
         props = reply.get("properties")
-        if reply.get("ok") is not True or not isinstance(props, dict) or props.get("event_ref") != r:
+        if reply.get("ok") is not True or not _property_identity(r, props):
             raise BridgeError(reply.get("error") or f"Cubase could not inspect audio event {r}.", request_id=reply.get("id"))
         states[r] = dict(props)
     queued: list[tuple[str, Any, Any]] = []
@@ -1169,7 +1260,8 @@ def edit_audio_events_many(
     done: list[dict[str, Any]] = []
 
     def _settle_row(r: str, reply: Any, kept: Any) -> dict[str, Any]:
-        return _settle_many_row(session, project, r, reply, kept, fades)
+        row = _settle_many_row(session, project, r, reply, kept, fades)
+        return _child_result(r, row, reply, gain_db, muted) if "." in r and row.get("request_id") else row
 
     for r in refs:
         token = states[r].get("state_token")
@@ -1188,7 +1280,7 @@ def edit_audio_events_many(
         else:
             gain_wire = "keep" if gain_db is None else f"{float(gain_db):.17g}"
             mute_wire = "keep" if muted is None else ("1" if muted else "0")
-            wire = f"{_PROPS_EDIT}:{project.wire}:event_id={r}:gain_db={gain_wire}:muted={mute_wire}:token={token}"
+            wire = f"{_PROPS_EDIT}:{project.wire}:{targets[r]}:gain_db={gain_wire}:muted={mute_wire}:token={token}"
             retain_op, field = _PROPS_RETAIN, "audio_properties_request_id"
         reply = txn.queued_write(session, wire, checkpoint)
         kept = txn.pre_retain(session, reply, lambda f, op=retain_op, fld=field: (
@@ -1198,20 +1290,125 @@ def edit_audio_events_many(
             # d3 live: no transaction formed, so this write already ran alone - settle its receipt now, or Cubase
             # refuses the next write (fresh_audio_fade_graph_and_empty_receipts_required).
             done.append(_settle_row(r, reply, kept))
-    events: list[dict[str, Any]] = []
+    # Some fades need two host edits. Rejoin these in input order, even
+    # when a standalone operation returned no event_id on refusal.
+    by_ref: dict[str, dict[str, Any]] = {}
+    immediate = iter(done)
     for r, reply, kept in queued:
-        if kept is None:
-            events.append(done.pop(0))
-            continue
-        events.append(_settle_row(r, reply, kept))
+        by_ref[r] = next(immediate) if kept is None else _settle_row(r, reply, kept)
     for r in slow:
         out = edit_audio_event_fades(session, project, r, fade_in_seconds=fade_in_seconds,
                                      fade_out_seconds=fade_out_seconds, checkpoint=checkpoint)
-        events.append({"event_id": out.get("event_id"), "status": out.get("status"), "error": out.get("error"),
-                       "steps": out.get("steps")})
-    applied = sum(e["status"] in ("applied", "no_change") for e in events)
-    return {"status": "applied" if applied == len(events) else "incomplete", "action": "set_fades" if fades else
-            "set_properties", "events": events, "applied_count": applied, "requested_count": len(refs)}
+        by_ref[r] = {"event_id": out.get("event_id") or f"{project.id}.{r}", "status": out.get("status"),
+                     "error": out.get("error"), "steps": out.get("steps"),
+                     **{k: out[k] for k in ("result_unknown", "receipt_pending", "automatic_retry_allowed") if k in out}}
+    return _summarize_event_writes([by_ref[r] for r in refs], fades=fades)
+
+
+def _grouped_properties(session: MailboxSession, project: Project, refs: list[str], gain: float | None,
+                         muted: bool | None, checkpoint: Callable[[], None] | None) -> dict[str, Any]:
+    """Direct peers share the graph walks and one aggregate per page. No read or write is replayed."""
+    pages = []
+    start = 0
+    while start < len(refs):
+        end = min(start + txn.MAX_ITEMS, len(refs))
+        if end == len(refs) - 1:
+            end -= 1  # leave a valid group for the final page
+        page = refs[start:end]
+        wire = f"{_PROPS_INSPECT}:{project.wire}:event_id={page[0]}:peers=" + ",".join(page[1:])
+        pages.append((page, session.call(wire)))
+        start = end
+
+    gain_wire = "keep" if gain is None else f"{float(gain):.17g}"
+    mute_wire = "keep" if muted is None else ("1" if muted else "0")
+    plans = []
+    for page, state in pages:
+        rows = state.get("events")
+        if (state.get("ok") is not True or not isinstance(rows, list) or len(rows) != len(page)
+                or not all(_property_identity(ref, row) and isinstance(row.get("state_token"), str)
+                           and _TOKEN64.fullmatch(row["state_token"]) for ref, row in zip(page, rows))):
+            raise BridgeError(state.get("error") or "Incomplete direct audio event identities or tokens.",
+                              request_id=state.get("id"))
+        peers = ",".join(f"{row['event_ref']}.{row['state_token']}" for row in rows[1:])
+        plans.append((page, f"{_PROPS_EDIT}:{project.wire}:event_id={page[0]}:gain_db={gain_wire}:"
+                            f"muted={mute_wire}:token={rows[0]['state_token']}:peers={peers}"))
+
+    events = []
+    failed = False
+    for page, wire in plans:
+        if failed:
+            events.extend({"event_id": f"{project.id}.{ref}", "status": "not_run"} for ref in page)
+            continue
+        try:
+            reply, kept = _p0_write(session, project, wire, _PROPS_RETAIN, "audio_properties_request_id", checkpoint)
+            results = _property_group_rows(session, project, page, reply, kept)
+        except BridgeError as exc:
+            unknown = exc.outcome != "not_submitted"
+            results = [dict(event_id=f"{project.id}.{ref}", status="incomplete" if unknown else "refused",
+                            request_id=str(exc.request_id) if exc.request_id is not None else None,
+                            error=str(exc), result_unknown=unknown, automatic_retry_allowed=False) for ref in page]
+        events.extend(results)
+        failed = any(row["status"] not in ("applied", "no_change") for row in results)
+    return _summarize_event_writes(events, fades=False)
+
+
+def _property_group_rows(session: MailboxSession, project: Project, page: list[str], reply: dict,
+                         kept: dict | None) -> list[dict[str, Any]]:
+    """Settle the aggregate exactly once. A missing per-event witness is never an inferred success."""
+    meta = {k: str(reply[k]) for k in ("transaction_request_id",) if reply.get(k) is not None}
+    if reply.get("id") is not None:
+        meta["request_id"] = str(reply["id"])
+    if reply.get("not_compared"):
+        meta["not_compared"] = reply["not_compared"]
+    for key in ("recording", "undo_bracket", "verified_by", "transaction_state", "transaction_envelope_issue"):
+        if key in reply:
+            meta[key] = reply[key]
+    noop = (reply.get("ok") is True and reply.get("submitted") is False and reply.get("changed") is False
+            and reply.get("effect_verified") is True and not txn.outcome_unknown(reply) and not txn.rolled_back(reply))
+    ok, retain_id, error = (True, None, None) if noop else _settle_p0_audio_receipt(
+        session, project, reply, req_field="audio_properties_request_id", retain_op=_PROPS_RETAIN,
+        undo_op=_PROPS_UNDO, kept=kept, allow_legacy_undo=False)
+    if retain_id is not None:
+        meta["retain_request_id"] = retain_id
+
+    observed, changed = reply.get("events"), reply.get("changes")
+    if (ok and isinstance(observed, list) and isinstance(changed, list)
+            and len(page) == len(observed) == len(changed) and all(type(flag) is bool for flag in changed)
+            and any(changed) != noop and all(_property_identity(ref, row) and type(row.get("muted")) is bool
+                and (row.get("gain_silent") is True or
+                     type(row.get("gain_db")) in (float, int) and math.isfinite(row["gain_db"]))
+                for ref, row in zip(page, observed))):
+        return [dict(event_id=f"{project.id}.{ref}", status="applied" if flag else "no_change",
+                     after={"gain_db": row.get("gain_db"), "muted": row["muted"]}, **meta)
+                for ref, flag, row in zip(page, changed, observed)]
+
+    # A verified aggregate can still have a lost retain or an incomplete item list.
+    # Keep its real receipt IDs. Do not resend it or create a compensating Undo.
+    refused = (not txn.outcome_unknown(reply) and not reply.get("result_unknown") and
+               (txn.rolled_back(reply) or reply.get("submitted") is False and reply.get("ok") is False))
+    if not refused:
+        if not ok and reply.get("receipt_preserved") is True and not txn.retained(kept):
+            meta["receipt_pending"] = True
+        meta["result_unknown"] = True
+    return [dict(event_id=f"{project.id}.{ref}", status="refused" if refused else "incomplete",
+                 error=error or "Direct audio event result is incomplete. Check the affected events.",
+                 automatic_retry_allowed=False, **meta) for ref in page]
+
+
+def _summarize_event_writes(events: list[dict[str, Any]], *, fades: bool) -> dict[str, Any]:
+    from ..core.batch_result import batch_status
+    summary = batch_status(events)
+    modified, same = summary["applied"], summary.get("no_change", 0)
+    # Keep applied_count as the legacy count of satisfied targets. Rows
+    # marked incomplete (possibly written) must never turn into refusals.
+    unknown = any(e.get("result_unknown") or e.get("receipt_pending") for e in events)
+    incomplete = unknown or any(e.get("status") == "incomplete" for e in events)
+    return {"status": "incomplete" if incomplete else summary["status"],
+            "action": "set_fades" if fades else "set_properties", "events": events,
+            "applied_count": modified + same, "requested_count": len(events),
+            "modified_count": modified, "unchanged_count": same,
+            **({"automatic_retry_allowed": False} if incomplete else {}),
+            **({"result_unknown": True} if unknown else {})}
 
 
 def _settle_many_row(session: MailboxSession, project: Project, r: str, reply: Any, kept: Any,
@@ -1224,13 +1421,15 @@ def _settle_many_row(session: MailboxSession, project: Project, r: str, reply: A
         row["error"] = str(exc)
         return row
     row["request_id"] = str(reply.get("id"))
+    if reply.get("not_compared"):
+        row["not_compared"] = reply["not_compared"]
     if reply.get("ok") is True and reply.get("submitted") is False and reply.get("changed") is False:
         row["status"] = "no_change"
     else:
         ok, retain_id, err = _settle_p0_audio_receipt(
             session, project, reply, req_field="audio_fades_request_id" if fades else "audio_properties_request_id",
             retain_op=_FADES_RETAIN if fades else _PROPS_RETAIN, undo_op=_FADES_UNDO if fades else _PROPS_UNDO,
-            kept=kept)
+            kept=kept, allow_legacy_undo="." not in r)
         row.update(status="applied" if ok else "incomplete", retain_request_id=retain_id,
                    **({"error": err} if err else {}))
     return row
@@ -1269,6 +1468,8 @@ def _submit_audio_event_fades(
         return result
 
     result["request_id"] = str(reply["id"]) if reply.get("id") is not None else None
+    if reply.get("not_compared"):
+        result["not_compared"] = reply["not_compared"]
     after = reply.get("after")
     if isinstance(after, dict):
         clean_after = dict(after)
@@ -1302,6 +1503,95 @@ def _submit_audio_event_fades(
         return result
     result["status"] = "applied"
     return result
+
+
+def remove_audio_crossfade(
+    session: MailboxSession, project: Project, left_id: str, right_id: str,
+    checkpoint: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """Dispatch once against the existing exact pair. Never select, answer a dialog or follow up with another edit."""
+    from ..core import batch_scope
+    from .track_ops import resolve_project_hwnd
+
+    prefix = project.id + "."
+    if left_id == right_id or not all(isinstance(key, str) and key.startswith(prefix)
+                                     and _HANDLE.fullmatch(key[len(prefix):]) for key in (left_id, right_id)):
+        raise ValueError("remove_crossfade needs two distinct current audio_event IDs: event=left ID, right_event=right ID.")
+    if not project.supports("remove_crossfade"):
+        raise BridgeError("This bridge has no guarded remove_crossfade. No command was sent. "
+                          "For an isolated pair with no outer fades, select just the two events in Cubase and use Audio > Remove Fades.")
+    left, right = left_id[len(prefix):], right_id[len(prefix):]
+    result = {"left_event_id": left_id, "right_event_id": right_id, "status": "incomplete",
+              "command": "Audio|Remove Fades", "effect_verified": False, "automatic_retry": False}
+    select = {"tool": "project_select", "args": {"audio_events": [left_id, right_id], "parts": []}}
+    with batch_scope.fresh_reads():
+        wires = [f"{_FADES_INSPECT}:{project.wire}:event_id={ref}" for ref in (left, right)]
+        if "read_batch" in (getattr(session, "capabilities", None) or ()) and all(txn.read_batchable(w) for w in wires):
+            _, replies = txn.read_items(session, wires)
+        else:
+            replies = [session.call(w) for w in wires]
+        if not isinstance(replies, list) or len(replies) != 2:
+            raise BridgeError("Cubase did not return both fade states. No command was sent.")
+        states = [row.get("properties") if isinstance(row, dict) and row.get("ok") is True else None
+                  for row in replies]
+        if not all(isinstance(state, dict) and state.get("event_ref") == ref
+                   and _TOKEN64.fullmatch(state.get("state_token") or "") for state, ref in zip(states, (left, right))):
+            raise BridgeError("Cubase did not confirm both current audio events and fade tokens. No command was sent.")
+        a, b = states
+        if (a.get("crossfade_linked") is not True or b.get("crossfade_linked") is not True
+                or a.get("crossfade_next_ref") != right or b.get("crossfade_previous_ref") != left):
+            return dict(result, submitted=False, error="No verified reciprocal crossfade in this order. "
+                        "Read both events and pass the earlier event first.")
+        if (a.get("crossfade_previous_ref") or b.get("crossfade_next_ref") or a.get("fade_in_seconds") != 0
+                or b.get("fade_out_seconds") != 0):
+            return dict(result, submitted=False, error="Remove Fades could affect an outer fade or link. "
+                        "Use Cubase's fade controls to edit only the intended side.")
+        try:
+            hwnd = resolve_project_hwnd(session, project)
+        except BridgeError as exc:
+            return dict(result, submitted=False, error=str(exc), selection_hint=select)
+    wire = (f"remove_crossfade:hwnd={hwnd}:{project.wire}:left_event_id={left}:right_event_id={right}"
+            f":left_token={a['state_token']}:right_token={b['state_token']}")
+    try:
+        reply = session.call(wire, writes=True, checkpoint=checkpoint)
+    except PreWriteRefusal as exc:
+        reply = exc.reply
+        result["submitted"] = False
+    except BridgeError as exc:
+        return dict(result, error=str(exc), request_id=str(exc.request_id) if exc.request_id is not None else None,
+                    result_unknown=exc.outcome == "unknown", next="Read both events and project history before another edit.")
+    if reply.get("id") is not None:
+        result["request_id"] = str(reply["id"])
+    for key in ("submitted", "write_attempted", "native_result", "history_before", "history_after",
+                "history_grouped", "not_compared", "selection_preserved"):
+        if key in reply:
+            result[key] = reply[key]
+    if result.get("submitted") is False or reply.get("write_attempted") is False:
+        result["error"] = reply.get("error") or "No command was sent."
+        if "selection" in result["error"].lower():
+            result.update(selection_hint=select, next="Use the Project window with only the two events selected.")
+        return result
+    after = reply.get("after")
+    if isinstance(after, dict):
+        result["after"] = {key: {k: v for k, v in row.items() if k != "state_token"}
+                           for key, row in after.items() if isinstance(row, dict)}
+    verified = (reply.get("effect_verified") is True and reply.get("submit_count") == 1
+                and reply.get("submitted") is True and reply.get("result_unknown") is not True
+                and reply.get("left_event_ref") == left and reply.get("right_event_ref") == right
+                and isinstance(after, dict) and all(
+                    isinstance(after.get(side), dict) and after[side].get("event_ref") == ref
+                    and after[side].get("crossfade_linked") is False
+                    and after[side].get("fade_in_seconds") == 0 and after[side].get("fade_out_seconds") == 0
+                    for side, ref in (("left", left), ("right", right))))
+    result["effect_verified"] = verified
+    count = reply.get("history_entries")
+    if type(count) is int and count > 0:
+        result["undo_steps"] = count
+    if not verified or reply.get("ok") is not True or reply.get("selection_preserved") is not True:
+        return dict(result, error=reply.get("error") or "Cubase did not confirm removal and exact selection.",
+                    result_unknown=not verified, next="Read both events and project history before another edit.")
+    return dict(result, status="applied", undo_note="Cubase Project History owns Audio > Remove Fades. "
+                "Check the current step before using native Undo. No split or delete followed.")
 
 
 def create_audio_crossfade(
@@ -1339,6 +1629,8 @@ def create_audio_crossfade(
         return result
 
     result["request_id"] = str(reply["id"]) if reply.get("id") is not None else None
+    if reply.get("not_compared"):
+        result["not_compared"] = reply["not_compared"]
     if type(reply.get("overlap_seconds")) in (int, float):
         result["overlap_seconds"] = float(reply["overlap_seconds"])
     if isinstance(reply.get("after"), dict):
@@ -1363,9 +1655,14 @@ def create_audio_crossfade(
 
 
 def _copy_model_refusal(reply: dict, result: dict[str, Any]) -> None:
-    for key in ("volume_model_check", "volume_model_flags"):
+    if reply.get("not_compared"):
+        result["not_compared"] = reply["not_compared"]
+    for key in ("volume_model_check", "volume_model_flags", "volume_model_list_issue"):
         if isinstance(reply.get(key), str):
             result[key] = reply[key]
+    count = reply.get("volume_model_point_count")
+    if type(count) is int and count >= 0:
+        result["volume_model_point_count"] = count
 
 
 # Deploy 33 (build 32): Duplicate/Split copy fades, lock/group bits, snap and custom attributes (reply "carried");
@@ -1399,23 +1696,37 @@ def explain_audio_edit_refusal(result: dict[str, Any], action: str) -> dict[str,
     verb = "duplicate" if action == "duplicate" else "split"
     message = None
     if error in _MODEL_REFUSALS:
+        result["automatic_retry_allowed"] = False
+        if result.get("result_unknown") or result.get("outcome") == "unknown" or result.get("edit_applied"):
+            result["user_message"] = "The audio edit outcome is uncertain. Read the event and history before continuing."
+            return result
         check = result.get("volume_model_check")
-        if check == "model_point_list":
-            message = (f"Cannot {verb} this event: it carries a drawn volume envelope (curve points). Nothing was "
-                       f"changed. Remove the envelope in Cubase, or {verb} it in Cubase directly.")
+        count = result.get("volume_model_point_count")
+        flags = result.get("volume_model_flags")
+        reason = (check or "unknown") + (f", flags 0x{flags}" if flags else "")
+        if result.get("volume_model_list_issue"):
+            detail = "The event volume point list is inconsistent."
+        elif type(count) is int and count > 0:
+            detail = f"The event volume list reports {count} point(s)."
+        elif count == 0:
+            detail = "The event volume list is empty, but the model did not pass the copy check."
+        elif check == "model_curve_points_present":
+            detail = "The event has a volume envelope."
         else:
-            message = (f"Cannot {verb} this event: its internal volume-curve state ({check or 'unknown'}, flags "
-                       f"0x{result.get('volume_model_flags') or '?'}) is not one this tool has verified yet (typical for "
-                       "recorded events or events from a project reopened from disk). Nothing was changed; "
-                       f"{verb} it in Cubase directly and report this event to the tool maintainer.")
+            detail = "The event volume model could not be verified."
+        message = (f"{detail} Nothing was changed by this {verb} request ({reason}). "
+                   f"To preserve the envelope, {verb} the event in Cubase.")
     elif error == PAYLOAD_REFUSAL:
         message = (f"Cannot {verb} this event here: it is time-stretched/warped or its audio could not be read. Nothing "
                    f"was changed; {verb} it in Cubase directly.")
     elif _WIRE_TOO_LONG in error:
         message = ("The bridge refused the request length or found an extra command token "
                    f"({_WIRE_TOO_LONG})." + (" This page was not executed." if result.get("executed") is False else ""))
-    elif "stale" in error or "token" in error:
-        message = "The event changed since it was read. Nothing was changed; read it again and retry once."
+    elif (("stale" in error or "token" in error) and result.get("outcome") == "not_submitted"
+          or error == "stale_event_token" and result.get("status") == "refused"
+          and result.get("outcome") is None and not result.get("result_unknown") and not result.get("edit_applied")):
+        result["automatic_retry_allowed"] = False
+        message = "The event changed after read-back (possibly its volume curve). Read it again."
     if message:
         result["user_message"] = message
     return result
@@ -1761,7 +2072,8 @@ def _dup_result(session: MailboxSession, project: Project, event_path: list[int]
     return result
 
 
-def _overlapped(detail: dict[str, Any], peers: list[dict[str, Any]], event_ref: str) -> bool:
+def _overlapped(detail: dict[str, Any], peers: list[dict[str, Any]], event_ref: str,
+                event_path: list[int] | None = None) -> bool:
     """True when another Audio event of the geometry snapshot (its all_Audio_events rows) overlaps this one: a
     crossfade needs an overlap, so only then is the event's fade state read (one exchange)."""
     if not peers:
@@ -1769,6 +2081,9 @@ def _overlapped(detail: dict[str, Any], peers: list[dict[str, Any]], event_ref: 
     start, end = detail["project_start_seconds"], detail["project_end_seconds"]
     for row in peers:
         try:
+            path = row.get("event_path")
+            if event_path and isinstance(path, list) and path and event_path[:-1] != path[:-1]:
+                continue
             if row.get("event_id") != event_ref and float(row["project_start_seconds"]) < end and float(row["project_end_seconds"]) > start:
                 return True
         except (KeyError, TypeError, ValueError):
@@ -1785,29 +2100,42 @@ def split_audio_event(
     checkpoint: Callable[[], None] | None = None,
     *,
     grid_tempo_reader: Callable[[], tuple[Any, Any]] | None = None,
+    split_state: dict | None = None,
 ) -> dict[str, Any]:
-    """Split a plain unlocked sample-domain audio event at position_seconds into left & right events (f994+)."""
+    """Split one event. The next cut can consume its native right-hand token once, in this call only."""
     if not _HANDLE.fullmatch(event_ref):
         raise ValueError("Invalid audio event reference.")
     if not math.isfinite(position_seconds) or not 0.0 <= position_seconds <= 1_000_000.0:
         raise ValueError("position_seconds must be finite and in [0, 1000000].")
 
-    peers: list[dict[str, Any]] = []
-    detail = read_audio_event(session, project, event_path, event_ref, require_edit_token=True, peers=peers)
+    prior = split_state.pop("detail", None) if split_state is not None else None
+    peers = split_state.pop("peers", []) if split_state is not None else []
+    if (prior and prior.get("id") == f"{project.id}.{event_ref}"
+            and _TOKEN64.fullmatch(str(prior.get("state_token")))):
+        detail = prior
+    else:
+        peers = []
+        detail = read_audio_event(session, project, event_path, event_ref, require_edit_token=True, peers=peers)
+    if split_state is not None:
+        expected = split_state.pop("expected_token", None)
+        if expected and expected != detail.get("state_token"):
+            raise ValueError("Audio event changed after the preceding split. Read the current pieces before continuing.")
     # Live d49 settle: splitting an event that is linked into a crossfade makes Cubase change the partner too; the
     # native split then ends unverified and its undo does not restore the exact frame, leaving a receipt that only
     # closing the project releases. Refused here before anything is written, as audio_events_delete does.
-    if project.supports(_FADES_INSPECT) and _overlapped(detail, peers, event_ref):
-        try:
-            fades = read_audio_event_fades(session, project, event_ref)
-        except BridgeError:
-            fades = {}
-        if fades.get("crossfade_linked") is True:
-            raise ValueError(
+    linked = detail.get("crossfade_linked")
+    unknown_peers = any(isinstance(row, dict) and row.get("kind") == "audio_event"
+                        for row in (detail.get("not_compared") or []))
+    if (linked is None and project.supports(_FADES_INSPECT)
+            and (not peers or unknown_peers or _overlapped(detail, peers, event_ref, event_path))):
+        linked = read_audio_event_fades(session, project, event_ref).get("crossfade_linked")
+    if linked is True:
+        raise ValueError(
                 f"Nothing was split: audio event {project.id}.{event_ref} is part of a crossfade, and splitting a "
                 "crossfaded event cannot be verified by the bridge (Cubase also changes the other event of the "
-                "crossfade). Remove the crossfade first (in Cubase: select the events, Audio > Remove Fades), or split "
-                "it in Cubase itself; then re-read with arrangement_read and retry audio_event_edit(action='split').")
+                "crossfade). For an isolated pair, select just those events, then use "
+                "audio_event_edit(action='remove_crossfade', event=left_id, right_event=right_id). "
+                "Otherwise use Cubase's fade controls. Read arrangement_read before splitting.")
 
 
     wire = (
@@ -1844,12 +2172,13 @@ def split_audio_event(
                          f"{bbt_note}; it must be at least 0.0001 s inside). Pick a position between them (positions "
                          "count 480 ticks per beat, so '13:2:480' is '13:3').") from exc
     except BridgeError as exc:
-        result.update(request_id=str(exc.request_id) if exc.request_id is not None else None, error=str(exc))
+        result.update(request_id=str(exc.request_id) if exc.request_id is not None else None, error=str(exc),
+                      outcome=exc.outcome, result_unknown=exc.outcome == "unknown", automatic_retry_allowed=False)
         return result
 
     result["request_id"] = str(reply["id"]) if reply.get("id") is not None else None
     _copy_model_refusal(reply, result)
-    for key in ("carried", "source_lock_or_group_bits", "other_events_changed", "cubase_made_no_change"):
+    for key in ("carried", "source_lock_or_group_bits", "other_events_changed", "cubase_made_no_change", "not_compared"):
         if key in reply:
             result[key] = reply[key]
     left_ref = reply.get("left_event_ref")
@@ -1859,7 +2188,8 @@ def split_audio_event(
     if isinstance(right_ref, str) and _HANDLE.fullmatch(right_ref):
         result["right_event_id"] = f"{project.id}.{right_ref}"
     after = reply.get("after")
-    if isinstance(after, dict):
+    if (isinstance(after, dict) and isinstance(after.get("left"), dict)
+            and isinstance(after.get("right"), dict)):
         result["left"] = {
             "id": result["left_event_id"],
             "project_start_seconds": (after.get("left") or {}).get("project_start_seconds"),
@@ -1882,8 +2212,44 @@ def split_audio_event(
     )
     if retain_id is not None:
         result["retain_request_id"] = retain_id
-    if not ok:
-        result["error"] = err
+    pair = after if isinstance(after, dict) else {}
+    left, right = pair.get("left", {}), pair.get("right", {})
+    identified = (isinstance(left, dict) and isinstance(right, dict)
+                  and result["left_event_id"] and result["right_event_id"]
+                  and len({event_ref, left_ref, right_ref}) == 3
+                  and reply.get("source_event_ref", event_ref) == event_ref
+                  and left.get("event_id", left_ref) == left_ref and right.get("event_id", right_ref) == right_ref)
+    if identified and type(right.get("project_start_seconds")) in (int, float) and math.isfinite(right["project_start_seconds"]):
+        result["actual_cut_seconds"] = right["project_start_seconds"]
+    if not ok or not identified:
+        result.update(error=err or "Cubase did not return a distinct matching pair of audio events.",
+                      automatic_retry_allowed=False)
+        if txn.rolled_back(reply):
+            result.update(rolled_back=True, outcome="rolled_back")
+        elif reply.get("submitted") is False or reply.get("cubase_made_no_change") is True:
+            result.update(outcome="not_submitted" if reply.get("submitted") is False else "no_change")
+        elif (identified and reply.get("ok") is True and reply.get("effect_verified") is True
+                and not txn.outcome_unknown(reply) and reply.get("complete_and_stable_after") is True):
+            result.update(edit_applied=True, receipt_pending=True)
+        else:
+            result.update(result_unknown=True, outcome="unknown")
         return result
     result["status"] = "applied"
+    if split_state is not None:
+        path = right.get("event_path")
+        token = right.get("state_token")
+        if isinstance(token, str) and _TOKEN64.fullmatch(token):
+            split_state["expected_token"] = token
+        if (path and isinstance(path, list) and all(type(k) is int and k >= 0 for k in path)
+                and right.get("event_id") == right_ref and reply.get("complete_and_stable_after") is True
+                and isinstance(token, str) and _TOKEN64.fullmatch(token)
+                and all(type(right.get(k)) in (int, float) and math.isfinite(right[k])
+                        for k in ("project_start_seconds", "project_end_seconds"))):
+            # This is a one-shot optimistic compare-and-set token, not a cached target lookup.
+            # A user edit invalidates the next native request; never refetch and replay it.
+            split_state["path"] = path
+            split_state["detail"] = {**right, "id": result["right_event_id"],
+                                     "not_compared": result.get("not_compared") or detail.get("not_compared")}
+            # Only the first cut reads all peers. Never let the retired original count as an overlap.
+            split_state["peers"] = ([r for r in peers if r.get("event_id") != event_ref] or [left]) if peers else []
     return result

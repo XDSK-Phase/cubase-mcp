@@ -1,5 +1,6 @@
 #include "part-split-native-pins.hpp"
 #include <set>
+#include <unordered_map>
 #include <optional>
 #include "p0_split_policy_observe.inc"
 namespace part_split {
@@ -8,23 +9,102 @@ namespace part_split {
 struct Part {uintptr_t id=0,data=0;std::vector<int>path;std::shared_ptr<part_endpoint_batch::DynamicTarget>target;std::optional<p0_split::Notes> policyNotes;};
 struct Frame {std::vector<Part>parts;bool complete=false;const char*error=nullptr;};
 static const Part*find(const Frame&f,uintptr_t id){for(auto&p:f.parts)if(p.id==id)return &p;return nullptr;}
-static bool capture(BridgeUnknown*p,uintptr_t,const unsigned char*h,Frame&f,const std::array<uintptr_t,3>& guarded={}){
- f={};auto list=project_part_repeat::census(p,h);if(!list.complete){f.error=list.error?list.error:"complete_known_MIDI_Part_census_required";return false;}
- for(auto&r:list.parts){Part row;row.id=r.id;row.data=r.data;row.path.assign(r.path,r.path+r.depth);row.target=std::make_shared<part_endpoint_batch::DynamicTarget>();for(int i=0;i<r.depth;++i){if(i)row.target->path+='.';row.target->path+=std::to_string(r.path[i]);}auto&t=*row.target;if(!part_endpoint_batch::acquire(p,h,t)||t.part!=r.id){f.error=row.target->error?row.target->error:"fresh_explicit_structural_Part_target_unavailable";return false;}part_endpoint_batch::capture(p,h,t,t.first,false,false);part_endpoint_batch::capture(p,h,t,t.second,false,false);if(!t.first.complete||!part_endpoint_batch::sameFrames(t.first,t.second)||!midiUnifiedEqual(r.snapshot,t.first.frame->part.all)){f.error=!t.first.complete?(t.first.error?t.first.error:"first_endpoint_frame_incomplete"):!part_endpoint_batch::sameFrames(t.first,t.second)?(t.second.error?t.second.error:"two_endpoint_frames_differ"):"census_and_endpoint_unified_payload_differ";return false;}if(std::find(guarded.begin(),guarded.end(),row.id)!=guarded.end()){
+// Each boundary has its own formal tree and complete resolver. During a
+// Split/Glue the original ID can legitimately disappear, so use the current
+// directory, never the requested old ID, as the resolver's anchor.
+static bool sameDirectory(const Frame&f,const std::vector<MidiPartTargetCandidate>&observed){
+ std::unordered_map<uintptr_t,const MidiPartTargetCandidate*>byID;
+ byID.reserve(observed.size());
+ for(const auto&entry:observed){
+  auto found=byID.emplace(entry.objectId,&entry);
+  if(!found.second)found.first->second=nullptr; // non-unique, including outside the formal track tree
+ }
+ for(const auto&part:f.parts){
+  auto k=byID.find(part.id);
+  if(k==byID.end()||!k->second||part.path.empty()||part.path.size()>size_t(midiPartResolveMaxDepth)||
+     size_t(k->second->pathLength)!=part.path.size()||
+     !std::equal(part.path.begin(),part.path.end(),k->second->path))return false;
+  k->second=nullptr;
+ }
+ return true;
+}
+static bool readResolved(BridgeUnknown*,const unsigned char*h,part_endpoint_batch::DynamicTarget&t,DynamicNormalLeftFrame&out){
+ const auto&find=t.find;
+ return captureNormalLeftFrameResolved(find.event,find.parentContext,find.partContext,h,out);
+}
+static bool captureDirectory(BridgeUnknown*p,const unsigned char*h,Frame&f,const std::array<uintptr_t,3>&guarded)try{
+ if(!p||!midiPartConcreteLayout(h)){f.error="unsupported_concrete_midi_part_layout";return false;}
+ ConcreteMidiPartVisitor collect=[&](BridgeUnknown*event,BridgeUnknown*parent,BridgeUnknown*own,const std::vector<unsigned>&path){
+  Part row;row.id=(uintptr_t)event;
+  if(!event||!parent||!own||path.empty()||path.size()>size_t(bridge_ceiling::kNestingDepth)||
+     !dynamicProtectionDataIdentity(row.id,h,row.data)){
+   f.error="fresh_explicit_structural_Part_target_unavailable";return false;
+  }
+  row.path.assign(path.begin(),path.end());
+  row.target=std::make_shared<part_endpoint_batch::DynamicTarget>();
+  auto&t=*row.target;t.part=row.id;
+  for(auto i:path){if(!t.path.empty())t.path+='.';t.path+=std::to_string(i);}
+  event->addRef();t.find.event=event;
+  parent->addRef();t.find.parentContext=parent;
+  own->addRef();t.find.partContext=own;
+  f.parts.push_back(std::move(row));return true;
+ };
+ {
+  auto tree=project_track_tree::capture(p,false,&collect);
+  if(!tree.complete){if(!f.error)f.error=tree.error?tree.error:"complete_known_MIDI_Part_census_required";return false;}
+ }
+ if(!f.parts.empty()){
+  std::vector<MidiPartTargetCandidate>observed;
+  MidiNoteReadArgument sel;sel.hasPartId=true;sel.partId=f.parts.front().id;
+  MidiCensusFind anchor;MidiDynamicFindLease lease{anchor};
+  if(!midiNoteTimeResolve(p,sel,anchor,&observed)||(uintptr_t)anchor.event!=sel.partId||!sameDirectory(f,observed)){
+   f.error="fresh_explicit_structural_Part_target_unavailable";return false;
+  }
+ }
+ for(auto&row:f.parts){
+  auto&t=*row.target;const auto&q=t.find;
+  t.pc=normalLeftPrimary(q.parentContext,h);t.cc=normalLeftPrimary(q.partContext,h);
+  const auto parent=probeMidiTimeContext(q.parentContext,h),child=probeMidiTimeContext(q.partContext,h);
+  if(!t.pc||!t.cc||parent.error||child.error||(uintptr_t)t.pc!=parent.primary_id||(uintptr_t)t.cc!=child.primary_id){
+   f.error="retained_formal_parent_child_context_roles_required";return false;
+  }
+  // Each complete frame includes UnifiedPayload, CC curves, all stored
+  // coordinates and all independent endpoint and duration witnesses.
+  part_endpoint_batch::capture(p,h,t,t.first,false,false,readResolved);
+  if(!t.first.complete){f.error=t.first.error?t.first.error:"first_endpoint_frame_incomplete";return false;}
+  part_endpoint_batch::capture(p,h,t,t.second,false,false,readResolved);
+  if(!t.second.complete||!part_endpoint_batch::sameFrames(t.first,t.second)){
+   f.error=t.second.error?t.second.error:"two_endpoint_frames_differ";return false;
+  }
+  uintptr_t after=0;
+  if(!dynamicProtectionDataIdentity(row.id,h,after)||after!=row.data){f.error="Part_data_identity_changed_during_read";return false;}
+  if(std::find(guarded.begin(),guarded.end(),row.id)!=guarded.end()){
    row.policyNotes.emplace();
    if(!p0_split::readOrdinaryNotes(t,h,*row.policyNotes)){
-    f.error="complete_ordinary_Note_payload_without_expressions_or_attributes_required";return false;
+    f.error="split_requires_readable_MIDI_values_curves_typed_attributes_and_no_nested_expression";return false;
    }
-  }f.parts.push_back(std::move(row));}
+  }
+ }
  f.complete=true;return true;
+}catch(const std::bad_alloc&){f.error="complete_Part_census_allocation_failed";return false;}
+ catch(const std::length_error&){f.error="complete_Part_census_size_unrepresentable";return false;}
+static bool capture(BridgeUnknown*p,uintptr_t,const unsigned char*h,Frame&f,const std::array<uintptr_t,3>& guarded={}){
+ f={};bool complete=false;
+ // Cache only region and code-profile checks within this synchronous
+ // observation. Leave the read window before staging, Submit or history.
+ auto observe=[&]{NativeRegionCacheScope regions;complete=captureDirectory(p,h,f,guarded);};
+ if(!nativeGuardedWindow(observe,"part_split_glue_protection_frame")){
+  f.complete=false;f.error="structural_Part_read_fault";return false;
+ }
+ return complete;
 }
 static bool sameTrack(const Part&a,const Part&b){return a.path.size()==b.path.size()&&a.path.size()>1&&std::equal(a.path.begin(),a.path.end()-1,b.path.begin());}
 static bool samePart(const Part&a,const Part&b){return a.id==b.id&&a.data==b.data&&a.policyNotes==b.policyNotes&&sameTrack(a,b)&&normalLeftFramesEqual(*a.target->first.frame,*b.target->first.frame)&&part_endpoint_batch::sameFrames(a.target->first,b.target->first);}
 static bool same(const Frame&a,const Frame&b){if(!a.complete||!b.complete||a.parts.size()!=b.parts.size())return false;for(auto&p:a.parts){auto q=find(b,p.id);if(!q||!samePart(p,*q))return false;}return true;}
 static bool samePayload(const Part&a,int i,const Part&b,int j){
- auto&x=a.target->first;auto&y=b.target->first;auto&ar=x.frame->part.all;auto&br=y.frame->part.all;auto&r=ar.read.rows[i];auto&s=br.read.rows[j];auto u=midiUnifiedExtra(ar,r.eventId),v=midiUnifiedExtra(br,s.eventId);if(!u||!v||u->kind!=v->kind||u->channel!=v->channel||u->typedWord!=v->typedWord||u->typedNorm!=v->typedNorm||u->releaseNorm!=v->releaseNorm||u->releaseByte!=v->releaseByte||u->releaseVelocity!=v->releaseVelocity||r.vtableRaw!=s.vtableRaw||r.vtableMatchesNoteClass!=s.vtableMatchesNoteClass||r.isController!=s.isController||r.pitch!=s.pitch||r.velocityNormalized!=s.velocityNormalized||r.controller!=s.controller||r.controllerNormalized!=s.controllerNormalized)return false;
+ auto&x=a.target->first;auto&y=b.target->first;auto&ar=x.frame->part.all;auto&br=y.frame->part.all;auto&r=ar.read.rows[i];auto&s=br.read.rows[j];auto u=midiUnifiedExtra(ar,r.eventId),v=midiUnifiedExtra(br,s.eventId);if(!u||!v||u->sysex!=v->sysex||u->kind!=v->kind||u->channel!=v->channel||u->typedWord!=v->typedWord||u->typedNorm!=v->typedNorm||u->releaseNorm!=v->releaseNorm||u->releaseByte!=v->releaseByte||u->releaseVelocity!=v->releaseVelocity||r.vtableRaw!=s.vtableRaw||r.vtableMatchesNoteClass!=s.vtableMatchesNoteClass||r.isController!=s.isController||r.pitch!=s.pitch||r.velocityNormalized!=s.velocityNormalized||r.controller!=s.controller||r.controllerNormalized!=s.controllerNormalized)return false;
  auto&e=x.events[i];auto&z=y.events[j];if(e.start.endpoint.scalar!=z.start.endpoint.scalar||e.durationApplicable!=z.durationApplicable||(e.durationApplicable&&e.end.endpoint.scalar!=z.end.endpoint.scalar))return false;
- if(u->kind==MidiUnifiedCC){auto c=ccEnvelopeFind(x.frame->part.all,r.eventId),d=ccEnvelopeFind(y.frame->part.all,s.eventId);if(!c||!d||c->kind!=d->kind||(c->kind==1&& compat_pins::compare(c->xyw,d->xyw,sizeof(c->xyw))))return false;}return true;
+ if(u->kind==MidiUnifiedCC||(u->kind>=MidiUnifiedPressure&&u->kind<=MidiUnifiedPolyPressure)){auto c=ccEnvelopeFind(x.frame->part.all,r.eventId),d=ccEnvelopeFind(y.frame->part.all,s.eventId);if(!c||!d||c->kind!=d->kind||(c->kind==1&& compat_pins::compare(c->xyw,d->xyw,sizeof(c->xyw))))return false;}return true;
 }
 static bool cleanCut(const Part&p,double cut){for(auto&e:p.target->first.events)if(e.durationApplicable&&e.start.endpoint.scalar<cut&&e.end.endpoint.scalar>cut)return false;return true;}
 static bool slice(const Part&source,const Part&result,double start,double end){

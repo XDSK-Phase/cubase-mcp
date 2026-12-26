@@ -129,12 +129,21 @@ inline unsigned long long nowUs() {
 }
 
 // ---- codemod targets ----------------------------------------------------------------------------------------
+// A23. A scope lives only during one standalone writeSnapshotInner. Even if that
+// call re-enters, a nested command can never supply its submit to the parent.
+struct SubmitObserver {
+    void* data = nullptr;
+    void (*after)(void*, void*, const wchar_t*) = nullptr;
+};
+inline SubmitObserver& submitObserver() { static thread_local SubmitObserver observer; return observer; }
 // R1  slot<Submit>(E,4)(E,P,L)          -> bridge_edit::submit(E,P,L)
 inline void submit(void* edit, void* project, const wchar_t* label) {
     Context& c = ctx();
     if (!active() || !c.native) {
         using Submit = void (*)(void*, void*, const wchar_t*);
         slot<Submit>(edit, 4)(edit, project, label);
+        const auto observed = submitObserver();
+        if (observed.after && !fault().any) observed.after(observed.data, project, label);
         return;
     }
     if (fault().any) { c.joinFault = true; abortIfFault(); return; }   // after a host fault: no host call at all (N6)
@@ -216,6 +225,8 @@ struct TxReceipts {
     bool snapshot = false;
     std::vector<std::pair<std::string, unsigned long long>> preexisting;
     std::vector<std::string> noted;
+    // Only confirmed, history-backed receipts of this commit. Released after the fold succeeds.
+    std::vector<std::pair<std::string, unsigned long long>> foldCovered;
 };
 inline TxReceipts& txr() { static TxReceipts t; return t; }
 using PendingList = std::vector<std::pair<std::string, unsigned long long>>;

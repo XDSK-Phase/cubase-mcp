@@ -1,12 +1,68 @@
 #pragma once
+#include <algorithm>
+#include "bridge-collection-ceiling.hpp"
 namespace mixer_solo {
 struct Cell {std::string field,key,scope,display;float raw=0;bool present=false,available=false,whole=false;uintptr_t identity=0;std::shared_ptr<BridgeUnknown>lease;bool operator==(const Cell&z)const{return std::tie(field,key,scope,display,raw,present,available,whole,identity)==std::tie(z.field,z.key,z.scope,z.display,z.raw,z.present,z.available,z.whole,z.identity);}};
 struct Channel {uintptr_t identity=0;unsigned serial=0;std::string kind,name;int sends=-1;std::vector<Cell>cells;bool operator==(const Channel&z)const{return identity==z.identity&&serial==z.serial&&kind==z.kind&&name==z.name&&sends==z.sends&&cells==z.cells;}};
 struct Frame {std::vector<Channel>channels;bool complete=false;bool operator==(const Frame&z)const{return complete&&z.complete&&channels==z.channels;}};
 inline const Cell* find(const Channel&c,const char*field){for(auto&x:c.cells)if(x.field==field)return &x;return nullptr;}
 inline Cell readCell(void*channel,const char*field,const char*key){Cell c;c.field=field;c.key=key;char scope[SCOPE_NAME_LIMIT*SCOPE_MAX_DEPTH]{};int depth=0;BridgeUnknown*p=parameterInScope(channel,key,scope,sizeof(scope),&depth);if(!p)return c;c.present=true;BridgeUnknown*i=pluginStandardIdentity(p);if(!i){p->release();return c;}c.identity=(uintptr_t)i;c.lease=std::shared_ptr<BridgeUnknown>(i,[](BridgeUnknown*q){q->release();});c.scope=scope;c.raw=instrumentLoadRaw(p);char text[1024]{};bool whole=false;bool formatted=instrumentLoadDisplay(p,text,sizeof(text),&whole);c.whole=whole;c.available=formatted&&whole&&std::isfinite(c.raw);if(formatted)c.display=text;if(!std::isfinite(c.raw))c.raw=0;p->release();return c;}
-inline Frame capture(void*channels){Frame f;int total=slot<int32_t(*)(void*)>(channels,10)(channels);if(total<0||total>64)return f;for(int i=0;i<total;++i){void*ch=slot<void*(*)(void*,int32_t)>(channels,11)(channels,i);if(!ch)return f;int handle=handleFor(ch);if(handle<0)return f;Channel c;c.identity=(uintptr_t)ch;c.serial=channelHandles[handle].serial;const char*k=slot<const char*(*)(void*)>(ch,3)(ch);char name[1024]{};if(!k||!channelName(ch,name,1024))return f;c.kind=k;c.name=name;for(int j=0;j<8;++j)c.cells.push_back(readCell(ch,mixerSceneNames[j],mixerSceneKeys[j]));c.cells.push_back(readCell(ch,"solo_defeat","soloDefeat"));int count=slot<int32_t(*)(void*)>(ch,10)(ch);if(count<0||count>512)return f;void*group=nullptr;for(int j=0;j<count;++j){void*n=slot<void*(*)(void*,int32_t)>(ch,11)(ch,j);const char*name=n?slot<const char*(*)(void*)>(n,3)(n):nullptr;if(name&&!strcmp(name,"Sends")){if(group)return f;group=n;}}if(group){c.sends=slot<int32_t(*)(void*)>(group,10)(group);if(c.sends<0||c.sends>8)return f;const char*names[]={"level_db","enabled","pre_post_text","pan_normalized","identity_actualName","identity_outputBus","identity_sendDestination","identity_routingTarget"};const char*keys[]={"volume","on","prePost","panner:panX","actualName","outputBus","sendDestination","routingTarget"};for(int s=0;s<c.sends;++s)for(int j=0;j<8;++j){char field[96]{},key[96]{};sprintf_s(field,"send%d_%s",s,names[j]);sprintf_s(key,"Sends[%d]:%s",s,keys[j]);c.cells.push_back(readCell(ch,field,key));}}f.channels.push_back(std::move(c));}f.complete=true;return f;}
+// The solo transition only observes linked switches. Sends, faders,
+ // plug-in names and meters can change independently during playback.
+inline Frame capture(void*channels){
+    Frame f;int total=slot<int32_t(*)(void*)>(channels,10)(channels);
+    if(total<0||total>bridge_ceiling::kMixerChannels)return f;
+    f.channels.reserve(total);
+    for(int i=0;i<total;++i){
+        auto* ch=slot<void*(*)(void*,int32_t)>(channels,11)(channels,i);
+        if(!ch)return f;
+        int handle=handleFor(ch);if(handle<0)return f;
+        Channel c;c.identity=(uintptr_t)ch;c.serial=channelHandles[handle].serial;
+        const char* k=slot<const char*(*)(void*)>(ch,3)(ch);
+        char name[1024]{};if(!k||!channelName(ch,name,sizeof name))return f;
+        c.kind=k;c.name=name;c.cells.reserve(4);
+        c.cells.emplace_back(readCell(ch,"mute","mute"));
+        c.cells.emplace_back(readCell(ch,"solo","solo"));
+        c.cells.emplace_back(readCell(ch,"solo_defeat","soloDefeat"));
+        c.cells.emplace_back(readCell(ch,"automation_write","writeEnable"));
+        f.channels.push_back(std::move(c));
+    }
+    // A newly attached channel can be reordered on the next idle. Match
+    // switches by native handle, independent of the mixer enumeration order.
+    std::sort(f.channels.begin(), f.channels.end(), [](const Channel &a,const Channel &b){return a.serial<b.serial;});
+    for(size_t i=0;i<f.channels.size();++i)
+        if(!f.channels[i].serial||(i&&f.channels[i-1].serial==f.channels[i].serial))return f;
+    f.complete=true;return f;
+}
 inline uint64_t hash(const Frame&f){uint64_t h=1469598103934665603ull;auto add=[&](const void*p,size_t n){for(size_t i=0;i<n;++i){h^=((const unsigned char*)p)[i];h*=1099511628211ull;}};auto text=[&](const std::string&s){size_t n=s.size();add(&n,sizeof(n));add(s.data(),s.size());};for(auto&c:f.channels){add(&c.identity,sizeof(c.identity));add(&c.serial,sizeof(c.serial));add(&c.sends,sizeof(c.sends));text(c.kind);text(c.name);for(auto&v:c.cells){text(v.field);text(v.key);text(v.scope);text(v.display);add(&v.raw,sizeof(v.raw));add(&v.present,sizeof(v.present));add(&v.available,sizeof(v.available));add(&v.whole,sizeof(v.whole));add(&v.identity,sizeof(v.identity));}}return h?h:1;}
+// Diagnostic fingerprints only. Never a substitute for the complete CAS token.
+// No retained parameter pointers or additional reads from Cubase.
+struct ProbeHash {
+    uint64_t n=1469598103934665603ull;
+    void add(const void* p,size_t len){
+        for(size_t i=0;i<len;++i){n^=((const unsigned char*)p)[i];n*=1099511628211ull;}
+    }
+    template<typename T> void scalar(T value){add(&value,sizeof(value));}
+    void text(const std::string& s){scalar(s.size());add(s.data(),s.size());}
+};
+inline void emitProbe(FILE*f,const Frame& frame){
+    ProbeHash channels,names,bindings,availability,raw,display;
+    for(const auto& c:frame.channels){
+        channels.scalar(c.identity);channels.scalar(c.serial);channels.text(c.kind);channels.scalar(c.sends);
+        names.text(c.name);
+        for(const auto& v:c.cells){
+            bindings.scalar(v.identity);bindings.text(v.scope);
+            availability.scalar(v.present);availability.scalar(v.available);availability.scalar(v.whole);
+            raw.scalar(v.raw);display.text(v.display);
+        }
+    }
+    fprintf(f,"{\"count\":%zu,\"channels\":\"%016llx\",\"names\":\"%016llx\","
+              "\"parameter_bindings\":\"%016llx\",\"availability\":\"%016llx\","
+              "\"switches\":\"%016llx\",\"display\":\"%016llx\"}",
+            frame.channels.size(),(unsigned long long)channels.n,(unsigned long long)names.n,
+            (unsigned long long)bindings.n,(unsigned long long)availability.n,
+            (unsigned long long)raw.n,(unsigned long long)display.n);
+}
 inline void emitCell(FILE*f,const Cell&c){fputs("{\"field\":",f);jsonString(f,c.field.c_str());fputs(",\"key\":",f);jsonString(f,c.key.c_str());fputs(",\"scope_resolved\":",f);emitUtf8(f,c.scope.c_str());fprintf(f,",\"available\":%s,\"raw\":",c.available?"true":"false");if(c.available)fprintf(f,"%.9g",(double)c.raw);else fputs("null",f);fputs(",\"display\":",f);if(c.present)emitUtf8(f,c.display.c_str());else fputs("null",f);fprintf(f,",\"parameter_identity\":\"%llx\"}",(unsigned long long)c.identity);}
 inline void emit(FILE*f,const Frame&x){fprintf(f,"{\"complete\":%s,\"frame_token\":\"%016llx\",\"channels\":[",x.complete?"true":"false",(unsigned long long)hash(x));bool comma=false;for(auto&c:x.channels){if(comma)fputc(',',f);comma=true;fprintf(f,"{\"track_id\":\"%llx-%u\",\"kind\":",controlEpoch,c.serial);jsonString(f,c.kind.c_str());fputs(",\"name\":",f);emitUtf8(f,c.name.c_str());fputs(",\"controls\":[",f);for(size_t i=0;i<c.cells.size();++i){if(i)fputc(',',f);emitCell(f,c.cells[i]);}fputs("]}",f);}fputs("]}",f);}
 struct Effect {unsigned serial=0;Cell before,after;};

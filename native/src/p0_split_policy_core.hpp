@@ -104,10 +104,12 @@ struct Note {
     int curveKind = -1;
     float curve[3] = {0, 0, 0};
 
+    std::vector<unsigned char> sysex;
+    std::vector<std::tuple<uint32_t,uint16_t,int,uint64_t>> attributes;
     auto fields() const {
         return std::tie(start, end, pitch, channel, attack, release, releaseByte,
                         attackNormalized, releaseNormalized, muted, kind, controller, controllerValue, curveKind,
-                        curve[0], curve[1], curve[2]);
+                        curve[0], curve[1], curve[2], sysex, attributes);
     }
     bool operator==(const Note& row) const { return fields() == row.fields(); }
     bool operator<(const Note& row) const { return fields() < row.fields(); }
@@ -125,7 +127,7 @@ static bool plan(Notes const& source, double cut, CrossingNotePolicy policy, Par
     if (!std::isfinite(cut)) return false;
     Partition proposed;
     for (const auto& note : source) {
-        if (note.kind == 1) {                       // a CC point: never crosses; at or after the cut -> right
+        if (note.kind >= 1 && note.kind <= 6) {  // point events at the cut belong to the right
             if (!std::isfinite(note.start) || note.end != note.start || !std::isfinite(note.controllerValue)) return false;
             (note.start >= cut ? proposed.right : proposed.left).push_back(note);
             continue;

@@ -18,6 +18,7 @@ using Read=bool(*)(void*,uintptr_t,void*,size_t);
 struct Fade {uintptr_t id=0,vt=0,curve[2]{};uint64_t raw=0;CcCurveShape shape[2];p0_audio_event_fades::Linear linear[2];bool complete=false;const char*error=nullptr;};
 struct Snapshot {
  uintptr_t primary=0,vt=0,sourceClip=0,auxiliaryModel=0,attributes=0;
+ bool selectionFlagKnown=false;
  uint32_t flags=0,gainBits=0,startMode=0,endMode=0;uint16_t audioFlags=0;uint8_t rawByteA0=0;
  double nativeStart=0,rawLength=0,rawOffset=0,snap=0;Fade fades[2];
  note_native_attributes::Snapshot attributeFrame;audio_event_string::Snapshot ownText;
@@ -59,7 +60,13 @@ static bool sameFade(const Fade&a,const Fade&b){if(!a.complete||!b.complete||a.i
   }else if(!sameShape(a.shape[i],b.shape[i]))return false;
  }}return true;}
 static bool sameAttributes(const Snapshot&a,const Snapshot&b){auto&x=a.attributeFrame;auto&y=b.attributeFrame;bool empty=a.complete&&b.complete&&x.enumerated&&y.enumerated&&x.valuesComplete&&y.valuesComplete&&x.count==0&&y.count==0&&x.items.empty()&&y.items.empty();return empty||note_native_attributes::same(x,y);}
-static bool payloadSame(const Snapshot&a,const Snapshot&b){return a.complete&&b.complete&&a.primary==b.primary&&a.vt==b.vt&&a.sourceClip==b.sourceClip&&a.auxiliaryModel==b.auxiliaryModel&&a.flags==b.flags&&a.gainBits==b.gainBits&&bitsEqual(a.snap,b.snap)&&a.startMode==b.startMode&&a.endMode==b.endMode&&a.audioFlags==b.audioFlags&&a.rawByteA0==b.rawByteA0&&sameFade(a.fades[0],b.fades[0])&&sameFade(a.fades[1],b.fades[1])&&sameAttributes(a,b)&&audio_event_string::same(a.ownText,b.ownText);}
+// Proven only via project_track_tree::readSelection on the same primary and
+// GetSelected implementation. Unknown implementations keep full-word comparison.
+static uint32_t editFlags(const Snapshot&s){return s.selectionFlagKnown?s.flags&~uint32_t{1}:s.flags;}
+static bool editFlagsSame(const Snapshot&a,const Snapshot&b){
+ return (a.selectionFlagKnown&&b.selectionFlagKnown)?editFlags(a)==editFlags(b):a.flags==b.flags;
+}
+static bool payloadSame(const Snapshot&a,const Snapshot&b){return a.complete&&b.complete&&a.primary==b.primary&&a.vt==b.vt&&a.sourceClip==b.sourceClip&&a.auxiliaryModel==b.auxiliaryModel&&editFlagsSame(a,b)&&a.gainBits==b.gainBits&&bitsEqual(a.snap,b.snap)&&a.startMode==b.startMode&&a.endMode==b.endMode&&a.audioFlags==b.audioFlags&&a.rawByteA0==b.rawByteA0&&sameFade(a.fades[0],b.fades[0])&&sameFade(a.fades[1],b.fades[1])&&sameAttributes(a,b)&&audio_event_string::same(a.ownText,b.ownText);}
 static bool same(const Snapshot&a,const Snapshot&b){return payloadSame(a,b)&&bitsEqual(a.nativeStart,b.nativeStart)&&bitsEqual(a.rawLength,b.rawLength)&&bitsEqual(a.rawOffset,b.rawOffset);}
 // Build 51 (live build 49, crossfaded split): CONTENT equality. Fade objects, curve objects, interpolator objects,
 // attribute storage and crossfade link objects may be re-created by Cubase (its Undo of a crossfade change rebuilds
@@ -73,7 +80,7 @@ static bool fadeContentSame(const Fade&a,const Fade&b){if(!a.complete||!b.comple
 static bool attributesContentSame(const Snapshot&a,const Snapshot&b){auto&x=a.attributeFrame;auto&y=b.attributeFrame;if(!a.complete||!b.complete||x.enumerated!=y.enumerated||!x.valuesComplete||!y.valuesComplete||x.count!=y.count||x.items.size()!=y.items.size()||(x.count&&x.vt!=y.vt))return false;
  for(size_t i=0;i<x.items.size();++i){auto&u=x.items[i];auto&v=y.items[i];if(u.vt!=v.vt||u.key!=v.key||u.type!=v.type||u.kind!=v.kind||u.header!=v.header||u.complete!=v.complete)return false;/* R88 (build 52): a crossfade link item (key CFNt/CFPv) holds the PARTNER Audio event's primary (vt 0x5f968e8, checked
    at capture); the restore must link the SAME partner, so the partner identity is compared, never only its presence */if(u.kind==3?(!u.raw||!v.raw||u.raw!=v.raw):u.raw!=v.raw)return false;}return true;}
-static bool payloadSameContent(const Snapshot&a,const Snapshot&b){return a.complete&&b.complete&&a.primary==b.primary&&a.vt==b.vt&&a.sourceClip==b.sourceClip&&a.auxiliaryModel==b.auxiliaryModel&&a.flags==b.flags&&a.gainBits==b.gainBits&&bitsEqual(a.snap,b.snap)&&a.startMode==b.startMode&&a.endMode==b.endMode&&a.audioFlags==b.audioFlags&&a.rawByteA0==b.rawByteA0&&fadeContentSame(a.fades[0],b.fades[0])&&fadeContentSame(a.fades[1],b.fades[1])&&attributesContentSame(a,b)&&audio_event_string::same(a.ownText,b.ownText);}
+static bool payloadSameContent(const Snapshot&a,const Snapshot&b){return a.complete&&b.complete&&a.primary==b.primary&&a.vt==b.vt&&a.sourceClip==b.sourceClip&&a.auxiliaryModel==b.auxiliaryModel&&editFlagsSame(a,b)&&a.gainBits==b.gainBits&&bitsEqual(a.snap,b.snap)&&a.startMode==b.startMode&&a.endMode==b.endMode&&a.audioFlags==b.audioFlags&&a.rawByteA0==b.rawByteA0&&fadeContentSame(a.fades[0],b.fades[0])&&fadeContentSame(a.fades[1],b.fades[1])&&attributesContentSame(a,b)&&audio_event_string::same(a.ownText,b.ownText);}
 static bool sameContent(const Snapshot&a,const Snapshot&b){return payloadSameContent(a,b)&&bitsEqual(a.nativeStart,b.nativeStart)&&bitsEqual(a.rawLength,b.rawLength)&&bitsEqual(a.rawOffset,b.rawOffset);}
 static bool crossfadeLinked(const Snapshot&a){for(auto&i:a.attributeFrame.items)if(i.kind==3)return true;return false;}
 }

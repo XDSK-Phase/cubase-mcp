@@ -48,6 +48,10 @@ _SECONDARY_BLOCKERS: tuple[str, ...] = (
 # Project editing dialogs have specific captions. Match the whole caption so a
 # Cubase project named like a dialog does not trip the blocker check.
 _PROJECT_MODAL_TITLES = frozenset(("add track", "添加轨道"))
+# Exact startup captions only. Never treat a running scanner or an ordinary
+# project containing "plugin" as a dialog. Human choice only, no dismissal.
+_SCAN_QUESTION_TITLES = frozenset(("扫描时插件无响应", "扫描时插件无响应。", "plug-in not responding during scan",
+                                   "plug-in not responding during scanning", "plugin not responding during scan"))
 
 
 # Normal transient startup progress windows that clear automatically.
@@ -198,7 +202,7 @@ def detect_human_action_blockers(window_titles: list[str]) -> list[str]:
     matches: list[str] = []
     for title in window_titles:
         low = title.casefold()
-        if any(pat in low for pat in _HUMAN_ACTION_BLOCKERS):
+        if low in _SCAN_QUESTION_TITLES or any(pat in low for pat in _HUMAN_ACTION_BLOCKERS):
             matches.append(title)
     return matches
 
@@ -210,7 +214,7 @@ def detect_blocking_dialogs(window_titles: list[str]) -> list[str]:
         low = title.casefold()
         if any(pat in low for pat in _TRANSIENT_STARTUP_PATTERNS):
             continue
-        if low in _PROJECT_MODAL_TITLES or any(pat in low for pat in (*_HUMAN_ACTION_BLOCKERS, *_SECONDARY_BLOCKERS)):
+        if low in _PROJECT_MODAL_TITLES or low in _SCAN_QUESTION_TITLES or any(pat in low for pat in (*_HUMAN_ACTION_BLOCKERS, *_SECONDARY_BLOCKERS)):
             matches.append(title)
     return matches
 
@@ -345,6 +349,10 @@ def launch_cubase_host(
             out["project_open"] = opened_info
         return out
 
+    if st.get("reason") == "unsupported_host_image" and existing_pids:
+        return {**st, "status": "unsupported_host_image", "launched": False,
+                "elapsed_seconds": round(_monotonic() - t0, 2)}
+
     # 2. Decide whether to spawn or attach to an already-starting Cubase process.
     launched = False
     spawned_pid: int | None = None
@@ -432,6 +440,9 @@ def launch_cubase_host(
         if remaining <= 0:
             break
         st = probe_status(min(1.5, max(0.3, remaining)))
+        if st.get("reason") == "unsupported_host_image" and not st.get("connected"):
+            return {**st, "status": "unsupported_host_image", "launched": launched,
+                    "spawned_pid": spawned_pid, "elapsed_seconds": round(_monotonic() - t0, 2)}
         if st.get("connected") is True:
             if checkpoint is not None:
                 checkpoint()

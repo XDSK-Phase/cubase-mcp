@@ -12,7 +12,10 @@ Supports:
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict
+from hashlib import sha256
+import json
+from threading import Lock
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import batched
@@ -24,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 from ..core.automation import (
     AutomationCurveShape as ChannelAutoCurveShape,
     AutomationPoint,
+    AutomationRevisionChanged,
     _EDIT,
     _RETAIN,
     _UNDO,
@@ -31,6 +35,8 @@ from ..core.automation import (
     _float32,
     _f32,
     _adjacent_seconds,
+    _token,
+    LANE_TAKE_NOTE,
     _gate,
     _map_positions,
     _position_times,
@@ -99,12 +105,13 @@ class VolumePointInsert:
 class ChannelAutoPointOp:
     """One atomic point edit on an f994+ channel automation lane."""
 
-    action: Literal["add", "set_value", "move", "move_and_set", "delete"]
+    action: Literal["add", "set_value", "move", "move_and_set", "delete", "curve"]
     point_id: str | None = None
     seconds: float | None = None
     tick: int | None = None
     linear_gain: float | None = None
     normalized: float | None = None
+    inline_curve: str = ""
 
 
 class ChannelAutomationKeysResult(TypedDict):
@@ -221,6 +228,8 @@ def edit_channel_automation_curve(
     bezier_xyw: tuple[float, float, float] | None = None,
     expected_frame: str | None = None,
     observed_frame: dict | None = None,
+    prior_frame: dict | None = None,
+    expected_revision: str | None = None,
     checkpoint: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Set Step/Hold, Linear/Ramp, or Rational Bezier (x,y,w) curve shape on a channel automation point (10c8+ Ticket 1)."""
@@ -231,7 +240,11 @@ def edit_channel_automation_curve(
 
     native, _ = _channel_address(project, channel_id)
     scope = _scope_wire(project, native, parameter_key)
-    prev = session.call(f"{_P0_PREVIEW}:{scope}")
+    # The previous mutation already included a complete native frame for this lane.
+    # Use it only with its exact CAS token. The bridge checks again before submit.
+    prev = ({"ok": True, "snapshot": prior_frame}
+            if prior_frame and expected_frame and prior_frame.get("frame") == expected_frame
+            else session.call(f"{_P0_PREVIEW}:{scope}"))
     snap = prev.get("snapshot") if isinstance(prev.get("snapshot"), dict) else None
     if prev.get("ok") is not True or snap is None:
         raise BridgeError(
@@ -241,6 +254,8 @@ def edit_channel_automation_curve(
     owner, lane, frame = snap.get("owner"), snap.get("lane"), snap.get("frame")
     if not all(isinstance(v, str) and _TOKEN.fullmatch(v) for v in (owner, lane, frame)):
         raise BridgeError("Cubase returned incomplete owner/lane/frame tokens for curve edit.")
+    check_channel_revision(session, project, channel_id, parameter_key, snap, expected_revision)
+    _check_channel_targets(snap, [point_id])
     if expected_frame is not None and frame != expected_frame:
         return {"status": "incomplete", "error": "The automation lane changed before the new point could be shaped.",
                 "point_id": point_id}
@@ -262,30 +277,34 @@ def edit_channel_automation_curve(
         "status": "incomplete",
     }
     try:
-        reply = session.call(wire, writes=True, checkpoint=checkpoint)
+        reply, pre = txn.write_with_retain(
+            session, wire, lambda f: f"{_P0_CURVE_RETAIN}:{scope}:receipt={f('receipt')}", checkpoint)
     except BridgeError as exc:
         result.update(request_id=str(exc.request_id) if exc.request_id is not None else None, error=str(exc))
         return result
 
+    if txn.settled_text(reply):
+        result.update(error=txn.settled_text(reply), request_id=str(reply.get("id")))
+        return result
     result["request_id"] = str(reply["id"])
     result["shape_kind"] = reply.get("shape_kind")
     result["shape_xyw"] = reply.get("shape_xyw")
     if reply.get("ok") is True and reply.get("shape_kind") in ("linear", "step", "bezier"):
         # The curve command's own reply already uses observedKind, even for a no-op.
         result["curve_shape"] = reply["shape_kind"]
-    if expected_frame is not None:
-        after = reply.get("after")
-        if isinstance(after, dict) and after.get("owner") == owner and after.get("lane") == lane:
-            after_frame = after.get("frame")
-            if isinstance(after_frame, str) and _TOKEN.fullmatch(after_frame):
-                result["frame"] = after_frame
-                if observed_frame is not None and reply.get("ok") is True and isinstance(after.get("points"), list):
-                    observed_frame.clear()
-                    observed_frame.update(after)
+    after = reply.get("after")
+    if (reply.get("ok") is True and isinstance(after, dict)
+            and after.get("owner") == owner and after.get("lane") == lane):
+        result.update(_channel_tokens(channel_id, parameter_key, after))
+        if "frame" in result and observed_frame is not None and isinstance(after.get("points"), list):
+            observed_frame.clear()
+            observed_frame.update(after)
     if reply.get("ok") is True and reply.get("no_op") is True and reply.get("mutation_submitted") is False:
         result["status"] = "no_change"
         return result
 
+    if txn.settle_take(reply, result, submitted="mutation_submitted"):
+        return result
     receipt = reply.get("receipt")
     if (
         reply.get("ok") is not True
@@ -295,7 +314,9 @@ def edit_channel_automation_curve(
         or type(receipt) is not int
         or receipt <= 0
     ):
-        if reply.get("mutation_submitted") is True and type(receipt) is int and receipt > 0:
+        if (reply.get("mutation_submitted") is True and type(receipt) is int and receipt > 0
+                and reply.get("native_history_owned") is True and not txn.retained(pre)
+                and not reply.get("result_unknown") and not reply.get("host_fault")):
             try:
                 session.call(f"{_P0_CURVE_UNDO}:{scope}:receipt={receipt}", writes=True)
                 session.call(f"{_P0_CURVE_RETAIN}:{scope}:receipt={receipt}", writes=True)
@@ -306,7 +327,7 @@ def edit_channel_automation_curve(
         return result
 
     try:
-        kept = session.call(f"{_P0_CURVE_RETAIN}:{scope}:receipt={receipt}", writes=True)
+        kept = txn.retain_now(session, pre, f"{_P0_CURVE_RETAIN}:{scope}:receipt={receipt}")
     except BridgeError as exc:
         result.update(
             retain_request_id=str(exc.request_id) if exc.request_id is not None else None,
@@ -347,6 +368,30 @@ def ensure_channel_automation_lane(
     result["request_id"] = str(reply["id"])
     result["after"] = reply.get("after")
     result["recovery_kind"] = reply.get("recovery_kind")
+    if txn.take_reply(reply) or reply.get("recovery_kind") == "take_lane_content_only":
+        # No retain, reconcile or compensating delete may run after a take
+        # write. In particular do not fall into _settle_unverified_lane.
+        if isinstance(pre, txn.LazyReply) and pre.pending:
+            session.discard("no_channel_lane_retain_during_take")
+        after = reply.get("after")
+        proof = reply.get("verification")
+        result.update(automatic_retry_allowed=False, undo_steps=0, outcome="unknown", result_unknown=True)
+        if isinstance(proof, dict):
+            result["verification"] = proof
+        matches = (reply.get("pid") == project.pid and reply.get("thread") == project.thread
+                   and reply.get("parameter_key") == parameter_key and reply.get("receipt") == 0
+                   and reply.get("receipt_released") is True and reply.get("take_history_group_verified") is True
+                   and isinstance(after, dict) and after.get("lane_present") is True and _token(after.get("lane"))
+                   and isinstance(proof, dict) and proof.get("mode") == "take_readback"
+                   and all(proof.get(field) is True for field in (
+                       "created_is_bound", "structural_context_same", "lane_empty", "children_delta_exact",
+                       "value_same", "read_flag_same", "write_flag_same", "journal_committed")))
+        settled = txn.settle_take(reply, result, matches=matches, submitted="mutation_submitted", defer_success=True)
+        if settled == "applied":
+            result.update(status="created", outcome="created", recording_note=LANE_TAKE_NOTE, result_unknown=False)
+        elif not settled:
+            result["error"] = "Unverified recording lane creation. Inspect that lane before retrying."
+        return result
     if reply.get("ok") is True and reply.get("mutation_submitted") is False:
         if isinstance(pre, txn.LazyReply) and pre.pending:
             session.discard("not_sent_channel_lane_already_present")
@@ -450,6 +495,84 @@ def _scope_wire(project: Project, native_channel: str, parameter_key: str) -> st
 
 _FRAME_CHANGED = "channel_automation_target_or_point_frame_changed"
 
+# Transitional D156 aliases, bounded and process-local. Never infer a previous snapshot
+# from the channel name, the switch state, the point count or just the requested IDs.
+_FRAME_ALIASES: OrderedDict[tuple[str, str, str], str] = OrderedDict()
+_ALIAS_LOCK = Lock()
+
+
+def _channel_tokens(channel_id: str, key: str, snap: dict) -> dict:
+    """A complete P0 snapshot identifies the project through the fully qualified channel ID.
+    APX curves omit converted gain; hash the stored value and full interpolation payload instead.
+    """
+    frame = snap.get("frame")
+    if not all(isinstance(k, str) and _TOKEN.fullmatch(k) for k in (snap.get("owner"), snap.get("lane"), frame)):
+        return {}
+    rows = _rows(snap.get("points"))
+    if rows is None:
+        return {"frame": frame}  # Older partial replies can only be matched by their native frame.
+    facts = (channel_id, key, snap["owner"], snap["lane"], [p.stored_payload() for p in rows])
+    revision = "lane:" + sha256(json.dumps(facts, separators=(",", ":")).encode("ascii")).hexdigest()
+    alias = (channel_id, key, frame)
+    with _ALIAS_LOCK:
+        _FRAME_ALIASES[alias] = revision
+        _FRAME_ALIASES.move_to_end(alias)
+        if len(_FRAME_ALIASES) > 1024:
+            _FRAME_ALIASES.popitem(last=False)
+    return {"frame": frame, "revision": revision}
+
+
+def _check_channel_targets(snap, ids):
+    targets = set(ids)
+    protected = [p.get("point_id") for p in snap.get("points") or []
+                 if p.get("point_id") in targets and p.get("generic_property_store_token") not in (None,"0")]
+    if protected:
+        raise BridgeError(f"Extra attributes on automation points {protected}. Edit the other points independently.")
+
+
+def check_channel_revision(session, project, channel_id, key, snap, expected):
+    """Validate the plan against this preview. The writer always submits THIS native frame."""
+    if expected is None:
+        return
+    tokens = _channel_tokens(channel_id, key, snap)
+    current, frame = tokens.get("revision"), tokens.get("frame")
+    if expected == frame or expected == current:
+        return
+    if key == "volume" and len(expected) == 64:
+        native, _ = _channel_address(project, channel_id)
+        lane = _read_lane(session, project, channel_id, native)
+        if (lane.revision == expected and lane.lane == snap.get("lane") and lane.owner == snap.get("owner")
+                and lane.points == _rows(snap.get("points"))):
+            return
+        raise AutomationRevisionChanged(lane.revision, frame=frame)
+    if current is not None and _TOKEN.fullmatch(expected):
+        with _ALIAS_LOCK:
+            if _FRAME_ALIASES.get((channel_id, key, expected)) == current:
+                return
+    raise AutomationRevisionChanged(current, frame=frame)
+
+
+def refresh_channel_frame(session, project, channel_id, key, result):
+    """R11 invalidates the last frame when the client switches Read on.
+    Only upgrade the receipt if a fresh preview describes exactly the written points.
+    """
+    if (not key or not result.get("frame") or not result.get("revision")
+            or not result.get("automation_read_write", {}).get("read_enabled_by_this_call")):
+        return
+    from ..core.batch_scope import fresh_reads
+    try:
+        with fresh_reads():
+            prev = preview_channel_lane(session, project, channel_id, key)
+    except OSError:
+        prev = None
+    tokens = _channel_tokens(channel_id, key, prev["snapshot"]) if prev else {}
+    if tokens.get("revision") == result["revision"]:
+        result["frame"] = tokens["frame"]
+    else:
+        # Keep the historical receipt, never attach an unrelated user's version to it.
+        result["frame_note"] = "Read was enabled. The previous frame is historical. Read this lane again before editing."
+
+
 
 def preview_channel_lane(session: MailboxSession, project: Project, channel_id: str,
                          parameter_key: ChannelAutoKey) -> dict | None:
@@ -481,7 +604,8 @@ def lane_from_preview(channel_id: str, parameter_key: ChannelAutoKey, prev: dict
     """The read_channel_automation_lane(include_preview=True) shape built from one qualifying preview reply."""
     snap = prev["snapshot"]
     return {"channel_id": channel_id, "parameter_key": parameter_key, "lane_present": True, "lane_id": None,
-            "points_complete": True, "frame": snap.get("frame"), "add_and_set_value": bool(prev.get("add_and_set_value")),
+            "points_complete": True, **_channel_tokens(channel_id, parameter_key, snap),
+            "add_and_set_value": bool(prev.get("add_and_set_value")),
             "move_and_delete": bool(prev.get("move_and_delete")), "value_unit": prev.get("value_unit"),
             "points": channel_shape_rows(snap["points"])}
 
@@ -497,6 +621,11 @@ def read_channel_automation_lane(
     """Read any supported channel automation lane (`volume`, `pan`, `mute`, `send0_level`..`send7_level`) on f994+."""
     native, _ = _channel_address(project, channel_id)
     scope = _scope_wire(project, native, parameter_key)
+    if include_preview and project.supports(_P0_PREVIEW):
+        # The metadata and point snapshots normally share one read exchange.
+        # The primary inspect is still sufficient for absent and legacy lanes.
+        from ..core.batch_scope import prefetch
+        prefetch(session, f"{_P0_INSPECT}:{scope}", f"{_P0_PREVIEW}:{scope}")
     reply = session.call(f"{_P0_INSPECT}:{scope}")
     if reply.get("ok") is not True:
         raise BridgeError(
@@ -525,12 +654,26 @@ def read_channel_automation_lane(
             prev = session.call(f"{_P0_PREVIEW}:{scope}")
             if prev.get("ok") is True and isinstance(prev.get("snapshot"), dict):
                 snap = prev["snapshot"]
-                out["frame"] = snap.get("frame")
-                out["add_and_set_value"] = bool(prev.get("add_and_set_value"))
-                out["move_and_delete"] = bool(prev.get("move_and_delete"))
-                out["value_unit"] = prev.get("value_unit")
-                if isinstance(snap.get("points"), list):
-                    out["points"] = snap["points"]
+                # Both reads name a scoped channel and key. A lane can be
+                # deleted and recreated between them. Keep the owner's ID,
+                # lane ID, frame and rows together. Never attach new tokens
+                # to the previous lane or to an incomplete snapshot.
+                complete = (isinstance(snap.get("points"), list)
+                            and all(isinstance(snap.get(k), str) and _TOKEN.fullmatch(snap[k])
+                                    for k in ("owner", "lane", "frame")))
+                if (complete and prev.get("parameter_key", parameter_key) == parameter_key
+                        and out["parameter_key"] == parameter_key):
+                    changed = ((out["owner"] is not None and snap["owner"] != out["owner"])
+                               or (out["lane_id"] is not None and snap["lane"] != out["lane_id"]))
+                    if changed:
+                        out["lane_changed_during_read"] = True
+                    out.update(_channel_tokens(channel_id, parameter_key, snap))
+                    out.update(owner=snap["owner"], lane_id=snap["lane"], points=snap["points"],
+                               points_complete=True, points_error=None,
+                               add_and_set_value=bool(prev.get("add_and_set_value")),
+                               move_and_delete=bool(prev.get("move_and_delete")),
+                               time_unit=prev.get("time_unit") or out["time_unit"],
+                               value_unit=prev.get("value_unit"))
         except BridgeError:
             pass
     out["points"] = channel_shape_rows(out["points"])
@@ -678,6 +821,7 @@ def _channel_values_readback(reply, snapshot, previous, group, edits):
 def set_channel_automation_values(
     session: MailboxSession, project: Project, channel_id: str, parameter_key: ChannelAutoKey,
     values: dict[str, float], *, expected_frame: str | None = None, expected_revision: str | None = None,
+    first_preview: dict | None = None,
     checkpoint: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Assign distinct values on an existing lane. One native aggregate per actual wire group.
@@ -731,26 +875,25 @@ def set_channel_automation_values(
         return result
 
     def observe(snap, by_id):
-        result.update(frame=snap["frame"], points=channel_shape_rows(
+        result.update(**_channel_tokens(channel_id, parameter_key, snap), points=channel_shape_rows(
             [r if "point_id" in r else {**r, "point_id": pid} for pid, r in by_id.items()]))
 
     try:
-        preview = session.call(f"{_P0_PREVIEW}:{scope}")
+        preview = first_preview if first_preview is not None else session.call(f"{_P0_PREVIEW}:{scope}")
         snap = preview.get("snapshot")
         current = _channel_value_snapshot(snap)
         if preview.get("ok") is not True or current is None:
             result["request_id"] = str(preview.get("id"))
             return fail(preview.get("error") or "Could not read the existing channel automation lane.")
-        if expected_frame is not None and snap["frame"] != expected_frame:
-            return fail(_FRAME_CHANGED)
-        if expected_revision is not None:
-            lane = _read_lane(session, project, channel_id, native)
-            if (lane.revision != expected_revision or lane.lane != snap["lane"] or lane.owner != snap["owner"]
-                    or lane.points != _rows(snap["points"])):
-                return fail(_FRAME_CHANGED)
+        check_channel_revision(session, project, channel_id, parameter_key, snap, expected_frame)
+        check_channel_revision(session, project, channel_id, parameter_key, snap, expected_revision)
+    except AutomationRevisionChanged as exc:
+        result.update(exc.current)
+        return fail(f"{_FRAME_CHANGED}: {exc}")
     except (BridgeError, OSError) as exc:
         return fail(str(exc))
 
+    _check_channel_targets(snap, values)
     if not values.keys() <= current.keys():
         raise ValueError("Use point IDs from the current channel automation lane.")
     for pid, op in edits.items():
@@ -792,6 +935,11 @@ def set_channel_automation_values(
             if txn.rolled_back(reply) and not txn.outcome_unknown(reply):
                 return fail(settled, "rolled_back")
             return fail(settled, "unknown", unknown=group)
+        take = txn.settle_take(reply, state, submitted="mutation_submitted", defer_success=True)
+        if take in ("unknown", "not_applied"):
+            for pid in group:
+                pending.pop(pid, None)
+            return fail(state["error"], take, unknown=group if take == "unknown" else ())
         submitted = reply.get("mutation_submitted") is True
         noop = reply.get("no_op") is True and reply.get("mutation_submitted") is False
         error = reply.get("error") or "Cubase did not confirm the requested channel automation values."
@@ -801,11 +949,10 @@ def set_channel_automation_values(
             return fail(error, "unknown", unknown=group)
         if reply.get("error") == "automation_failed_effect_owned_undo_restored":
             return fail(error, "restored")
-        take = txn.take_applied(reply)
         owned = reply.get("native_history_owned") is True
         receipt = reply.get("receipt")
         receipt_present = type(receipt) is int and receipt > 0
-        if submitted and receipt_present and pre is None:
+        if not take and submitted and receipt_present and pre is None:
             state["pending_receipt"] = receipt
         proof = (reply.get("ok") is True and reply.get("effect_verified") is True
                  and reply.get("independent_readback") is True and reply.get("parameter_key") == parameter_key
@@ -830,7 +977,7 @@ def set_channel_automation_values(
 
         result["operation_count"] += 1
         if take:
-            result["recording_note"] = txn.TAKE_NOTE
+            state["recording_note"] = result["recording_note"] = txn.TAKE_NOTE
         elif not owned:
             return fail("Values were read back, but the native history receipt was not confirmed.", "applied_pending")
         else:
@@ -864,6 +1011,9 @@ def mutate_channel_automation_points(
     ops: list[ChannelAutoPointOp],
     *,
     capture_additions: bool = False,
+    observed_frame: dict | None = None,
+    require_single_packet: bool = False,
+    expected_revision: str | None = None,
     checkpoint: Callable[[], None] | None = None,
     first_preview: dict | None = None,
 ) -> dict[str, Any]:
@@ -871,8 +1021,7 @@ def mutate_channel_automation_points(
 
     `first_preview`: a preview reply of this lane the caller just read (preview_channel_lane); the first batch uses
     its owner/lane/frame tokens instead of previewing again. The native edit still compares those tokens with two
-    fresh captures before it writes; if the lane moved in between (refused before any write), the batch previews
-    afresh and is sent once more, exactly as without the reuse."""
+    fresh captures before it writes. A caller-supplied revision never follows a stale preview to a newer plan."""
     if not ops:
         raise ValueError("Provide at least one channel automation point edit.")
     native, _ = _channel_address(project, channel_id)
@@ -880,7 +1029,7 @@ def mutate_channel_automation_points(
     typed_unit = channel_automation_value_unit(parameter_key)
     is_gain = typed_unit == "linear_gain"
 
-    action_code_map = {"add": 1, "set_value": 2, "move": 3, "move_and_set": 4, "delete": 5}
+    action_code_map = {"add": 1, "set_value": 2, "move": 3, "move_and_set": 4, "delete": 5, "curve": 6}
     rows_wire: list[str] = []
     for op in ops:
         code = action_code_map[op.action]
@@ -906,19 +1055,23 @@ def mutate_channel_automation_points(
             t_tok = _time_tok(op)
             if t_tok is None:
                 raise ValueError("action='add' requires seconds or tick.")
-            rows_wire.append(f"1,0,{t_tok},{float(value):.17g}")
+            rows_wire.append(f"1,0,{t_tok},{float(value):.17g}{op.inline_curve}")
         elif code == 2:
-            rows_wire.append(_channel_set_row(op.point_id, value))
+            rows_wire.append(_channel_set_row(op.point_id, value) + op.inline_curve)
         elif code == 3:
             t_tok = _time_tok(op)
             if not op.point_id or not _TOKEN.fullmatch(op.point_id) or t_tok is None:
                 raise ValueError("action='move' requires valid point_id and seconds or tick.")
-            rows_wire.append(f"3,{op.point_id},{t_tok},0")
+            rows_wire.append(f"3,{op.point_id},{t_tok},0{op.inline_curve}")
         elif code == 4:
             t_tok = _time_tok(op)
             if not op.point_id or not _TOKEN.fullmatch(op.point_id) or t_tok is None:
                 raise ValueError("action='move_and_set' requires valid point_id and seconds or tick.")
-            rows_wire.append(f"4,{op.point_id},{t_tok},{float(value):.17g}")
+            rows_wire.append(f"4,{op.point_id},{t_tok},{float(value):.17g}{op.inline_curve}")
+        elif code == 6:
+            if not op.point_id or not _TOKEN.fullmatch(op.point_id) or not op.inline_curve:
+                raise ValueError("An existing automation point and shape are required.")
+            rows_wire.append(f"6,{op.point_id},0,0{op.inline_curve}")
         else:
             if not op.point_id or not _TOKEN.fullmatch(op.point_id):
                 raise ValueError("action='delete' requires valid point_id.")
@@ -939,7 +1092,10 @@ def mutate_channel_automation_points(
     reuse = first_preview
     from ..core.automation import point_wire_bytes, points_cap, wire_groups
     # build 52.1: one call per 8 KiB of edits (the edits= field), not per 32 points
-    for group in wire_groups(rows_wire, str, 0, points_cap(project, slow_writer=True), point_wire_bytes(project)):
+    groups = wire_groups(rows_wire, str, 0, points_cap(project, slow_writer=True), point_wire_bytes(project))
+    if require_single_packet and len(groups) != 1:
+        raise ValueError("This bridge cannot replace that range in one native edit. No points were removed.")
+    for group in groups:
         if checkpoint is not None:
             checkpoint()
         prev, reused = (reuse, True) if reuse is not None else (session.call(f"{_P0_PREVIEW}:{scope}"), False)
@@ -959,10 +1115,14 @@ def mutate_channel_automation_points(
             result.update(status="incomplete", error="Cubase returned incomplete owner/lane/frame tokens.")
             return result
 
+        if previous_scope is None:
+            if result["operation_count"] == 0:
+                _check_channel_targets(snap, [op.point_id for op in ops if op.point_id])
+            check_channel_revision(session, project, channel_id, parameter_key, snap, expected_revision)
+        elif previous_scope != (owner, lane, frame):
+            return {**result, "status": "incomplete", "error": "The automation lane changed between point batches.",
+                    "current": _channel_tokens(channel_id, parameter_key, snap)}
         value_unit = "linear_gain" if is_gain else "none"
-        if capture_additions and previous_scope is not None and previous_scope != (owner, lane, frame):
-            result.update(status="incomplete", error="The automation lane changed between point batches.")
-            return result
         if not is_gain and any(row[0] in ("1", "2", "4") for row in group):
             if prev.get("add_and_set_value") is not True or prev.get("value_unit") != typed_unit:
                 return {**result, "status": "incomplete", "request_id": str(prev.get("id")),
@@ -977,8 +1137,11 @@ def mutate_channel_automation_points(
                 if not (reused and refusal.code == _FRAME_CHANGED):
                     raise
                 reply = refusal.reply
-            if (reused and reply.get("ok") is False and reply.get("error") == _FRAME_CHANGED
-                    and reply.get("mutation_submitted") is not True):
+            if (expected_revision is None and reused and not txn.take_reply(reply)
+                    and not reply.get("result_unknown") and not reply.get("host_fault")
+                    and reply.get("ok") is False and reply.get("error") == _FRAME_CHANGED
+                    and reply.get("mutation_submitted") is False and not txn.settled_text(reply)
+                    and not reply.get("receipt") and not reply.get("effect_verified")):
                 # The reused preview went stale (nothing was written): preview afresh and send once more.
                 prev = session.call(f"{_P0_PREVIEW}:{scope}")
                 snap = prev.get("snapshot") if isinstance(prev.get("snapshot"), dict) else None
@@ -1002,8 +1165,14 @@ def mutate_channel_automation_points(
         after_snap = reply.get("after") if isinstance(reply.get("after"), dict) else None
         if after_snap is not None and isinstance(after_snap.get("points"), list):
             result["points"] = channel_shape_rows(after_snap["points"])
-            result["frame"] = after_snap.get("frame")
+            result.update(_channel_tokens(channel_id, parameter_key, after_snap))
+            if observed_frame is not None:
+                observed_frame.clear()
+                if after_snap.get("owner") == owner and after_snap.get("lane") == lane:
+                    observed_frame.update(after_snap)
         if reply.get("ok") is True and reply.get("no_op") is True and reply.get("mutation_submitted") is False:
+            if expected_revision is not None:
+                previous_scope = (owner, lane, frame)
             if result["operation_count"] == 0:
                 result["status"] = "no_change"
             continue
@@ -1012,45 +1181,55 @@ def mutate_channel_automation_points(
             result.update(status="incomplete", error=settled, result_unknown=txn.outcome_unknown(reply))
             return result
 
-        receipt = reply.get("receipt")
-        if (
-            reply.get("ok") is not True
-            or reply.get("mutation_submitted") is not True
-            or reply.get("effect_verified") is not True
-            or reply.get("native_history_owned") is not True
-            or type(receipt) is not int
-            or receipt <= 0
-        ):
-            if reply.get("mutation_submitted") is True and type(receipt) is int and receipt > 0 and not txn.retained(pre):
-                try:
-                    session.call(f"{_P0_UNDO}:{scope}:receipt={receipt}", writes=True)
-                    session.call(f"{_P0_RETAIN}:{scope}:receipt={receipt}", writes=True)
-                except BridgeError:
-                    pass
-            result.update(
-                status="incomplete",
-                error=reply.get("error") or f"Cubase did not verify channel automation edit on {parameter_key!r}.",
-            )
+        take = txn.settle_take(reply, result, submitted="mutation_submitted")
+        if take in ("unknown", "not_applied"):
             return result
+        if not take:
+            receipt = reply.get("receipt")
+            if (
+                reply.get("ok") is not True
+                or reply.get("mutation_submitted") is not True
+                or reply.get("effect_verified") is not True
+                or reply.get("native_history_owned") is not True
+                or type(receipt) is not int
+                or receipt <= 0
+            ):
+                if reply.get("mutation_submitted") is True and type(receipt) is int and receipt > 0 and not txn.retained(pre):
+                    try:
+                        session.call(f"{_P0_UNDO}:{scope}:receipt={receipt}", writes=True)
+                        session.call(f"{_P0_RETAIN}:{scope}:receipt={receipt}", writes=True)
+                    except BridgeError:
+                        pass
+                result.update(
+                    status="incomplete",
+                    error=reply.get("error") or f"Cubase did not verify channel automation edit on {parameter_key!r}.",
+                )
+                return result
 
-        try:
-            kept = txn.retain_now(session, pre, f"{_P0_RETAIN}:{scope}:receipt={receipt}")
-        except BridgeError as exc:
-            result.update(
-                status="incomplete",
-                retain_request_id=str(exc.request_id) if exc.request_id is not None else None,
-                error=f"Channel automation updated (request {req_id}), but receipt finalization failed: {exc}",
-            )
-            return result
-        result["retain_request_id"] = str(kept.get("id") or req_id)
-        if kept.get("ok") is not True or kept.get("receipt_released") is not True:
-            result.update(
-                status="incomplete",
-                error=kept.get("error") or "Channel automation updated, but receipt was not released.",
-            )
-            return result
+            try:
+                kept = txn.retain_now(session, pre, f"{_P0_RETAIN}:{scope}:receipt={receipt}")
+            except BridgeError as exc:
+                result.update(
+                    status="incomplete",
+                    retain_request_id=str(exc.request_id) if exc.request_id is not None else None,
+                    error=f"Channel automation updated (request {req_id}), but receipt finalization failed: {exc}",
+                )
+                return result
+            result["retain_request_id"] = str(kept.get("id") or req_id)
+            if kept.get("ok") is not True or kept.get("receipt_released") is not True:
+                result.update(
+                    status="incomplete",
+                    error=kept.get("error") or "Channel automation updated, but receipt was not released.",
+                )
+                return result
         result["operation_count"] += 1
         result["status"] = "applied"
+        if expected_revision is not None:
+            # Never rebase later packets onto another editor's intervening changes.
+            previous_scope = (owner, lane, (after_snap or {}).get("frame"))
+        if after_snap and any(row.startswith("1,") for row in group):
+            from ..core.automation_views import expose_added
+            expose_added(result, snap.get("points"), result.get("points"), group)
         if capture_additions:
             if (after_snap is None or after_snap.get("owner") != owner or after_snap.get("lane") != lane
                     or not isinstance(result.get("frame"), str) or not _TOKEN.fullmatch(result["frame"])):
@@ -1130,6 +1309,7 @@ def add_volume_automation_points(
     channel_id: str,
     points: list[VolumePointInsert],
     *,
+    expected_revision: str | None = None,
     grid: ScoreGrid | None = None,
     checkpoint: Callable[[], None] | None = None,
 ) -> VolumeBatchMutationResult:
@@ -1147,6 +1327,8 @@ def add_volume_automation_points(
         extra = (f"inspect_existing_automation_points:track_id={native}",) if getattr(session, "build52", False) else ()
         grid = ScoreGrid.from_native(project_reads(session, project, "inspect_time_grid", *extra)[0])
     lane = _read_lane(session, project, channel_id, native)
+    if expected_revision is not None and lane.revision != expected_revision:
+        raise AutomationRevisionChanged(lane.revision)
     if lane.seconds_key is None or not lane.editable:
         raise BridgeError("Cubase could not verify an editable project time context for this Volume lane.")
 
@@ -1171,6 +1353,7 @@ def delete_volume_automation_points(
     channel_id: str,
     point_ids: list[str],
     *,
+    expected_revision: str | None = None,
     checkpoint: Callable[[], None] | None = None,
 ) -> VolumeBatchMutationResult:
     """Delete 1..N existing Volume automation points by ID (batched up to 32 per native submit)."""
@@ -1182,11 +1365,15 @@ def delete_volume_automation_points(
 
     native, _ = _channel_address(project, channel_id)
     lane = _read_lane(session, project, channel_id, native)
+    if expected_revision is not None and lane.revision != expected_revision:
+        raise AutomationRevisionChanged(lane.revision)
     existing_ids = {pt.id for pt in lane.points}
     missing = [pid for pid in point_ids if pid not in existing_ids]
     if missing:
         raise BridgeError(f"Volume point IDs not found on lane: {', '.join(missing)}. Refresh automation_read.")
 
+    from ..core.automation import _check_property_targets
+    _check_property_targets(lane.points, point_ids)
     rows_wire = [f"5,{pid},0,0" for pid in point_ids]
     return _run_volume_batches(session, project, channel_id, native, rows_wire, checkpoint, lane=lane)
 
@@ -1262,42 +1449,46 @@ def _run_volume_batches(
         request_id = str(reply["id"])
         receipt = _receipt(reply, project)
         result["request_id"] = request_id
-        if (
-            reply.get("ok") is not True
-            or reply.get("submitted") is not True
-            or reply.get("effect_verified") is not True
-            or receipt is None
-        ):
-            pending = isinstance(pre, txn.LazyReply) and pre.pending
-            if pending:
-                session.discard("not_sent_the_volume_edit_was_not_verified")  # undo first, never retain before it
-            if not pending and txn.retained(pre):
-                result["note"] = ("The edit was finalized together with its write, so it was not undone here; "
-                                  "use Edit > Undo or read the lane.")
-            elif reply.get("submitted") is True and receipt is not None:
-                try:
-                    session.call(f"{_UNDO}:{project.pid};{receipt}", writes=True)
-                    session.call(f"{_RETAIN}:{project.pid};{receipt}", writes=True)
-                except BridgeError:
-                    pass
-            result.update(
-                status="incomplete",
-                error=reply.get("error") or "Cubase did not verify the Volume automation edit.",
-            )
+        take = txn.settle_take(reply, result)
+        if take in ("unknown", "not_applied"):
             return result
-        try:
-            kept = txn.retain_now(session, pre, f"{_RETAIN}:{project.pid};{receipt}")
-        except BridgeError as exc:
-            result.update(
-                status="incomplete",
-                retain_request_id=str(exc.request_id) if exc.request_id is not None else None,
-                error=f"Volume points updated (request {request_id}), but receipt finalization failed: {exc}",
-            )
-            return result
-        result["retain_request_id"] = str(kept["id"])
-        if kept.get("ok") is not True or kept.get("receipt_released") is not True:
-            result.update(status="incomplete", error=kept.get("error") or "Volume receipt was not released.")
-            return result
+        if not take:
+            if (
+                reply.get("ok") is not True
+                or reply.get("submitted") is not True
+                or reply.get("effect_verified") is not True
+                or receipt is None
+            ):
+                pending = isinstance(pre, txn.LazyReply) and pre.pending
+                if pending:
+                    session.discard("not_sent_the_volume_edit_was_not_verified")  # undo first, never retain before it
+                if not pending and txn.retained(pre):
+                    result["note"] = ("The edit was finalized together with its write, so it was not undone here; "
+                                      "use Edit > Undo or read the lane.")
+                elif reply.get("submitted") is True and receipt is not None:
+                    try:
+                        session.call(f"{_UNDO}:{project.pid};{receipt}", writes=True)
+                        session.call(f"{_RETAIN}:{project.pid};{receipt}", writes=True)
+                    except BridgeError:
+                        pass
+                result.update(
+                    status="incomplete",
+                    error=reply.get("error") or "Cubase did not verify the Volume automation edit.",
+                )
+                return result
+            try:
+                kept = txn.retain_now(session, pre, f"{_RETAIN}:{project.pid};{receipt}")
+            except BridgeError as exc:
+                result.update(
+                    status="incomplete",
+                    retain_request_id=str(exc.request_id) if exc.request_id is not None else None,
+                    error=f"Volume points updated (request {request_id}), but receipt finalization failed: {exc}",
+                )
+                return result
+            result["retain_request_id"] = str(kept["id"])
+            if kept.get("ok") is not True or kept.get("receipt_released") is not True:
+                result.update(status="incomplete", error=kept.get("error") or "Volume receipt was not released.")
+                return result
         after_points = _rows(reply.get("after_points")) if reply.get("independent_fresh_readback") is True else None
         if after_points is not None:
             # the edit's own fresh read-back (independent_fresh_readback) is the read-back; same lane identity
@@ -1305,6 +1496,9 @@ def _run_volume_batches(
                                lane.native_key, lane.converter_ready, after_points)
         else:
             after_lane = _read_lane(session, project, channel_id, native)
+        if any(row.startswith("1,") for row in group):
+            from ..core.automation_views import expose_added
+            expose_added(result, [p.public(True) for p in lane.points], [p.public(True) for p in after_lane.points], group)
         lane = after_lane
         result["revision"] = after_lane.revision
         result["points"] = [p.public(True) for p in after_lane.points]

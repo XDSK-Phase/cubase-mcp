@@ -36,10 +36,6 @@ static bool stageBefore(unsigned long long id,const char* op,const char*& failur
     if(!mixerVolumeStamp(prior) || prior.recording)return false;
     NativePluginUID wanted{};
     if(!parsePluginCID(request.scope.cid,&wanted) || pluginUIDZero(wanted))return false;
-    const auto foreground=GetForegroundWindow();
-    unsigned char prefs[2]{};
-    if(!read(image+0x75ee7f0,prefs,sizeof prefs))return false;
-
     // Same VST Mixer directory as the existing dispatcher. The service
     // and all snapshots are released on this thread before yielding.
     char row[2048]{};
@@ -62,23 +58,24 @@ static bool stageBefore(unsigned long long id,const char* op,const char*& failur
         const char* error=nullptr;
         project_track_tree::TrackRoute route;
         Snapshot before;
-        if(!capture(channels,request,before,error,route)){
+        if(!capture(channels,request,before,error,route,load)){
+            // A changed precondition is reported to the client on the normal path.
+            if (request.previous.present && error && !strcmp(error,plugin_target_guard::instanceChanged)) return false;
             failure=error?error:"plugin_snapshot_unavailable";return false;
         }
-        // Keep empty-slot no-op, wrong class, and editor refusals on the
+        // Keep empty-slot no-op and wrong class on the
         // standard path. None of these states authorizes a destructive act.
         if(load){
             if((request.requireEmpty && !before.empty) || !categoryAccepts(before,wanted))return false;
         }else if(before.empty || !before.device || !before.instance || !pluginUIDEqual(before.cid,wanted) ||
-                 !before.editorKnown || before.editorOpen ||
                  // D151: a named instance that is not the one in the slot is refused on the standard path too.
                  (request.expectedInstance && uintptr_t(before.instance.get())!=uintptr_t(request.expectedInstance)))return false;
         if(!slotBeforeRow(row,id,request,load?id:0,load?"before_load":"before_clear",
-                          load?wanted:before.cid,before,foreground,prefs)){
+                          load?wanted:before.cid,before)){
             failure="plugin_journal_record_unavailable";return false;
         }
     }
-    if(bridgeStopping || foreground!=GetForegroundWindow()){
+    if(bridgeStopping){
         failure="plugin_context_changed_during_journal_preparation";return false;
     }
     if(!volume_wal::writer.submitPlugin(id,op,row,prior,entered)){

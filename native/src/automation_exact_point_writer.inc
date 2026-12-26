@@ -31,11 +31,41 @@ struct ApxContext{
  }
 };
 static bool apxMemoryRead(void*,uintptr_t at,void*out,size_t n){if(!at||!out||!readableNative((void*)at,n))return false;memcpy(out,(void*)at,n);return true;}
-static bool apxPointRole(BridgeUnknown*g,BridgeUnknown*t,uintptr_t base){void*gv=nullptr,*tv=nullptr,*pv=nullptr;return g&&t&&(uintptr_t)t==(uintptr_t)g+0x30&&nativePointerAt(g,0,&gv)&&(uintptr_t)gv==base+0x6002bd8&&nativePointerAt(t,0,&tv)&&(uintptr_t)tv==base+0x6002d38&&nativePointerAt((char*)g-0x20,0,&pv)&&(uintptr_t)pv==base+0x6002838&&automationMethodRvaV2(t,3,base,automation1530::pointGet)&&automationMethodRvaV2(t,4,base,automation1530::pointSet)&&automationMethodRvaV2(g,21,base,automation1530::pointTime);}
+// Only for live references from Cubase QI, privately held commands, and
+// pinned module constants. No untrusted address, cached point, unchecked
+// lifetime or secondary plugin pointer. Do not cache memory across calls.
+// Child payloads are still read via apxMemoryRead. The guard is the same
+// one used to validate a retained Part at enqueue time.
+static bool apxHeldRead(void*,uintptr_t at,void* out,size_t n) {
+ return at && out && n && at<=UINTPTR_MAX-n && nativeGuardedCopy(out,(const void*)at,n);
+}
+template<class T> static bool apxField(uintptr_t p,uintptr_t off,T& out) {
+ return p && off<=UINTPTR_MAX-p && apxHeldRead(nullptr,p+off,&out,sizeof(out));
+}
+static bool apxIs(uintptr_t p,uintptr_t off,uintptr_t expect) {
+ uintptr_t v=0;return apxField(p,off,v)&&v==expect;
+}
+static bool apxPointRole(BridgeUnknown*g,BridgeUnknown*t,uintptr_t base){
+ const auto u=uintptr_t(g);
+ return u>=0x20 && u<=UINTPTR_MAX-0x30 && t && uintptr_t(t)==u+0x30 &&
+        apxIs(u,0,base+0x6002bd8) && apxIs(uintptr_t(t),0,base+0x6002d38) &&
+        apxIs(u-0x20,0,base+0x6002838) &&
+        apxIs(base+0x6002d38,3*8,base+automation1530::pointGet) &&
+        apxIs(base+0x6002d38,4*8,base+automation1530::pointSet) &&
+        apxIs(base+0x6002bd8,21*8,base+automation1530::pointTime);
+}
+// Full mode-zero QI runs at aggregate creation and at precommit. Between
+// them, while we hold the same private aggregate, check the mode and both
+// exact interfaces directly for every queued command.
+static bool apxPrivate(BridgeUnknown* edit,uintptr_t image) {
+ const auto p=uintptr_t(edit);int mode=-1;
+ return p>=0x10&&apxIs(p,0,image+0x61d3c30)&&apxIs(p-0x10,0,image+0x61d3b68)&&
+        apxField(p,0x10,mode)&&mode==0;
+}
 static bool apxReadPoint(BridgeUnknown*g,BridgeUnknown*context,uintptr_t base,ApxRow&row){
  BridgeUnknown*t=nullptr;if(g->query(automationPointFloatIID,(void**)&t)!=OK||!t){if(t)t->release();return false;}bool ok=apxPointRole(g,t,base);if(ok){row.id=(uintptr_t)g;row.value=slot<float(*)(void*)>(t,3)(t);row.time=slot<double(*)(void*,void*)>(g,20)(g,context);ok=std::isfinite(row.value)&&std::isfinite(row.time);}
  uintptr_t primary=(uintptr_t)g-0x20,vt=0,payload=0;
- if(ok)ok=apxMemoryRead(nullptr,primary+0x30,&row.flags,4)&&apxMemoryRead(nullptr,primary+0x28,&row.propertyStore,8)&&apxMemoryRead(nullptr,primary+0x40,&vt,8)&&vt==base+0x6002ce0&&apxMemoryRead(nullptr,primary+0x48,&payload,8);
+ if(ok)ok=apxHeldRead(nullptr,primary+0x30,&row.flags,4)&&apxHeldRead(nullptr,primary+0x28,&row.propertyStore,8)&&apxHeldRead(nullptr,primary+0x40,&vt,8)&&vt==base+0x6002ce0&&apxHeldRead(nullptr,primary+0x48,&payload,8);
  if(ok&&payload){auto shape=ccReadCurveShape(nullptr,apxMemoryRead,payload,base);ok=shape.available;if(ok){row.shape=shape.parameterNamesVerified?2:1;memcpy(&row.shapeVT,shape.ownerBytes,8);row.interpolatorVT=shape.interpolatorVtable;if(shape.parameterNamesVerified){row.xyw[0]=shape.x;row.xyw[1]=shape.y;row.xyw[2]=shape.w;}}}
  t->release();return ok;
 }
@@ -43,7 +73,16 @@ static bool apxReadPoint(BridgeUnknown*g,BridgeUnknown*context,uintptr_t base,Ap
 template<class Validate>static bool apxCollectPointRows(BridgeUnknown*iterator,BridgeUnknown*context,uintptr_t base,std::vector<ApxRow>&rows,std::vector<BridgeUnknown*>*held,Validate validate,const char**why){
  std::unique_ptr<BridgeUnknown,void(*)(BridgeUnknown*)>owned(iterator,[](BridgeUnknown*p){if(p)p->release();});
  auto next=[&](BridgeUnknown*&point){if(slot<bool(*)(void*)>(iterator,4)(iterator))return 0;auto raw=slot<BridgeUnknown*(*)(void*)>(iterator,3)(iterator);if(!raw||raw->query(genericEventID,(void**)&point)!=OK||!point)return -1;return 1;};
- return apxCollectRows<BridgeUnknown>(rows,held,next,[&](BridgeUnknown*p,ApxRow&r){return apxReadPoint(p,context,base,r);},validate,[](BridgeUnknown*p){if(p)p->release();},why);
+ bool ok=false;
+ auto body=[&]{
+  NativeRegionCacheScope reads;
+  ok=apxCollectRows<BridgeUnknown>(rows,held,next,[&](BridgeUnknown*p,ApxRow&r){return apxReadPoint(p,context,base,r);},validate,[](BridgeUnknown*p){if(p)p->release();},why);
+ };
+ if(!nativeGuardedWindow(body,"automation_typed_rows_read")){
+  if(why)*why="automation_typed_row_observation_fault";
+  return false;
+ }
+ return ok;
 }
 static bool apxCapture(BridgeUnknown*project,BridgeUnknown*owner,uintptr_t base,ApxFrame&out,std::vector<BridgeUnknown*>*held=nullptr,const char**why=nullptr){
  out=ApxFrame{};if(why)*why="automation_point_capture_incomplete_or_unsupported_payload";ApxContext c;if(auto error=c.resolve(project,owner,base)){if(why)*why=error;return false;}out.project=(uintptr_t)project;out.owner=(uintptr_t)c.canonical;out.collection=(uintptr_t)c.collection;out.lane=(uintptr_t)c.lane;out.nativeKey=c.key;out.secondsKey=c.secondsKey;
@@ -57,9 +96,58 @@ struct ApxReceipt{
 };
 static ApxReceipt apxReceipt;static uint64_t apxSerial=0;
 static void clearAutomationPointReceipt(){auto&r=apxReceipt;r.capturePolicy={};r.valid=false;r.verified=false;r.afterComplete=false;r.unowned=false;r.undone=false;apxReleaseRefs(r.points);apxReleaseRefs(r.afterPoints);if(r.entry)r.entry->release();if(r.prior)r.prior->release();if(r.lane)r.lane->release();if(r.collection)r.collection->release();if(r.owner)r.owner->release();if(r.history)r.history->release();if(r.project)r.project->release();r.entry=r.prior=r.owner=r.history=r.project=r.collection=r.lane=nullptr;r.before=ApxFrame{};r.after=ApxFrame{};}
+// A verified automation entry can outlast its client. Releasing our lease
+// never steps host history. Unknown submissions require explicit settlement.
+static bool apxReceiptVerifiedEntry(){
+ const auto&r=apxReceipt;
+ return r.valid&&r.verified&&r.afterComplete&&!r.unowned&&!r.undone&&r.entry&&r.history&&r.project;
+}
+static bool apxReceiptSettled(){
+ return apxReceiptVerifiedEntry()||(apxReceipt.valid&&apxReceipt.undone&&apxReceipt.verified&&
+        apxReceipt.afterComplete&&!apxReceipt.unowned&&apxReceipt.entry);
+}
+static void apxRetireVerified(uintptr_t root, FILE* reply=nullptr){
+ if(!root||!apxReceipt.valid||root!=uintptr_t(apxReceipt.project))return;
+ if(!apxReceiptSettled()){
+  if(reply)fprintf(reply,"\"pending_automation_receipt\":%llu,\"pending_automation_outcome_unknown\":true,",
+                   (unsigned long long)apxReceipt.serial);
+  return;
+ }
+ const auto serial=apxReceipt.serial;
+ clearAutomationPointReceipt();
+ if(reply)fprintf(reply,"\"previous_automation_receipt_released\":%llu,",(unsigned long long)serial);
+}
 static void automationPointReceiptOnProjectIdentityChanged(uintptr_t fresh){if(apxReceipt.valid&&(uintptr_t)apxReceipt.project!=fresh)clearAutomationPointReceipt();}
 static void automationPointReceiptOnBridgeShutdown(){clearAutomationPointReceipt();}
+// This hook uses the stock curve writer (defined with the channel
+// writer). A failed stage discards the private, unsubmitted aggregate.
+static const char* apxStageAddedCurve(const std::string&,BridgeUnknown*,BridgeUnknown*,
+                                       BridgeUnknown*,uintptr_t,ApxRow&,bool&,uintptr_t&);
+static bool apxNotificationStillMatches(BridgeUnknown*,uintptr_t,uintptr_t);
 struct ApxBackend{
+ bool inlineProfileChecked=false;
+ uintptr_t inlineOwner=0;
+ bool curveScopeCurrent() const {return !inlineOwner || apxNotificationStillMatches(context.lane,base,inlineOwner);}
+ // Shapes for existing points must target the retained lane event, never
+ // the detached scratch point used to canonicalize a new time.
+ const char* addCurve(int index,const std::string& spec,uintptr_t id,int action) {
+  if (spec.empty()) return nullptr;
+  if (!slotOk(index)) return "missing_automation_curve_target";
+  BridgeUnknown* target=detachedViews[index];
+  auto& row=canonical[index];
+  if(action!=1){
+   const int at=beforeIndex.find(before,id);
+   if(at<0||size_t(at)>=beforeHeld.size()||uintptr_t(beforeHeld[at])!=id||
+      action<2||action==5||action>6)return "existing_automation_curve_target_changed";
+   target=beforeHeld[at];
+   auto merged=before.rows[at];
+   if(action==2||action==4)merged.value=row.value;
+   if(action==3||action==4)merged.time=row.time;
+   row=merged;
+  }
+  if(!target)return "missing_automation_curve_target";
+  return apxStageAddedCurve(spec,target,context.lane,edit,base,row,inlineProfileChecked,inlineOwner);
+ }
  using Entry=void*(*)(void*);using Flag=bool(*)(void*);using Lookup=Result(*)(void*,const unsigned char*,void**);
  uintptr_t base=(uintptr_t)GetModuleHandleW(nullptr);uint64_t request=0;BridgeUnknown*owner=nullptr,*project=nullptr,*edit=nullptr,*prior=nullptr,*top=nullptr,*ownedTop=nullptr;void*history=nullptr;
  ApxContext context;AutomationGainConverterV5 converter;ApxFrame before,queued,after,expected;std::vector<ApxRow>canonical;std::vector<BridgeUnknown*>beforeHeld,afterHeld;std::vector<BridgeUnknown*>detached,detachedViews;std::unordered_set<uintptr_t>detachedSeen;   /* R91 (build 52.1): were detached[32]/detachedViews[32] -- the 33rd add/move overran the stack-local writer; now sized from the request in open() (sizeFor) */ApxRequest requestSpec;wchar_t label[256]={};bool receiptFramesMoved=false,recoveryUndoCalled=false;const char*readError=nullptr;
@@ -71,6 +159,7 @@ struct ApxBackend{
  bool slotOk(int index)const{return index>=0&&(size_t)index<canonical.size()&&(size_t)index<detached.size()&&(size_t)index<detachedViews.size();}
  bool same(){auto p=currentProjectOwned();const char*why=nullptr;bool good=p&&p==project&&checkedProjectHistory(p,&why)==history;if(p)p->release();return good;}
  const char*open(const ApxRequest&r){
+  if(r.expectedPid==GetCurrentProcessId())apxRetireVerified(r.expectedProject);
   if(!r.expectedSecondsKey.empty()&&!automationSecondsPendingClear())return "automation_seconds_foreign_pending_no_open";
   if(apxReceipt.valid)return "pending_automation_point_receipt_requires_undo_retain_or_reconcile";if(r.expectedPid!=GetCurrentProcessId())return "automation_point_process_id_mismatch";if(apxSerial==UINT64_MAX)return "automation_receipt_serial_exhausted";
   requestSpec=r;if(!owner)return "explicit_fresh_volume_owner_required";project=currentProjectOwned();if(!project)return "no_current_project";if((uintptr_t)project!=r.expectedProject)return "automation_expected_project_root_mismatch";
@@ -78,17 +167,21 @@ struct ApxBackend{
   auto old=bridge_edit::top<Entry>(history);if(old){prior=epiRetainHistoryEntry(old);if(!prior)return "automation_prior_history_reference_unavailable";}
   if((readError=context.resolve(project,owner,base)))return readError;
   if(!apxCapture(project,owner,base,before,&beforeHeld,&readError))return readError?readError:"automation_complete_before_capture_failed";
-  for(auto&point:before.rows)if(point.propertyStore)return "automation_nonempty_point_properties_need_typed_reader";
+
   if(!r.expectedSecondsKey.empty()&&(before.secondsKey.empty()||before.secondsKey!=r.expectedSecondsKey||context.secondsKey!=r.expectedSecondsKey))return "automation_project_seconds_context_changed_no_queue";
   if(before.owner!=r.expectedOwner)return "automation_expected_owner_identity_mismatch";
   if(before.lane!=(uintptr_t)context.lane||before.collection!=(uintptr_t)context.collection)return "automation_fresh_lane_identity_changed";
-  for(auto&e:r.edits)if(e.action!=1&&beforeIndex.find(before,e.id)<0)return "automation_explicit_point_not_in_lane";
+  for(auto&e:r.edits)if(e.action!=1){
+   int at=beforeIndex.find(before,e.id);
+   if(at<0)return "automation_explicit_point_not_in_lane";
+   if(before.rows[at].propertyStore)return "automation_target_point_has_untyped_properties";
+  }
   // Resolve converter for every transaction so independent/readback row schemas agree even for time/remove.
   if((readError=automationResolveGainConverterV5(liveBroker,base,converter)))return readError;
   if(slot<Lookup>(liveBroker,3)(liveBroker,editAggregateID,(void**)&edit)!=OK||!edit)return "automation_edit_aggregate_unavailable";
   using Mode=Result(*)(void*,int);if(!automationMethodRvaV2(edit,5,base,automation1530::aggregateAdd)||!automationMethodRvaV2(edit,6,base,automation1530::aggregateRemove)||slot<Mode>(edit,3)(edit,0)!=OK||!midiNoteTimeEditModeZero(edit,(const unsigned char*)base))return "automation_mode_zero_aggregate_profile_required";
   if(!r.expectedSecondsKey.empty()&&!automationSecondsPendingClear())return "automation_seconds_foreign_pending_before_queue";
-  sizeFor(r.edits.size());swprintf_s(label,L"Codex automation point edit %lu %llu %llu",GetCurrentProcessId(),request,(unsigned long long)++apxSerial);return nullptr;
+  sizeFor(r.edits.size());swprintf_s(label,L"Automation: %zu points [MCP %llu %llu]",r.edits.size(),request,(unsigned long long)++apxSerial);return nullptr;
  }
  // Build 53 (B6, live d52: track gain ~0.1 s per point, 200 points = 19 s; plug-in 200 points 0.94 s): makeDetached and
  // queueCanonical re-derived the seconds-context key (two time-context probes + qualification) and scanned every
@@ -122,7 +215,7 @@ struct ApxBackend{
  const char*queueCanonical(int index,int action,uintptr_t id,double requestedTime){
   if(!slotOk(index))return "automation_point_slot_out_of_request_range";auto&out=canonical[index];
   if(auto gate=secondsStageGate("automation_seconds_context_changed_before_queue"))return gate;
-  if(!midiNoteTimeEditModeZero(edit,(const unsigned char*)base))return "automation_aggregate_mode_changed";
+  if(!apxPrivate(edit,base))return "automation_aggregate_mode_changed";
   using Set=Result(*)(void*,void*,float,void*);using Time=Result(*)(void*,void*,double,void*);using Aggregate=Result(*)(void*,void*,void*);
   if(action==1){if(slot<Set>(detached[index],4)(detached[index],context.context,out.value,edit)!=OK)return "automation_detached_value_queue_rejected";if(slot<Aggregate>(edit,5)(edit,context.context,detached[index])!=OK)return "automation_point_add_queue_rejected";detached[index]=nullptr;return nullptr;}
   auto generic=(BridgeUnknown*)id;BridgeUnknown*typed=nullptr;Result typedResult=generic->query(automationPointFloatIID,(void**)&typed);if(typedResult!=OK||!typed){if(typed)typed->release();return "automation_target_typed_qi_failed";}
@@ -161,8 +254,35 @@ static void editExistingAutomationPoints(FILE*f,uint64_t requestId,BridgeUnknown
 #endif
 static bool apxReceiptCapture(BridgeUnknown*p,BridgeUnknown*owner,uintptr_t base,ApxFrame&frame){if(apxReceipt.capturePolicy)return apxReceipt.capturePolicy(p,owner,base,frame);return APX_RECEIPT_CAPTURE(p,owner,base,frame);}
 static bool apxReceiptCurrent(BridgeUnknown*p,void*h){auto&r=apxReceipt;return p&&p==r.project&&h==r.history&&APX_RECEIPT_HISTORY_PROFILE(h)&&!slot<bool(*)(void*)>(h,14)(h)&&r.entry&&(BridgeUnknown*)bridge_edit::top<void*(*)(void*)>(h)==r.entry&&APX_RECEIPT_ENTRY_SUPPORTED(r.entry)&&APX_RECEIPT_LABEL(r.entry,r.label);}
-static void undoExistingAutomationPointEdit(FILE*f,uint32_t expectedPid,uint64_t serial){auto&r=apxReceipt;if(expectedPid!=GetCurrentProcessId()||!r.valid||r.serial!=serial){controlError(f,"automation_current_pid_and_receipt_required");return;}if(r.unowned){controlError(f,"automation_unowned_receipt_cannot_undo");return;}auto p=APX_RECEIPT_CURRENT_PROJECT();const char*why=nullptr;auto h=p?APX_RECEIPT_HISTORY(p,&why):nullptr;ApxFrame current;bool owns=apxReceiptCurrent(p,h);if(r.undone||!owns||!r.afterComplete||!apxReceiptCapture(p,r.owner,(uintptr_t)GetModuleHandleW(nullptr),current)||!apxFrameEqual(r.after,current)){if(p)p->release();controlError(f,"automation_undo_requires_owned_top_and_complete_after");return;}bool invoked=bridge_edit::step<bool(*)(void*)>(h,5);auto active=APX_RECEIPT_CURRENT_PROJECT();bool same=active==p;if(active)active->release();bool restored=invoked&&same&&APX_RECEIPT_REDO_TOP(h,(uintptr_t)r.entry,r.label)&&apxReceiptCapture(p,r.owner,(uintptr_t)GetModuleHandleW(nullptr),current)&&apxFrameEqual(r.before,current);auto boundary=restored?bridge_edit::top<void*(*)(void*)>(h):nullptr;fprintf(f,"\"ok\":%s,\"native_undo_called\":%s,\"full_ordered_known_before_restored\":%s,\"observed_undo_boundary\":\"%llx\"",restored?"true":"false",invoked?"true":"false",restored?"true":"false",(unsigned long long)(uintptr_t)boundary);fputs(",\"error\":",f);jsonString(f,restored?nullptr:"automation_native_undo_did_not_restore_full_ordered_known_before");fputc('}',f);p->release();if(restored)r.undone=true;}
-static void retainExistingAutomationPointEdit(FILE*f,uint32_t expectedPid,uint64_t serial){auto&r=apxReceipt;if(expectedPid!=GetCurrentProcessId()||!r.valid||r.serial!=serial||!r.verified||!r.afterComplete){controlError(f,"automation_verified_current_receipt_required");return;}auto p=APX_RECEIPT_CURRENT_PROJECT();const char*why=nullptr;auto h=p?APX_RECEIPT_HISTORY(p,&why):nullptr;ApxFrame frame;bool good=p==r.project&&h==r.history&&APX_RECEIPT_HISTORY_PROFILE(h)&&!slot<bool(*)(void*)>(h,14)(h)&&(r.undone?APX_RECEIPT_REDO_TOP(h,(uintptr_t)r.entry,r.label):apxReceiptCurrent(p,h))&&apxReceiptCapture(p,r.owner,(uintptr_t)GetModuleHandleW(nullptr),frame)&&apxFrameEqual(r.undone?r.before:r.after,frame);if(p)p->release();if(!good){controlError(f,"automation_retain_context_or_payload_changed");return;}clearAutomationPointReceipt();fputs("\"ok\":true,\"retained_effect_verified\":true,\"receipt_released\":true,\"native_undo_called\":false,\"next_edit_allowed\":true}",f);}
+static void undoExistingAutomationPointEdit(FILE*f,uint32_t expectedPid,uint64_t serial){auto&r=apxReceipt;if(expectedPid!=GetCurrentProcessId()||!r.valid||r.serial!=serial){controlError(f,"automation_current_pid_and_receipt_required");return;}if(r.unowned){controlError(f,"automation_unowned_receipt_cannot_undo");return;}auto p=APX_RECEIPT_CURRENT_PROJECT();const char*why=nullptr;auto h=p?APX_RECEIPT_HISTORY(p,&why):nullptr;ApxFrame current;bool owns=apxReceiptCurrent(p,h);
+ if(!owns&&apxReceiptVerifiedEntry()&&p==r.project&&h==r.history&&APX_RECEIPT_HISTORY_PROFILE(h)&&
+    !slot<bool(*)(void*)>(h,14)(h)){
+  const auto top=bridge_edit::top<void*(*)(void*)>(h);
+  if(top!=r.entry){
+   fprintf(f,"\"ok\":false,\"native_undo_called\":false,\"receipt_released\":true,"
+             "\"current_history_top\":\"%llx\",\"error\":\"automation_entry_not_history_top\"}",
+             (unsigned long long)(uintptr_t)top);
+   p->release();clearAutomationPointReceipt();return;
+  }
+ }
+ if(r.undone||!owns||!r.afterComplete||!apxReceiptCapture(p,r.owner,(uintptr_t)GetModuleHandleW(nullptr),current)||!apxFrameEqual(r.after,current)){if(p)p->release();controlError(f,"automation_undo_requires_owned_top_and_complete_after");return;}bool invoked=bridge_edit::step<bool(*)(void*)>(h,5);auto active=APX_RECEIPT_CURRENT_PROJECT();bool same=active==p;if(active)active->release();bool restored=invoked&&same&&APX_RECEIPT_REDO_TOP(h,(uintptr_t)r.entry,r.label)&&apxReceiptCapture(p,r.owner,(uintptr_t)GetModuleHandleW(nullptr),current)&&apxFrameEqual(r.before,current);auto boundary=restored?bridge_edit::top<void*(*)(void*)>(h):nullptr;fprintf(f,"\"ok\":%s,\"native_undo_called\":%s,\"full_ordered_known_before_restored\":%s,\"observed_undo_boundary\":\"%llx\"",restored?"true":"false",invoked?"true":"false",restored?"true":"false",(unsigned long long)(uintptr_t)boundary);fputs(",\"error\":",f);jsonString(f,restored?nullptr:"automation_native_undo_did_not_restore_full_ordered_known_before");fputc('}',f);p->release();if(restored)r.undone=true;}
+static void retainExistingAutomationPointEdit(FILE*f,uint32_t expectedPid,uint64_t serial){
+ auto&r=apxReceipt;
+ if(expectedPid!=GetCurrentProcessId()||!r.valid||r.serial!=serial){
+  controlError(f,"automation_current_pid_and_receipt_required");return;
+ }
+ const bool verified=r.verified&&r.afterComplete&&!r.unowned;
+ auto p=APX_RECEIPT_CURRENT_PROJECT();
+ const char*why=nullptr;
+ auto h=p?APX_RECEIPT_HISTORY(p,&why):nullptr;
+ const bool owned=p&&p==r.project&&h&&h==r.history&&r.entry&&APX_RECEIPT_HISTORY_PROFILE(h)&&
+     !slot<bool(*)(void*)>(h,14)(h)&&(r.undone?APX_RECEIPT_REDO_TOP(h,(uintptr_t)r.entry,r.label):apxReceiptCurrent(p,h));
+ if(p)p->release();
+ clearAutomationPointReceipt();
+ fprintf(f,"\"ok\":true,\"retained_effect_verified\":%s,\"history_top_matches\":%s,"
+           "\"receipt_released\":true,\"native_undo_called\":false,\"next_edit_allowed\":true}",
+           verified?"true":"false",owned?"true":"false");
+}
 static void reconcileExistingAutomationPointEdit(FILE*f,uint32_t expectedPid,uint64_t serial){auto&r=apxReceipt;if(expectedPid!=GetCurrentProcessId()||!r.valid||r.serial!=serial){controlError(f,"automation_current_receipt_required");return;}auto p=APX_RECEIPT_CURRENT_PROJECT();const char*why=nullptr;auto h=p?APX_RECEIPT_HISTORY(p,&why):nullptr;ApxFrame frame;bool baseline=p==r.project&&h==r.history&&APX_RECEIPT_HISTORY_PROFILE(h)&&!slot<bool(*)(void*)>(h,14)(h);if(baseline){auto top=bridge_edit::top<void*(*)(void*)>(h);bool prior=top==r.prior&&(!r.prior||APX_RECEIPT_ENTRY_SUPPORTED(r.prior));bool ownRedo=!r.unowned&&r.entry&&APX_RECEIPT_REDO_TOP(h,(uintptr_t)r.entry,r.label);baseline=(prior||ownRedo)&&apxReceiptCapture(p,r.owner,(uintptr_t)GetModuleHandleW(nullptr),frame)&&apxFrameEqual(r.before,frame);}if(p)p->release();if(!baseline){controlError(f,"automation_reconcile_requires_full_before_and_verified_boundary");return;}clearAutomationPointReceipt();fputs("\"ok\":true,\"read_only_project\":true,\"full_ordered_known_before_restored\":true,\"receipt_reconciled\":true,\"native_undo_called\":false,\"next_edit_allowed\":true}",f);}
 static void redoExistingAutomationPointEdit(FILE*f,uint32_t expectedPid,uint64_t serial){
  auto&r=apxReceipt;if(expectedPid!=GetCurrentProcessId()||!r.valid||r.serial!=serial||r.unowned||!r.verified||!r.undone||!r.afterComplete){controlError(f,"automation_verified_owned_undone_receipt_required");return;}

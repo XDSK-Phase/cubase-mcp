@@ -94,16 +94,30 @@ static Range range(const Audio& audio) {
     return {audio.context.parentStart, audio.formalEnd, audio.payload.rawOffset, audio.payload.rawLength};
 }
 
-static bool resultMatches(const Audio& source, const Audio& result, const VolumeScope& volume) {
+static bool resultMatches(const Audio& source, const Audio& result, const VolumeScope& volume,
+                          p0_audio_volume_model::Detail& curve) {
     auto expected = source.payload;
     expected.rawLength = result.payload.rawLength;
     expected.rawOffset = result.payload.rawOffset;
     return p0_audio_event_duplicate::clonePayloadMatches(expected, result.payload, result.payload.nativeStart,
-                                                       volume, VolumePhase::ProjectBoundClone) &&
+                                                       volume, VolumePhase::ProjectBoundClone,&curve) &&
         !wcscmp(source.name, result.name) && result.context.parentOwner == source.context.parentOwner &&
         result.context.ownOwner == source.payload.sourceClip &&
         audio_context_probe::csame(source.context.parent, result.context.parent) &&
         audio_event_geometry::sourceDomain(result) == audio_source_unit_domain::Kind::Sample;
+}
+
+static bool pairContents(const Graph& before,const Audio& source,const Audio& left,const Audio& right,
+                         double cut,const VolumeScope& volume) {
+    p0_audio_volume_model::Detail a,b;
+    if(!contiguous(range(source),range(left),range(right),cut)||
+       !resultMatches(source,left,volume,a)||!resultMatches(source,right,volume,b))return false;
+    if(volume.expected.rows.empty())return true;
+    return left.payload.auxiliaryModel!=right.payload.auxiliaryModel &&
+        p0_audio_event_duplicate::freshModel(before,left.payload.auxiliaryModel) &&
+        p0_audio_event_duplicate::freshModel(before,right.payload.auxiliaryModel) &&
+        p0_audio_volume_model::splitContent(volume.expected,a,b,source.payload.rawOffset,
+             right.payload.rawOffset,source.payload.rawOffset+source.payload.rawLength,sameSeconds);
 }
 
 // Deploy 32 (grouped / locked / faded sources): the stock command may split group members too. Find the two halves
@@ -112,7 +126,8 @@ static bool relaxedPair(const Graph& before, const Graph& after, uintptr_t image
                         const Audio& source, double cut, const VolumeScope& volume,
                         const Audio*& left, const Audio*& right) {
     std::vector<uintptr_t> raw;
-    if (!eventListAny(native + 0x30, image, &raw) || raw.size() < 2 || nodeById(after, source.id)) return false;
+    if (!audio_event_geometry::opaqueSame(before, after) ||
+        !eventListAny(native + 0x30, image, &raw) || raw.size() < 2 || nodeById(after, source.id)) return false;
     std::vector<const Audio*> mine;
     for (auto r : raw) {
         if (r > UINTPTR_MAX - 0x20) return false;
@@ -125,7 +140,7 @@ static bool relaxedPair(const Graph& before, const Graph& after, uintptr_t image
         const Audio* l = mine[i];
         const Audio* r = mine[k];
         if (l->context.parentStart > r->context.parentStart) continue;
-        if (resultMatches(source, *l, volume) && resultMatches(source, *r, volume) && contiguous(range(source), range(*l), range(*r), cut)) {
+        if (pairContents(before,source,*l,*r,cut,volume)) {
             left = l; right = r; return true;
         }
     }
@@ -152,8 +167,7 @@ static bool verifiedPair(const Graph& before, const Graph& after, uintptr_t imag
     const auto a = nodeById(after, left->id);
     const auto b = nodeById(after, right->id);
     return node && a && b && a->parent == node->parent && b->parent == node->parent &&
-        a->vt == node->vt && b->vt == node->vt && resultMatches(source, *left, volume) &&
-        resultMatches(source, *right, volume) && contiguous(range(source), range(*left), range(*right), cut) &&
+        a->vt == node->vt && b->vt == node->vt && pairContents(before,source,*left,*right,cut,volume) &&
         splitPeers(before, after, source.id, left->id, right->id, [&](const Graph& x, const Graph& y) {
             // build 51 (live build 49): a crossfade partner is re-linked to a crossfade object Cubase re-creates; compare peers by content
             return audio_event_geometry::same(x, y) || (audio_event_payload::crossfadeLinked(source.payload) && audio_event_geometry::sameContent(x, y)); });
@@ -203,6 +217,10 @@ static void split(FILE* f, unsigned long long requestId, const char* wire) {
         fail("stale_or_unqualified_audio_split_source");
         return;
     }
+    // The linked partner can change outside this receipt. Never submit on a stale client-side fade probe.
+    if (audio_event_payload::crossfadeLinked(source->payload)) {
+        fail("linked_crossfade_partner_undo_not_verified"); return;
+    }
     // Deploy 32: faded, locked, grouped and snap-pointed sources are split as Cubase's own Split does; the halves
     // are verified as far as they are this source's, and what they carry (fades, flags, snap) is reported. Group
     // members split by the same stock command are counted (other_events_changed), never refused.
@@ -217,6 +235,11 @@ static void split(FILE* f, unsigned long long requestId, const char* wire) {
     if (!p0_audio_event_duplicate::sourceModel(*source, image, project.registry.activeObject, volume)) {
         p0_audio_event_duplicate::emitSourceModelRefusal(f);
         fail("source_audio_split_requires_exact_owned_empty_volume_curve_model");
+        return;
+    }
+
+    if (!volume.expected.rows.empty() && audio_event_geometry::token(*source,&volume.expected)!=request.stateToken) {
+        fail("stale_audio_split_source_volume_curve");
         return;
     }
 
@@ -282,7 +305,7 @@ static void split(FILE* f, unsigned long long requestId, const char* wire) {
         !captureGraph(project.project.value, host, check) ||
         !audio_event_geometry::same(*before, check) ||
         (source->payload.auxiliaryModel &&
-         !p0_audio_event_duplicate::emptyModel(source->payload, volume, volume.source)) || !stable()) {
+         !p0_audio_event_duplicate::matchingModel(source->payload, volume, volume.source)) || !stable()) {
         fail("audio_split_queue_or_project_changed_before_submit");
         return;
     }
@@ -346,9 +369,9 @@ static void split(FILE* f, unsigned long long requestId, const char* wire) {
         fputs(",\"right\":", f);
         audio_event_geometry::emitAudio(f, *right);
         fputs("},\"carried\":{", f);
-        p0_audio_event_duplicate::emitCarried(f, "left", source->payload, left->payload);
+        p0_audio_event_duplicate::emitCarried(f, "left", source->payload, left->payload, volume.expected.rows.size());
         fputc(',', f);
-        p0_audio_event_duplicate::emitCarried(f, "right", source->payload, right->payload);
+        p0_audio_event_duplicate::emitCarried(f, "right", source->payload, right->payload, volume.expected.rows.size());
         fputc('}', f);
     } else {
         fputs("\"left_event_ref\":null,\"right_event_ref\":null,\"after\":null", f);

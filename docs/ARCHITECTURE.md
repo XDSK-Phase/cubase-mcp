@@ -61,7 +61,16 @@ Because the native bridge shares the Cubase process, end-to-end tool round-trip 
 
 ---
 
+## Collaboration and recovery
+
+Observing playback and editing music have different consequences. A detected manual Play, Stop or seek can invalidate a queued transport action while leaving a later independent edit useful. The session still checks the active project and treats recording transitions and unresolved submissions separately. A frame from before an intervening operation cannot establish the current plug-in identity.
+
+Keep each submitted request tied to its own result. A successful write, receipt retention and a grouped undo entry can have distinct IDs. The optional private trace and the offline inspector support debugging without adding a call to Cubase. The inventory comparison runs on a checkout during development.
+
 ## Related Guides
+
+- [Diagnose an edit](RECEIPTS.md)
+- [Review schema changes](CONTRACTS.md)
 
 - [Tool, Resource & Prompt Reference](TOOLS.md)
 - [Large-Project Pagination & Scoped Reads](PAGING.md)

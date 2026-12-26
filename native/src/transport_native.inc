@@ -2,9 +2,7 @@
 // Requires successful supportedHostBinary() initialization; UI thread only.
 // Evidence: transport-native-findings.md. No sleeps or message pumping here.
 struct NativeTransportState { bool playing=false,recording=false,zeroSupported=false; double position=0; };
-// Deploy 32 ("do not pre-check on Cubase's behalf"): a user edits by hand during playback, so the
-// bridge no longer requires a stopped transport. Only recording stays refused (a take is being
-// written). transportHeld() is the freshness test that replaces "stopped and cursor unmoved":
+// Playback and recording are allowed. transportHeld() replaces "stopped and cursor unmoved":
 // while playing the cursor moves by itself, so the position is compared only when both reads are stopped.
 static bool transportHeld(const NativeTransportState& now,const NativeTransportState& base){
     return (now.playing||base.playing||now.position==base.position);
@@ -171,7 +169,7 @@ static void controlNativeTransport(FILE* f,const char* operation){
     current=currentProjectOwned();same=current==project;if(current)current->release();project->release();
     bool accepted=result==OK;
     bool completed=accepted&&same&&readable&&
-        ((action==1&&after.playing)||(action==2&&!after.playing)||(action==3&&after.zeroSupported&&(before.playing?(after.playing&&after.position<before.position):(!after.playing&&after.position==0.0))));
+        ((action==1&&after.playing)||(action==2&&!after.playing&&!after.recording)||(action==3&&after.zeroSupported&&(before.playing?(after.playing&&after.position<before.position):(!after.playing&&after.position==0.0))));
     fprintf(f,"\"ok\":%s,\"accepted\":%s,\"completed\":%s,\"dispatch_result\":%d,\"state_available\":%s,\"same_project\":%s,\"requires_status_poll\":%s",
         accepted?"true":"false",accepted?"true":"false",completed?"true":"false",result,readable?"true":"false",same?"true":"false",accepted&&!completed?"true":"false");
     if(readable){fputc(',',f);emitNativeTransportState(f,after);}fputc('}',f);

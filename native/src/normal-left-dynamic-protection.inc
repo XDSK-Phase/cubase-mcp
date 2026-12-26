@@ -3,7 +3,7 @@
 // Read-only whole-project protection. Existing bounded geometry writers keep
 // their own PartStartFrame/NormalLeftFrame ABI; no setter is redirected here.
 struct DynamicPartProtectionFrame {MidiDynamicFrame all;double nativeStart=0,nativeLength=0;std::vector<double>childNativeStart,childNativeLength;};
-struct DynamicNormalLeftFrame {DynamicPartProtectionFrame part;double offset=0,end=0,contentOrigin=0,childOrigin=0;TimeRawDescriptor childDescriptor{},childOriginDescriptor{};};
+struct DynamicNormalLeftFrame {DynamicPartProtectionFrame part;double offset=0,end=0,contentOrigin=0,childOrigin=0;TimeRawDescriptor childDescriptor{},childOriginDescriptor{};bool unitSecondContexts=false;};
 static bool readDynamicPartNativeGeometry(uintptr_t part,const unsigned char*host,double&start,double&length){ auto main=(unsigned char*)(part-0x20);if(part<0x20||!readableNative(main+0x48,16))return false;void*vt=nullptr,*g=nullptr;if(!nativePointerAt(main,0,&vt)||vt!=host+0x5f3f960||!nativePointerAt(vt,27*8,&g)||g!=host+0x31baa00||!nativePointerAt(vt,29*8,&g)||g!=host+0x31baa20)return false;memcpy(&start,main+0x48,8);memcpy(&length,main+0x50,8);return true;}
 static bool finishDynamicPartProtection(uintptr_t part,const unsigned char*host,DynamicPartProtectionFrame&out){
  out.childNativeStart.resize(out.all.read.count);out.childNativeLength.resize(out.all.read.count);
@@ -13,11 +13,23 @@ static bool finishDynamicPartProtection(uintptr_t part,const unsigned char*host,
 static bool captureDynamicPartProtection(BridgeUnknown*project,uintptr_t part,const unsigned char*host,DynamicPartProtectionFrame&out){
  const char*e=nullptr;return midiDynamicPartSnapshot(project,part,host,out.all,&e)&&finishDynamicPartProtection(part,host,out);
 }
+// As in midi-part-tick.inc, kind 1 has a unit period. Neither payload16
+// nor a provider pointer supplies that period. Keep the captured fields intact.
+static bool dynamicUnitSeconds(const CorrectedTimeSnapshot&s){
+ const auto&d=s.legacy.descriptor58;const auto&o=s.origin.descriptor88;
+ double unit=0;memcpy(&unit,&d.payload8,sizeof(unit));
+ return s.legacy.available&&s.legacy.providerAbsent&&s.originLayoutPinned&&s.origin.observed&&
+        std::isfinite(s.origin.coordinate)&&d.kind==1&&o.kind==1&&d.payload8==o.payload8&&unit==1.0;
+}
 // Shared formal geometry. Bounds-only reads leave all.complete false: no event payload was observed.
 static bool captureDynamicNormalLeftGeometryResolved(BridgeUnknown*event,BridgeUnknown*parentContext,BridgeUnknown*partContext,const unsigned char*h,DynamicNormalLeftFrame&out,bool payloadCaptured){
  uintptr_t part=(uintptr_t)event;BridgeUnknown*pc=nullptr,*cc=nullptr;auto done=[&]{if(pc)pc->release();if(cc)cc->release();};
  if(!event||!parentContext||!partContext){done();return false;}
-auto pp=probeMidiTimeContext(parentContext,h),cp=probeMidiTimeContext(partContext,h);if(pp.error||cp.error){done();return false;}pc=normalLeftPrimary(parentContext,h);cc=normalLeftPrimary(partContext,h);if(!pc||!cc||(uintptr_t)pc!=pp.primary_id||(uintptr_t)cc!=cp.primary_id){done();return false;}double s=0,l=0;if(!normalLeftRawFields(event,s,l,out.offset)||(payloadCaptured&&(s!=out.part.nativeStart||l!=out.part.nativeLength))){done();return false;}using Get=double(*)(void*,void*);if(!payloadCaptured){auto image=midiCensusImage();if((uintptr_t)event!=part||!readDynamicPartNativeGeometry(part,h,out.part.nativeStart,out.part.nativeLength)||s!=out.part.nativeStart||l!=out.part.nativeLength||!midiCensusCallable(image,event,20,nullptr)||!midiCensusCallable(image,event,22,nullptr)){done();return false;}out.part.all.partId=part;out.part.all.partStart=slot<Get>(event,20)(event,parentContext);out.part.all.partDuration=slot<Get>(event,22)(event,parentContext);if(!std::isfinite(out.part.all.partStart)||!std::isfinite(out.part.all.partDuration)){done();return false;}}out.end=((Get)(h+0x31882c0))(pc,(void*)(part-0x20));out.contentOrigin=((Get)(h+0x3188610))(pc,(void*)(part-0x20));auto snapshot=readCorrectedTimeSnapshot(nullptr,timeSnapshotCandidateRead,(uintptr_t)cc,(uintptr_t)h,timeSnapshotCandidateImageSize(h));bool readable=snapshot.legacy.available&&snapshot.originLayoutPinned&&snapshot.origin.observed;out.childDescriptor=snapshot.legacy.descriptor58;out.childOriginDescriptor=snapshot.origin.descriptor88;out.childOrigin=snapshot.origin.coordinate;done();return readable&&std::isfinite(out.end)&&std::isfinite(out.contentOrigin)&&std::isfinite(out.childOrigin);}
+auto pp=probeMidiTimeContext(parentContext,h),cp=probeMidiTimeContext(partContext,h);if(pp.error||cp.error){done();return false;}pc=normalLeftPrimary(parentContext,h);cc=normalLeftPrimary(partContext,h);if(!pc||!cc||(uintptr_t)pc!=pp.primary_id||(uintptr_t)cc!=cp.primary_id){done();return false;}double s=0,l=0;if(!normalLeftRawFields(event,s,l,out.offset)||(payloadCaptured&&(s!=out.part.nativeStart||l!=out.part.nativeLength))){done();return false;}using Get=double(*)(void*,void*);if(!payloadCaptured){auto image=midiCensusImage();if((uintptr_t)event!=part||!readDynamicPartNativeGeometry(part,h,out.part.nativeStart,out.part.nativeLength)||s!=out.part.nativeStart||l!=out.part.nativeLength||!midiCensusCallable(image,event,20,nullptr)||!midiCensusCallable(image,event,22,nullptr)){done();return false;}out.part.all.partId=part;out.part.all.partStart=slot<Get>(event,20)(event,parentContext);out.part.all.partDuration=slot<Get>(event,22)(event,parentContext);if(!std::isfinite(out.part.all.partStart)||!std::isfinite(out.part.all.partDuration)){done();return false;}}out.end=((Get)(h+0x31882c0))(pc,(void*)(part-0x20));out.contentOrigin=((Get)(h+0x3188610))(pc,(void*)(part-0x20));auto snapshot=readCorrectedTimeSnapshot(nullptr,timeSnapshotCandidateRead,(uintptr_t)cc,(uintptr_t)h,timeSnapshotCandidateImageSize(h));bool readable=snapshot.legacy.available&&snapshot.originLayoutPinned&&snapshot.origin.observed;out.childDescriptor=snapshot.legacy.descriptor58;out.childOriginDescriptor=snapshot.origin.descriptor88;out.childOrigin=snapshot.origin.coordinate;
+ out.unitSecondContexts=payloadCaptured&&dynamicUnitSeconds(snapshot)&&dynamicUnitSeconds(pp.time_snapshot)&&
+     pp.time_snapshot.origin.coordinate==0&&dynamicUnitSeconds(cp.time_snapshot)&&
+     cp.time_snapshot.origin.coordinate==out.childOrigin;
+ done();return readable&&std::isfinite(out.end)&&std::isfinite(out.contentOrigin)&&std::isfinite(out.childOrigin);}
 static bool captureDynamicNormalLeftGeometry(BridgeUnknown*project,uintptr_t part,const unsigned char*h,DynamicNormalLeftFrame&out,bool payloadCaptured){
  MidiNoteReadArgument arg;arg.hasPartId=true;arg.partId=part;MidiCensusFind fresh;MidiDynamicFindLease lease{fresh};
  return midiNoteTimeResolve(project,arg,fresh)&&(uintptr_t)fresh.event==part&&captureDynamicNormalLeftGeometryResolved(fresh.event,fresh.parentContext,fresh.partContext,h,out,payloadCaptured);
@@ -46,7 +58,29 @@ static bool captureNormalLeftFrameResolved(BridgeUnknown*event,BridgeUnknown*par
    finishDynamicPartProtection((uintptr_t)event,h,out.part)&&captureDynamicNormalLeftGeometryResolved(event,parentContext,partContext,h,out,true);
  out.part.all.complete=out.part.all.complete&&complete;return complete;
 }catch(const std::bad_alloc&){out.part.all.complete=false;return false;}catch(const std::length_error&){out.part.all.complete=false;return false;}
-static bool normalLeftFramesEqual(const DynamicNormalLeftFrame&a,const DynamicNormalLeftFrame&b){
+// Only creation of a different, empty MIDI Part opts in. Verify both Part
+// getters and every child against actual native storage in both observations.
+static bool dynamicUnitSecondGetters(const DynamicNormalLeftFrame&f){
+ const auto&p=f.part;const auto&read=p.all.read;
+ if(!f.unitSecondContexts||!p.all.complete||read.count<0||size_t(read.count)!=read.rows.size()||
+    p.childNativeStart.size()!=read.rows.size()||p.childNativeLength.size()!=read.rows.size()||
+    p.all.partStart!=p.nativeStart||p.all.partDuration!=p.nativeLength)return false;
+ for(size_t i=0;i<read.rows.size();++i){
+  const auto&r=read.rows[i];
+  if(r.start!=f.childOrigin+p.childNativeStart[i]||(r.vtableMatchesNoteClass&&r.duration!=p.childNativeLength[i]))return false;
+ }
+ return true;
+}
+static bool dynamicDescriptorMatch(const DynamicNormalLeftFrame&a,const DynamicNormalLeftFrame&b,bool creating){
+ if(normalLeftDescriptorEqual(a.childDescriptor,b.childDescriptor)&&
+    normalLeftDescriptorEqual(a.childOriginDescriptor,b.childOriginDescriptor))return true;
+ return creating&&a.childDescriptor.kind==1&&a.childOriginDescriptor.kind==1&&
+        b.childDescriptor.kind==1&&b.childOriginDescriptor.kind==1&&
+        a.childDescriptor.payload8==b.childDescriptor.payload8&&
+        a.childOriginDescriptor.payload8==b.childOriginDescriptor.payload8&&
+        dynamicUnitSecondGetters(a)&&dynamicUnitSecondGetters(b);
+}
+static bool protectedDynamicFramesEqual(const DynamicNormalLeftFrame&a,const DynamicNormalLeftFrame&b,bool creating){
  const auto&x=a.part;const auto&y=b.part;
  if(!x.all.complete||!y.all.complete||x.all.read.count<0||y.all.read.count<0||
     x.all.read.rows.size()!=size_t(x.all.read.count)||y.all.read.rows.size()!=size_t(y.all.read.count)||
@@ -54,8 +88,11 @@ static bool normalLeftFramesEqual(const DynamicNormalLeftFrame&a,const DynamicNo
     y.childNativeStart.size()!=y.all.read.rows.size()||y.childNativeLength.size()!=y.all.read.rows.size()||
     x.all.read.count!=y.all.read.count||x.nativeStart!=y.nativeStart||x.nativeLength!=y.nativeLength||
     a.offset!=b.offset||a.end!=b.end||a.contentOrigin!=b.contentOrigin||a.childOrigin!=b.childOrigin||
-    !normalLeftDescriptorEqual(a.childDescriptor,b.childDescriptor)||!normalLeftDescriptorEqual(a.childOriginDescriptor,b.childOriginDescriptor))return false;
+    !dynamicDescriptorMatch(a,b,creating))return false;
  for(int i=0;i<x.all.read.count;++i)if(x.all.read.rows[i].eventId!=y.all.read.rows[i].eventId||x.childNativeStart[i]!=y.childNativeStart[i]||x.childNativeLength[i]!=y.childNativeLength[i])return false;
  // Same exact unified typed payload + CC envelope fields as the bounded frame.
  return ccEnvelopeEqual(x.all,y.all);
+}
+static bool normalLeftFramesEqual(const DynamicNormalLeftFrame&a,const DynamicNormalLeftFrame&b){
+ return protectedDynamicFramesEqual(a,b,false);
 }

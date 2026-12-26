@@ -1,9 +1,7 @@
 """First-run creation through Cubase's own Hub. Never guess a template or a screen coordinate."""
 from __future__ import annotations
 
-import json
 from pathlib import Path
-import subprocess
 import tempfile
 import time
 
@@ -26,26 +24,8 @@ def _hub(lane):
 
 def _labels(path, lang):
     # Keep line bounds from the same Windows OCR engine as the file and preset dialogs.
-    prefix, sep, _ = win_ocr._SCRIPT.partition("foreach ($line in $result.Lines)")
-    if not sep:
-        return []
-    script = path.with_suffix(".ps1")
-    script.write_text(prefix + r"""
-$lines = foreach ($line in $result.Lines) {
-    $rects = @(foreach ($word in $line.Words) { $word.BoundingRect })
-    $first = $rects[0]
-    $last = $rects[-1]
-    [PSCustomObject]@{text=$line.Text; x=$first.X; y=$first.Y; r=($last.X+$last.Width); h=$first.Height}
-}
-ConvertTo-Json -InputObject @($lines) -Compress
-""", encoding="utf-8-sig")
-    try:
-        r = subprocess.run([win_ocr.windows_powershell(), "-NoProfile", "-NonInteractive", "-File",
-                            str(script), "-Path", str(path), "-Lang", lang], timeout=10, capture_output=True,
-                           creationflags=subprocess.CREATE_NO_WINDOW)
-        return [] if r.returncode else json.loads(r.stdout.decode("utf-8-sig"))
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return []
+    doc = win_ocr.recognize(path, lang, timeout=10)
+    return [dict(line) for line in doc["lines"]] if doc else []
 
 
 def _plus(image, x, y, h):

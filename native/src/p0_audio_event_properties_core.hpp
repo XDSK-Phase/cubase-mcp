@@ -2,6 +2,8 @@
 
 #include <cmath>
 #include <cstring>
+#include <unordered_map>
+#include "bridge-collection-ceiling.hpp"
 
 #include "p0_audio_event_core.hpp"
 
@@ -16,6 +18,7 @@ struct Scope {
     uint32_t pid = 0;
     uintptr_t root = 0;
     uintptr_t event = 0;
+    uintptr_t part = 0; // optional Audio Part parent, properties only
 };
 
 struct Request {
@@ -27,16 +30,20 @@ struct Request {
     std::string stateToken;
 };
 
-static bool parseScope(std::string_view wire, Scope& scope) {
+static bool parseScope(std::string_view wire, Scope& scope, bool allowChild = false) {
     using p0_audio_event::number;
     using p0_audio_event::take;
     std::string_view field;
     constexpr std::string_view eventKey = "event_id=";
-    return wire.size() <= 112 &&
+    scope.part = 0;
+    constexpr std::string_view partKey = "part_id=";
+    return wire.size() <= (allowChild ? 144 : 112) &&
         take(wire, "expected_pid=", field) && number(field, scope.pid, 10) &&
         take(wire, "expected_root=", field) && number(field, scope.root, 16) &&
+        (wire.substr(0, partKey.size()) != partKey ||
+         (allowChild && take(wire, partKey, field) && number(field, scope.part, 16))) &&
         wire.substr(0, eventKey.size()) == eventKey &&
-        number(wire.substr(eventKey.size()), scope.event, 16);
+        number(wire.substr(eventKey.size()), scope.event, 16) && scope.event != scope.part;
 }
 
 static bool parse(std::string_view wire, Request& request) {
@@ -45,7 +52,7 @@ static bool parse(std::string_view wire, Request& request) {
     constexpr std::string_view tokenKey = "token=";
     const auto end = wire.find(gainKey);
     if (wire.size() > 256 || end == std::string_view::npos ||
-        !parseScope(wire.substr(0, end), request.scope)) {
+        !parseScope(wire.substr(0, end), request.scope, true)) {
         return false;
     }
     wire.remove_prefix(end + 1);
@@ -72,6 +79,49 @@ static bool parse(std::string_view wire, Request& request) {
     request.stateToken = token;
     return true;
 }
+
+// A group uses the legacy request for its first direct event. Only the identities
+// (and on writes, the per-event compare tokens) differ among subsequent entries.
+// Child events keep their individual Part-scoped validation.
+struct PropertyGroup {
+    std::vector<Request> items;
+    std::unordered_map<uintptr_t, size_t> positions;
+
+    bool decode(std::string_view wire, bool edit) {
+        constexpr std::string_view peers = ":peers=";
+        const auto start = wire.find(peers);
+        Request first;
+        if (edit ? !parse(wire.substr(0, start), first)
+                 : !parseScope(wire.substr(0, start), first.scope, true)) return false;
+        items.clear();
+        positions.clear();
+        items.push_back(first);
+        if (start == std::string_view::npos) return true;
+        if (first.scope.part) return false;
+        positions.emplace(first.scope.event, 0);
+        wire.remove_prefix(start + peers.size());
+        for (;;) {
+            auto comma = wire.find(',');
+            auto entry = wire.substr(0, comma);
+            const auto dot = entry.find('.');
+            Request peer = first;
+            if (items.size() >= size_t(bridge_ceiling::kRequestItems) ||
+                edit != (dot != std::string_view::npos) ||
+                !p0_audio_event::number(entry.substr(0, dot), peer.scope.event, 16) ||
+                !positions.emplace(peer.scope.event, items.size()).second) return false;
+            if (edit) {
+                const auto hash = entry.substr(dot + 1);
+                if (hash.size() != 64 ||
+                    hash.find_first_not_of("0123456789abcdef") != std::string_view::npos) return false;
+                peer.stateToken = hash;
+            }
+            items.push_back(std::move(peer));
+            if (comma == std::string_view::npos) break;
+            wire.remove_prefix(comma + 1);
+        }
+        return true;
+    }
+};
 
 static float fromDb(double decibels) {
     return static_cast<float>(std::pow(10.0, decibels * 0.05));

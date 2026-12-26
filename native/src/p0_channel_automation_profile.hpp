@@ -23,6 +23,9 @@ constexpr uintptr_t fxPrimary = 0x6289460;
 constexpr uintptr_t fxAccess = 0x62899a8;
 constexpr uintptr_t vcaPrimary = 0x6297230;
 constexpr uintptr_t vcaAccess = 0x6297778;
+// 15.0.30.287 VCA has its own 22-entry formal parameter list. Its
+// volume entry uses the same key (1025), symbol and member as a fader.
+constexpr uintptr_t vcaFormalDispatch = 0x35f93f0;
 constexpr uintptr_t samplerPrimary = 0x6149258;
 constexpr uintptr_t samplerAccess = 0x61497a8;
 constexpr uintptr_t sendPrimary = 0x5f79048;

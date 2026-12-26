@@ -31,6 +31,8 @@ constexpr uintptr_t documentSetDirty = 0x48f5c60;      // arrangement vt[0xf0]: 
 constexpr uintptr_t openFileService = 0x2918e90;       // app vt[0x178], ServiceAction OpenFile (evidence only)
 constexpr size_t arrangementFileOffset = 0x30;
 constexpr size_t arrangementDirtyOffset = 0x28;
+// Document predicate used by the original Close path, including mixer devices.
+constexpr uintptr_t arrangementNeedsSave = 0x28d40f0;
 constexpr size_t recentFileTrackingOffset = 0x15;
 constexpr size_t projectFlagsOffset = 0x30;
 constexpr uint32_t projectCloseFlags = 0x4008;
@@ -55,7 +57,7 @@ static constexpr Pin bytePins[] = {
     {arrangementGetFile, ::compat_pins::tokens.k1404},
     {documentSetDirty, ::compat_pins::tokens.k1584},
     // Dirty test used by the arrange window canClose (0x28e9750): byte +0x28 first.
-    {0x28d40f0, ::compat_pins::tokens.k1585},
+    {arrangementNeedsSave, ::compat_pins::tokens.k1585},
     // openDocument prologue: r8b -> esi, r9 -> r14, rdx -> rdi.
     {openDocument, ::compat_pins::tokens.k1586},
     // Path supplied: [rsp+0x50] = r8b.

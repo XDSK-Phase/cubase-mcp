@@ -60,11 +60,11 @@ static uintptr_t notificationOwner(BridgeUnknown* lane, uintptr_t image) {
 
 static bool verifyNativeCommand(uintptr_t image, uintptr_t cmd, uintptr_t point,
                                 uintptr_t recipient, uintptr_t detached) {
-    return equalField(cmd, 0, image + 0x61cfac8) && equalField(cmd, 0x10, image + 0x61cfbd0) &&
-           equalField(image + 0x61cfac8, 0xc8, image + 0x3162bd0) &&
-           equalField(image + 0x61cfac8, 0xd0, image + 0x3162c80) &&
-           equalField(cmd, 0x28, point) && equalField(cmd, 0x30, point + 0x40) &&
-           equalField(cmd, 0x38, recipient) && equalField(cmd, 0x40, detached);
+    return apxIs(cmd, 0, image + 0x61cfac8) && apxIs(cmd, 0x10, image + 0x61cfbd0) &&
+           apxIs(image + 0x61cfac8, 0xc8, image + 0x3162bd0) &&
+           apxIs(image + 0x61cfac8, 0xd0, image + 0x3162c80) &&
+           apxIs(cmd, 0x28, point) && apxIs(cmd, 0x30, point + 0x40) &&
+           apxIs(cmd, 0x38, recipient) && apxIs(cmd, 0x40, detached);
 }
 static bool queueFrame(BridgeUnknown* agg, uintptr_t image, uintptr_t command) {
     const auto view = uintptr_t(agg);
@@ -84,6 +84,27 @@ static bool queueFrame(BridgeUnknown* agg, uintptr_t image, uintptr_t command) {
            equalField(head, 8, command) && equalField(head, 0x10, 0);
 }
 
+// Mixed batches use the same private mode-zero aggregate. Its native
+// linked list also contains the value and insert commands, so verify
+// the actual transition instead of assuming that the list was empty.
+static bool inlineQueueFrame(BridgeUnknown* agg, uintptr_t image, int& count, uintptr_t command=0) {
+    const auto view=uintptr_t(agg);
+    if(view<0x10)return false;
+    auto p=view-0x10;
+    uintptr_t macro=0,first=0,last=0;
+    int mode=-1,refs=0;
+    if (!apxIs(p,0,image+0x61d3b68)||!apxField(p,8,refs)||refs!=1||
+        !apxField(p,0x20,mode)||mode||!apxField(p,0x28,macro))return false;
+    if(!macro){count=0;return !command;}
+    if(!apxIs(macro,0,image+0x5ee1460)||!apxIs(macro,0x10,image+0x5ee1568)||
+        !apxIs(macro,0x30,image+0x5f36738)||!apxIs(image+0x5f36738,0xe0,image+0x4586b30)||
+        !apxField(macro,0x40,count)||count<0||!apxField(macro,0x48,first)||
+        !apxField(macro,0x50,last))return false;
+    if(!count)return !command&&!first&&!last;
+    if(!first||!last)return false;
+    return !command||apxIs(last,8,command)||apxIs(first,8,command);
+}
+
 static uint64_t curveReceipt = 0;
 static size_t curveCount(const ApxFrame& f, uintptr_t id) {
     return std::count_if(f.rows.begin(), f.rows.end(), [&](const ApxRow& row) { return row.id == id; });
@@ -96,8 +117,9 @@ struct NativeCurveCommand {
     bool shapePlanned = false;
 
     template<class Stable> const char* stage(BridgeUnknown* generic, BridgeUnknown* lane, BridgeUnknown* edit,
-            uintptr_t base, const ShapeSpec& shapeRequest, ApxRow& next, Stable stable) {
-        if (!stable() || !queueFrame(edit, base, 0))
+            uintptr_t base, const ShapeSpec& shapeRequest, ApxRow& next, Stable stable, bool append=false, uintptr_t* owner=nullptr) {
+        int count=0;
+        if (!stable() || !(append? inlineQueueFrame(edit,base,count):queueFrame(edit, base, 0)))
             return "channel_automation_curve_exact_point_or_private_edit_required";
         // Stock curve swap ignores a null replacement; a shape-less source is not reversible.
         if (observedKind(next, base) < 0) return "channel_automation_curve_reversible_original_shape_required";
@@ -110,20 +132,21 @@ struct NativeCurveCommand {
         if (!generic || !apxPointRole(generic, typed.get(), base))
             return "channel_automation_curve_typed_MParamEvent_required";
         nativePoint = uintptr_t(generic) - 0x20;
-        if (!equalField(nativePoint, 0x40, base + 0x6002ce0) ||
-            !equalField(base + 0x6002ce0, 0x18, base + 0x315c880) ||
-            !equalField(base + 0x6002ce0, 0x20, base + 0x315c8c0) ||
-            !(nativeOwner = notificationOwner(lane, base)))
+        if (!apxIs(nativePoint, 0x40, base + 0x6002ce0) ||
+            !apxIs(base + 0x6002ce0, 0x18, base + 0x315c880) ||
+            !apxIs(base + 0x6002ce0, 0x20, base + 0x315c8c0) ||
+            !(nativeOwner = owner && *owner ? *owner : notificationOwner(lane, base)))
             return "channel_automation_curve_notify_owner_or_float_curve_role_unqualified";
 
+        if (owner) *owner=nativeOwner;
         // Factory instances are detached. Use the original typed RationalBezier setter
         // only on this new object; never write bytes to an existing automation point.
         using Make = BridgeUnknown**(*)(BridgeUnknown**, int);
         BridgeUnknown* raw = nullptr;
         const auto slotOut = reinterpret_cast<Make>(base + 0x3163380)(&raw, int(shapeRequest.shape));
         const uintptr_t shapeVt = base + (shapeRequest.shape == Shape::Bezier ? 0x5f91908 : 0x61cfdc0);
-        if (slotOut != &raw || !raw || !equalField(uintptr_t(raw), 0, shapeVt) ||
-            !equalField(shapeVt, 0x10, base + 0x39c19c0))
+        if (slotOut != &raw || !raw || !apxIs(uintptr_t(raw), 0, shapeVt) ||
+            !apxIs(shapeVt, 0x10, base + 0x39c19c0))
             return "channel_automation_curve_factory_type_unverified";
         Ref curve(raw);
         if (shapeRequest.shape == Shape::Bezier)
@@ -136,7 +159,14 @@ struct NativeCurveCommand {
         next.interpolatorVT = detached.interpolatorVtable;
         next.xyw[0] = detached.x; next.xyw[1] = detached.y; next.xyw[2] = detached.w;
         if (!matchesShape(next, shapeRequest, base)) return "channel_automation_curve_factory_effect_unverified";
-        if (!stable() || notificationOwner(lane, base) != nativeOwner || !queueFrame(edit, base, 0))
+        int currentCount=0;
+        // The lane is held for the synchronous staging pass. Check the
+        // exact retained recipient every time. Its full role and getter
+        // are resolved at first use and once more at precommit.
+        if (!stable() || (append ? (uintptr_t(lane)<0x20 ||
+                !apxIs(uintptr_t(lane),0,base+0x6005c08) ||
+                !apxIs(uintptr_t(lane)-0x20,0x58,nativeOwner)) : notificationOwner(lane, base) != nativeOwner) ||
+            !(append?inlineQueueFrame(edit,base,currentCount)&&currentCount==count:queueFrame(edit, base, 0)))
             return "channel_automation_curve_stale_before_queue";
 
         // Exact stock MChangeCurveCommand constructor and native aggregate
@@ -150,8 +180,8 @@ struct NativeCurveCommand {
             memory, reinterpret_cast<void*>(nativePoint), reinterpret_cast<void*>(nativePoint + 0x40),
             reinterpret_cast<void*>(nativeOwner), &raw);
         if (command != memory || !verifyNativeCommand(base, uintptr_t(command), nativePoint, nativeOwner, uintptr_t(raw))) {
-            if (command == memory && equalField(uintptr_t(command), 0, base + 0x61cfac8) &&
-                equalField(base + 0x61cfac8, 0x10, base + 0x1980640))
+            if (command == memory && apxIs(uintptr_t(command), 0, base + 0x61cfac8) &&
+                apxIs(base + 0x61cfac8, 0x10, base + 0x1980640))
                 reinterpret_cast<BridgeUnknown*>(command)->release();
             return "channel_automation_curve_command_identity_changed";
         }
@@ -159,7 +189,9 @@ struct NativeCurveCommand {
         reinterpret_cast<Enqueue>(base + 0x3183740)(aggregate, command);
         nativeCommand = uintptr_t(command);
         queuedShape = uintptr_t(raw);
-        shapePlanned = queueFrame(edit, base, nativeCommand);
+        shapePlanned = append ? (inlineQueueFrame(edit,base,currentCount,nativeCommand)&&
+                                       currentCount>count&&currentCount-count==1)
+                              : queueFrame(edit, base, nativeCommand);
         return shapePlanned ? nullptr : "channel_automation_curve_native_macro_rejected";
     }
 
@@ -223,7 +255,7 @@ static void run(FILE* out, void* channels, uint64_t id, const char* wire, Action
     if (action != Action::Edit) {
         PointReceiptRequest receipt;
         if (!parsePointReceipt(wire, receipt) || receipt.number != curveReceipt ||
-            !matchesReceiptScope(receipt) || !stableProject(receipt.scope)) {
+            !matchesReceiptScope(receipt) || (action != Action::Retain && !stableProject(receipt.scope))) {
             controlError(out, "channel_automation_curve_exact_process_project_channel_lane_receipt_required");
             return;
         }
@@ -238,6 +270,7 @@ static void run(FILE* out, void* channels, uint64_t id, const char* wire, Action
         controlError(out, "channel_automation_curve_invalid_exact_scope_or_shape");
         return;
     }
+    apxRetireVerified(command.point.scope.root, out);
     auto prep = std::make_shared<Prepared>();
     if (!automationLaneProfileVerified() || !binary(prep->image, memoryRead) ||
         !apxPointNativeBinary(reinterpret_cast<const unsigned char*>(prep->image)) ||
@@ -285,3 +318,31 @@ static void run(FILE* out, void* channels, uint64_t id, const char* wire, Action
 
 } // namespace p0_channel_automation_curve
 
+
+// Optional suffix on an add row: ~0 (linear), ~2 (step), ~1,x,y,w (Bezier).
+// Add and change-curve are queued on that very same point. It stays held
+// through the existing before/after receipts. No extra Submit, UI toggle,
+// whole-lane read or retry path here. The existing APX expected-frame check
+// compares every shape, all three control parameters and the previous rows.
+static const char* apxStageAddedCurve(const std::string& text,BridgeUnknown* point,
+        BridgeUnknown* lane,BridgeUnknown* edit,uintptr_t base,ApxRow& row,bool& qualified,uintptr_t& owner){
+    namespace curve=p0_channel_automation_curve;
+    std::vector<std::string> fields;
+    if(text=="0")fields={"shape_kind=linear"};
+    else if(text=="2")fields={"shape_kind=step"};
+    else if(text.compare(0,2,"1,")==0)fields={"shape_kind=bezier","shape_xyw="+text.substr(2)};
+    else return "invalid_added_point_curve";
+    curve::ShapeSpec requested;
+    if(!curve::parseShape(fields,0,requested))return "invalid_added_point_curve_values";
+    if(!qualified){
+        if(!curve::curveBinary(base))return "unverified_native_automation_curve_commands";
+        qualified=true;
+    }
+    curve::NativeCurveCommand operation;
+    return operation.stage(point,lane,edit,base,requested,row,
+        [&]{return apxPrivate(edit,base);},true,&owner);
+}
+
+static bool apxNotificationStillMatches(BridgeUnknown* lane,uintptr_t base,uintptr_t owner) {
+    return lane && owner && p0_channel_automation_curve::notificationOwner(lane,base)==owner;
+}

@@ -177,7 +177,7 @@ static const char* markerProbeKindName(int kind){
 static bool markerPollPendingDispatch(unsigned long long deadline){
     while(pendingDispatchBusy()){
         if(GetTickCount64()>=deadline)return false;
-        Sleep(5);
+        editPumpFor(5);
     }
     return true;
 }
@@ -387,7 +387,7 @@ static void markerProbeLocate(MarkerProbe& probe,double baseline){
         firstRead=false;
         seen=now;
         if(GetTickCount64()>=deadline)break;
-        Sleep(markerSettlePollMs);
+        editPumpFor(markerSettlePollMs);
     }
     double landed=0;
     if(!markerTransportPosition(&landed,&error)){probe.outcome=markerOutcomeUnreadable;return;}
@@ -442,7 +442,7 @@ static void markerSweep(FILE* f){
                     if(!firstRead&&fabs(now-seen)<=markerSettleTolerance)break;
                     firstRead=false;seen=now;
                     if(GetTickCount64()>=deadline)break;
-                    Sleep(markerSettlePollMs);
+                    editPumpFor(markerSettlePollMs);
                 }
                 double landed=0;
                 if(markerTransportPosition(&landed,&error)){endKnown=true;endSeconds=landed;}
@@ -690,7 +690,7 @@ static void markerCreate(FILE* f,unsigned long long requestId,const char* argume
         if(!firstRead&&fabs(now-seen)<=markerSettleTolerance)break;
         firstRead=false;seen=now;
         if(GetTickCount64()>=deadline)break;
-        Sleep(markerSettlePollMs);
+        editPumpFor(markerSettlePollMs);
     }
     // Which slot took it? Re-read every slot and keep the FIRST whose position differs from the
     // value read for it before the dispatch. Reading each slot leaves the cursor on it, which is
@@ -712,7 +712,7 @@ static void markerCreate(FILE* f,unsigned long long requestId,const char* argume
             if(!slotFirst&&fabs(now-seen)<=markerSettleTolerance)break;
             slotFirst=false;seen=now;
             if(GetTickCount64()>=slotDeadline)break;
-            Sleep(markerSettlePollMs);
+            editPumpFor(markerSettlePollMs);
         }
         double landed=0;
         if(!markerTransportPosition(&landed,&error))continue;
@@ -938,7 +938,7 @@ static bool markerNavigate(const char* category,const char* command,double* out,
         if(!firstRead&&fabs(now-seen)<=markerSettleTolerance)break;
         firstRead=false;seen=now;
         if(GetTickCount64()>=deadline)break;
-        Sleep(markerSettlePollMs);
+        editPumpFor(markerSettlePollMs);
     }
     const char* error=nullptr;
     if(!markerTransportPosition(out,&error)){if(why)*why="position_read_failed";return false;}
@@ -1278,7 +1278,7 @@ static void cycleMarkerCreate(FILE* f,const char* argument){
               "\"recheck_with\":\"cycle_marker_locate:<1..9>\"}",f);
         return;
     }
-    Sleep(markerSettlePollMs);
+    editPumpFor(markerSettlePollMs);
     double afterPositions[markerSlotCap]={};
     bool afterOk[markerSlotCap]={};
     int afterFound=0;

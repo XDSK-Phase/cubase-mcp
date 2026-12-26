@@ -63,13 +63,7 @@ def transport(session: MailboxSession, action: TransportAction,
 
     frame = session.call(f"transport_{action}", writes=True, checkpoint=checkpoint)
     request_id = frame["id"]
-    if frame.get("accepted") is not True and before["recording"] and action == "stop":
-        # Pass 2 (live build 33): the bridge's transport_stop refuses while Record is engaged
-        # (recording_active_transport_probe_refused); Cubase's own Stop command ends the recording, so use it.
-        command = session.call("dispatch_command:Transport|Stop", writes=True, checkpoint=checkpoint)
-        if command.get("ok") is True:
-            request_id = command["id"]
-            frame = {"accepted": True, "completed": False, "same_project": True}  # the gate read confirms it
+    # Never redispatch Stop. A late second Stop can move the user's cursor.
     if frame.get("accepted") is not True:
         raise BridgeError(frame.get("error") or "Cubase refused the transport action.", request_id=request_id)
     if frame.get("completed") is True and frame.get("same_project") is True:

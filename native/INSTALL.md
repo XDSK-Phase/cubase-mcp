@@ -28,6 +28,7 @@ Pass `-BuildDir <path>` if you used a custom `--out` directory, and `-CubaseExe 
 
 | Version | Native `build_id` |
 | --- | --- |
+| [`v2.0.0`](../docs/UPGRADE-2.0.md) | `c503deea8bd70683` |
 | `v1.3.1` | `580fc50bdfcf5aca` |
 | `v1.3.0` | `186d9d44222d88f8` |
 | `v1.2.0` | `689a4d1f3a9c95d3` |

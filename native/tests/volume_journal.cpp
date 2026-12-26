@@ -54,11 +54,13 @@ int main() {
  InterlockedExchange(&mode,0);
  ready(3);assert(!strcmp(writer.authorize(3,sendOp),"volume_intent_request_changed"));assert(!writer.take(3,op,a));writer.finish();
  ready(4);assert(writer.authorize(5,op));assert(!writer.take(4,op,a));writer.finish();
- for(auto changed:{b,c,r}){ready(5);assert(!writer.authorize(5,op));assert(!writer.take(5,op,changed));writer.finish();}
+ // Scrubbing and pressing Play between journal preparation and the setter are independent.
+ for(auto changed:{b,c}){ready(5);assert(!writer.authorize(5,op));f=writer.take(5,op,changed);assert(f);fclose(f);writer.finish();}
+ ready(5);assert(!writer.authorize(5,op));assert(!writer.take(5,op,r));writer.finish();
  for(int i=6;i<106;i++){
    const char* p=i%2?op:sendOp;
-   ready(i,p,c);assert(!writer.authorize(i,p));assert(!writer.take(i,p,a));assert(!writer.take(i,p,r));
-   f=writer.take(i,p,{true,false,66});assert(f);fclose(f);assert(!writer.take(i,p,c));writer.finish();assert(writer.reserved()==0);
+   ready(i,p,c);assert(!writer.authorize(i,p));assert(!writer.take(i,p,r));
+   f=writer.take(i,p,i%2==0 ? a : Transport{true,false,66});assert(f);fclose(f);assert(!writer.take(i,p,c));writer.finish();assert(writer.reserved()==0);
  }
  InterlockedExchange(&mode,0);assert(writer.submit(106,op,direct,a));writer.stop();assert(!writer.available() && !writer.take(106,op,a) && !writer.reserved());
  std::wstring marker=std::wstring(root)+L"bridge-volume-journal-sync.on";assert(!_wfopen_s(&f,marker.c_str(),L"wb"));fclose(f);assert(!writer.start(pickup,root));CloseHandle(pickup);

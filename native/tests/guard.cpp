@@ -3,10 +3,56 @@
 #include <cstdio>
 #include <cstring>
 #include "plugin-target-guard.hpp"
+#include "p0_background_plugin_load_core.hpp"
+#include "p0_transport_core.hpp"
 #include "gesture.inc"
 
 int main() {
     using namespace plugin_target_guard;
+    // Bind a replacement to its previous instance. No partial or foreign guard.
+    {
+        using namespace p0_background_plugin_load;
+        const std::string load = "load_instrument_suppress_editor_window:expected_pid=123:expected_root=ab:track_id=ff-3:track_ref=ce:cid=0123456789ABCDEF0123456789ABCDEF:suppress_editor_window=1";
+        const std::string old = ":prior_cid=123456789ABCDEF0123456789ABCDEF0";
+        const auto guarded = load + old + ":node=13:controller=2c";
+        Request prior{}, plain{};
+        assert(parse(load, plain) && !plain.previous.present);
+        assert(parse(guarded, prior) && prior.previous.complete());
+        assert(!compare(prior.previous, 123, 0xab, 0x13, 0x2c));
+        assert(compare(prior.previous, 123, 0xab, 0x13, 0x2d) == instanceChanged);
+        assert(compare(prior.previous, 123, 0xab, 0x14, 0x2c) == instanceChanged);
+        for (const auto& bad : {load+old,load+old+":node=13",load+old+":node=0:controller=2c",
+                               load+":node=13:controller=2c",guarded+":unknown=1",load+old+":node=13:controller=0"}) {
+            Request ignored{};
+            assert(!parse(bad, ignored));
+        }
+    }
+    {
+        p0_transport::MeterAnchor sample{};
+        p0_transport::Snapshot state{};
+        state.playing = true;
+        state.left = 1;
+        state.right = 3;
+        state.position = 2.5;
+        assert(sample.parse("1000,2.4,0,1,3"));
+        assert(sample.agrees(state, 1100));
+        assert(!sample.agrees(state, 800));
+        state.position = 2;
+        assert(!sample.agrees(state, 1100));
+        state.position = 10;
+        assert(!sample.agrees(state, 1100));
+        state.position = 1.1;
+        state.cycle = true;
+        assert(!sample.agrees(state, 1700));
+        assert(sample.parse("1000,2.4,1,1,3"));
+        assert(sample.agrees(state, 1700));
+        assert(sample.agrees(state, 5700));
+        assert(!sample.agrees(state, 1100));
+        state.recording = true;
+        assert(!sample.agrees(state, 1700));
+        assert(!sample.parse("1000,nan,1,1,3"));
+        assert(!sample.parse("1000,1,1,1,3,1"));
+    }
     Guard target;
     std::string prefix;
     const std::string base = "set_plugin_parameters:2a-2:0:1=0";

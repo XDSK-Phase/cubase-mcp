@@ -23,23 +23,29 @@ static bool readOrdinaryNotes(const part_endpoint_batch::DynamicTarget& target,
         if (!row.vtableMatchesNoteClass) {
             const auto* cc = midiUnifiedExtra(all, row.eventId);
             const auto* curve = ccEnvelopeFind(all, row.eventId);
-            if (!cc || cc->kind != MidiUnifiedCC || !row.isController || !row.controllerValuesRead || event.id != row.eventId ||
-                event.durationApplicable || !curve || !std::isfinite(event.start.endpoint.scalar)) return false;
+            if (!cc || cc->kind<MidiUnifiedCC || cc->kind>MidiUnifiedSysex ||
+                event.id != row.eventId || event.durationApplicable ||
+                !std::isfinite(event.start.endpoint.scalar) || !std::isfinite(cc->typedNorm)) return false;
+            if (cc->kind==MidiUnifiedCC && (!row.isController || !row.controllerValuesRead)) return false;
             Note point;
-            point.start = point.end = event.start.endpoint.scalar;
-            point.channel = cc->channel;
-            point.kind = 1;
-            point.controller = row.controller;
-            point.controllerValue = row.controllerNormalized;
-            point.curveKind = curve->kind;
-            if (curve->kind == 1) memcpy(point.curve, curve->xyw, sizeof(point.curve));
+            point.start=point.end=event.start.endpoint.scalar;
+            point.channel=cc->channel;
+            point.kind=cc->kind-1;
+            point.controller=cc->typedWord;
+            point.controllerValue=cc->typedNorm;
+            if (cc->kind==MidiUnifiedSysex) point.sysex=cc->sysex;
+            if (cc->kind==MidiUnifiedCC || (cc->kind>=MidiUnifiedPressure && cc->kind<=MidiUnifiedPolyPressure)) {
+                if (!curve) return false;
+                point.curveKind = curve->kind;
+                if (curve->kind == 1) memcpy(point.curve,curve->xyw,sizeof(point.curve));
+            }
             observed.push_back(point);
             continue;
         }
         if (noteIndex >= nested.notes.size()) return false;
         const auto& extras = nested.notes[noteIndex++];
         if (extras.id != row.eventId || extras.count || !extras.complete ||
-            !note_expression_census::confirmedEmptyAttributes(extras.attributeFrame) ||
+            !extras.attributeFrame.valuesComplete || !extras.attributeFrame.enumerated ||
             !event.durationApplicable || event.id != row.eventId || !row.valuesRead) return false;
         const auto* value = midiUnifiedExtra(all, row.eventId);
         bool muted = false;
@@ -47,6 +53,11 @@ static bool readOrdinaryNotes(const part_endpoint_batch::DynamicTarget& target,
             !p0_midi_split_policy::ordinaryNotePrimary(host, (void*)(row.eventId - 0x20)) ||
             !readMidiNoteMute((BridgeUnknown*)row.eventId, host, muted)) return false;
         Note note;
+        for(const auto& a:extras.attributeFrame.items) {
+            if(!a.complete || !a.header) return false;
+            note.attributes.emplace_back(a.key,a.type,a.kind,a.raw);
+        }
+        std::sort(note.attributes.begin(),note.attributes.end());
         note.start = event.start.endpoint.scalar; note.end = event.end.endpoint.scalar; note.pitch = row.pitch;
         note.channel = value->channel; note.attack = row.velocity; note.release = value->releaseVelocity;
         note.releaseByte = value->releaseByte; note.attackNormalized = row.velocityNormalized;

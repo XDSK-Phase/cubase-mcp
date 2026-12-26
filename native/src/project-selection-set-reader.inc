@@ -11,14 +11,20 @@ static bool windowStable(const native_window_context::Result&a,const native_wind
 }
 static bool pssExplicitPath(const char*arg){if(!arg||strncmp(arg,"part_path=",10))return false;const char*p=arg+10;/* build 52: was 95 chars / index 511 / depth 8 (below Cubase's own); now the named ceilings */if(!*p||strlen(p)>size_t(bridge_ceiling::kNestingDepth)*8)return false;unsigned depth=1;size_t index=0;bool digit=false;for(;*p;++p){if(*p>='0'&&*p<='9'){digit=true;index=index*10+size_t(*p-'0');if(index>=bridge_ceiling::kChildrenPerNode)return false;}else if(*p=='.'&&digit){if(++depth>bridge_ceiling::kNestingDepth)return false;index=0;digit=false;}else return false;}return digit;}
 static void inspectProjectSelectedObjects(FILE*f,const char*arg){
- MidiNoteReadArgument req{};if(!pssExplicitPath(arg)||!midiNoteReadArgument(arg,&req)||!req.hasPartPath){controlError(f,"one_explicit_fresh_part_path_required");return;}
+ const bool noPart=arg&&!strncmp(arg,"project_only:",13);
+ MidiNoteReadArgument req{};if(!noPart&&(!pssExplicitPath(arg)||!midiNoteReadArgument(arg,&req)||!req.hasPartPath)){controlError(f,"one_explicit_fresh_part_path_required");return;}
  auto host=(const unsigned char*)GetModuleHandleW(nullptr);uintptr_t b=(uintptr_t)host;
  if(!midiPartConcreteLayout(host)||!nativeWindowContextBinary(b)||!project_part_selection::profile(b,nativeWindowContextRead)){controlError(f,"unsupported_project_selection_binary");return;}
  auto project=currentProjectOwned();if(!project){controlError(f,"no_current_project");return;}
  MidiCensusFind part;BridgeUnknown*primary=nullptr;std::vector<pss_reader::Root> roots;const char*error=nullptr;
  auto cleanup=[&]{for(auto&r:roots)if(r.held)r.held->release();if(primary)primary->release();releaseMidiCensusFind(part);project->release();};
- if(!midiNoteTimeResolve(project,req,part)||!midiPartConcreteRole(part.event,host)){controlError(f,"fresh_concrete_part_resolution_failed");cleanup();return;}
- unsigned char iid[16];memcpy(iid,host+0x7794438,16);if(part.event->query(iid,(void**)&primary)!=OK||!primary){controlError(f,"fresh_part_primary_QI_failed");cleanup();return;}
+ if(noPart){
+   char expected[96]{};
+   snprintf(expected,sizeof(expected),"project_only:expected_pid=%u:expected_root=%llx",(unsigned)GetCurrentProcessId(),(unsigned long long)(uintptr_t)project);
+   if(strcmp(expected,arg)){controlError(f,"active_project_selection_owner_changed");cleanup();return;}
+ }
+ if(!noPart&&(!midiNoteTimeResolve(project,req,part)||!midiPartConcreteRole(part.event,host))){controlError(f,"fresh_concrete_part_resolution_failed");cleanup();return;}
+ unsigned char iid[16];memcpy(iid,host+0x7794438,16);if(!noPart&&(part.event->query(iid,(void**)&primary)!=OK||!primary)){controlError(f,"fresh_part_primary_QI_failed");cleanup();return;}
  native_window_context::Result before,after;bool tree=native_window_context::acquire(b,nativeWindowContextRead,before);if(!tree)error="native_window_tree_unavailable";
  unsigned matched=0,unsupported=0;
  if(tree)for(unsigned wi=0;wi<before.count;++wi){const auto&w=before.rows[wi];if(w.ownerVt!=b+0x60f6150&&w.ownerVt!=b+0x62c5650)continue;
@@ -33,11 +39,12 @@ static void inspectProjectSelectedObjects(FILE*f,const char*arg){
   }
  }
  bool active=false,partSame=false,windows=false,owned=true;
- auto fresh=currentProjectOwned();active=fresh&&fresh==project;if(fresh)fresh->release();MidiCensusFind check;partSame=active&&midiNoteTimeResolve(project,req,check)&&check.event==part.event;releaseMidiCensusFind(check);
+ auto fresh=currentProjectOwned();active=fresh&&fresh==project;if(fresh)fresh->release();MidiCensusFind check;partSame=active&&(noPart||(midiNoteTimeResolve(project,req,check)&&check.event==part.event));releaseMidiCensusFind(check);
  windows=tree&&native_window_context::acquire(b,nativeWindowContextRead,after)&&pss_reader::windowStable(before,after);
  for(auto&r:roots){UnitOwnedList end;uintptr_t current=0;if(!pss_reader::units(b,r,end,current)||current!=r.current||!pss_reader::equalUnits(r.units,end)){owned=false;continue;}for(auto&v:r.views){auto m=project_part_selection::trackMetadata(b,v.view,nativeWindowContextRead);if(!m.ownerBinding||m.model!=v.meta.model||m.store!=v.meta.store||m.factory!=v.meta.factory)owned=false;ProjectRoutingViewsSnapshot now;if(v.unit!=v.view){if(!captureProjectRoutingViewsSnapshot(b,v.unit,(uintptr_t)r.held,nativeWindowContextRead,now)){owned=false;continue;}if(!v.hasUnitSnapshot||!sameProjectRoutingViewsSnapshot(now,v.unitSnapshot))owned=false;unsigned hits=0;for(int i=0;i<now.views.count;++i)hits+=now.views.rows[i].object==v.view;if(hits!=1)owned=false;}}}
  if(!matched&&!error)error="no_formal_Project_track_selection_view";if(!active||!partSame||!windows||!owned)error="project_Part_window_owner_or_current_unit_changed";
- fprintf(f,"\"ok\":%s,\"read_only\":true,\"ok_scope\":\"stable_reported_track_views_only_not_all_Project_selection\",\"selection_cache_maintenance_possible\":true,\"selection_setters_called\":false,\"active_project_unchanged\":%s,\"fresh_Part_unchanged\":%s,\"window_owner_tree_unchanged\":%s,\"owned_units_current_and_view_binding_unchanged\":%s,\"part_primary_token\":\"%llx\",\"matched_track_views\":%u,\"unsupported_nontrack_units\":%u,\"command_receiver_observed\":false,\"Repeat_acceptor_verified\":false,\"roots\":[",error?"false":"true",active?"true":"false",partSame?"true":"false",windows?"true":"false",owned?"true":"false",(unsigned long long)primary,matched,unsupported);
+ if(noPart)fputs("\"project_only\":true,",f);
+ fprintf(f,"\"ok\":%s,\"read_only\":true,\"ok_scope\":\"stable_reported_track_views_only_not_all_Project_selection\",\"selection_cache_maintenance_possible\":true,\"selection_setters_called\":false,\"active_project_unchanged\":%s,\"fresh_Part_unchanged\":%s,\"window_owner_tree_unchanged\":%s,\"owned_units_current_and_view_binding_unchanged\":%s,\"part_primary_token\":\"%llx\",\"matched_track_views\":%u,\"unsupported_nontrack_units\":%u,\"command_receiver_observed\":false,\"Repeat_acceptor_verified\":false,\"roots\":[",error?"false":"true",active?"true":"false",noPart?"null":partSame?"true":"false",windows?"true":"false",owned?"true":"false",(unsigned long long)primary,matched,unsupported);
  for(size_t ri=0;ri<roots.size();++ri){auto&r=roots[ri];if(ri)fputc(',',f);fprintf(f,"{\"window_owner_token\":\"%llx\",\"retained_primary_token\":\"%llx\",\"current_owned_unit_token\":\"%llx\",",(unsigned long long)r.owner,(unsigned long long)r.held,(unsigned long long)r.current);bool allUnitSnapshots=r.unitsAcquired;for(const auto&d:r.diagnostics)allUnitSnapshots&=d.snapshotComplete;bool currentSelectionView=false;for(const auto&v:r.views)currentSelectionView|=v.current&&v.frame.complete;
  fputs("\"owned_units_acquired\":",f);fputs(r.unitsAcquired?"true":"false",f);fprintf(f,",\"all_owned_unit_view_snapshots_complete\":%s,\"current_unit_selection_view_complete\":%s,\"owned_unit_diagnostics\":[",allUnitSnapshots?"true":"false",currentSelectionView?"true":"false");
  for(size_t di=0;di<r.diagnostics.size();++di){const auto&d=r.diagnostics[di];if(di)fputc(',',f);fprintf(f,"{\"unit_token\":\"%llx\",\"unit_vtable_rva\":\"%llx\",\"unit_is_current\":%s,\"owned_view_snapshot_complete\":%s,\"view_count\":%d,\"error\":",(unsigned long long)d.unit,(unsigned long long)(d.vtable>=b?d.vtable-b:0),d.current?"true":"false",d.snapshotComplete?"true":"false",d.viewCount);jsonString(f,d.error);fputc('}',f);}fputs("],\"track_views\":[",f);

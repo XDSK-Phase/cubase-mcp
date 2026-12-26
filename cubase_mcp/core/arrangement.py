@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from itertools import batched
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
-from . import transaction
+from . import part_bounds, transaction
 from .audio_import import _geometry_projection, _path
 from .mailbox import BridgeError, MailboxSession
 from .music import Tick
@@ -29,6 +29,11 @@ class ArrangementItem(TypedDict):
     muted: NotRequired[bool | None]
     timing_status: Literal["verified", "partial", "unavailable"]
     timing_issue: NotRequired[str]
+    time_base: NotRequired[str]
+    contents_complete: NotRequired[bool]
+    contents_issue: NotRequired[str]
+    audio_part_events: NotRequired[list[dict]]
+    native_bounds: NotRequired[dict]
     project_start_tick: NotRequired[Tick]
     project_end_tick: NotRequired[Tick]
     project_start_seconds: NotRequired[float]
@@ -236,7 +241,7 @@ def _context_replies(session: MailboxSession, project: "Project", commands: list
 
 
 def _read_audio(session: MailboxSession, project: "Project", page: list[tuple[_Clip, ArrangementItem]],
-                node_count: int) -> None:
+                node_count: int, *, targeted_fallback: bool = True) -> None:
     rows = {}
     large = node_count > _LEGACY_AUDIO_GRAPH_NODE_LIMIT
     caps = getattr(project, "capabilities", ()) or ()
@@ -269,6 +274,8 @@ def _read_audio(session: MailboxSession, project: "Project", page: list[tuple[_C
                 item["muted"] = muted
             continue
         missing.append((clip, item))
+    if not targeted_fallback:
+        return
     commands = [f"inspect_audio_event_context_comparison:{project.wire}:event_path={clip.wire_path}"
                 for clip, _ in missing]
     for (clip, item), reply in zip(missing, _context_replies(session, project, commands), strict=True):
@@ -369,6 +376,27 @@ def read_with_grid(session: MailboxSession, project: "Project", command: str) ->
 
 
 def _populate_midi(session: MailboxSession, project: "Project", midi) -> None:
+    if project.supports(part_bounds.OP):
+        for group in batched(midi, part_bounds.PAGE):
+            try:
+                bounds = list(part_bounds.bounds_pages(
+                    session, project, ((clip.ref, clip.wire_path) for clip, _ in group)))
+            except BridgeError:
+                # A concurrent edit can invalidate this page, not the inventory.
+                bounds = [None] * len(group)
+            for (clip, item), row in zip(group, bounds, strict=True):
+                if row is None:
+                    item["timing_issue"] = "The current MIDI Part bounds were not available."
+                    continue
+                item.update(project_start_seconds=row["start"], project_end_seconds=row["end"])
+                if row.get("time_base") in ("musical", "linear"):
+                    item["time_base"] = row["time_base"]
+                start, end = _number(row.get("start_tick")), _number(row.get("end_tick"))
+                if start is not None and end is not None and end >= start:
+                    item.update(timing_status="verified", project_start_tick=start, project_end_tick=end)
+                else:
+                    item["timing_issue"] = "Cubase reported Part bounds in seconds only."
+        return
     for group in batched(midi, _NATIVE_PART_BATCH_SIZE):
         paths = ";".join(clip.wire_path for clip, _ in group)
         command = f"inspect_midi_part_endpoint_frames:{project.wire}:part_paths={paths}:scope=part_bounds"
@@ -379,7 +407,7 @@ def _populate_midi(session: MailboxSession, project: "Project", midi) -> None:
 
 def track_midi_bounds(session: MailboxSession, project: "Project", track_id: str, rows: dict,
                       *, requested: set[str] | None = None):
-    """Consume this call's MIDI inventory once, hydrating only requested bounds, eight per turn."""
+    """Consume this call's MIDI inventory once, hydrating only the requested bounds."""
     if rows.get("row_view") not in (None, "midi"):
         raise BridgeError("A partial track view cannot identify the MIDI parts on a track.")
     if "node_count" in rows:
@@ -393,10 +421,124 @@ def track_midi_bounds(session: MailboxSession, project: "Project", track_id: str
     midi = ((clip, ArrangementItem(id=prefix + clip.ref, track_id=track_id, name=clip.name,
                                    kind=clip.kind, timing_status="unavailable"))
             for clip in clips if clip.kind == "midi_part" and (requested is None or prefix + clip.ref in requested))
-    for group in batched(midi, _NATIVE_PART_BATCH_SIZE):
+    for group in batched(midi, part_bounds.PAGE if project.supports(part_bounds.OP) else _NATIVE_PART_BATCH_SIZE):
         _populate_midi(session, project, group)
         for _, item in group:
             yield item
+
+
+def _audio_part_rows(session: MailboxSession, project: "Project") -> tuple[dict, str]:
+    from .host import HEX_HANDLE
+    issue = "Audio Part bounds were not verified by this bridge."
+    rows = {}
+    if project.supports("inspect_audio_parts"):
+        try:
+            reply = session.call(f"inspect_audio_parts:{project.wire}")
+        except BridgeError as exc:
+            issue = str(exc)
+        else:
+            raw = reply.get("parts")
+            if (_same_host(reply, project) and reply.get("ok") is True and reply.get("read_only") is True
+                    and reply.get("active_root") == project.root and reply.get("two_snapshots_stable") is True
+                    and isinstance(raw, list)):
+                rows = {x["event_ref"]: x for x in raw if isinstance(x, dict)
+                        and isinstance(x.get("event_ref"), str) and HEX_HANDLE.fullmatch(x["event_ref"])}
+                if len(rows) != len(raw):
+                    rows.clear()
+    return rows, issue
+
+
+def _audio_part_children(project: "Project", row: dict) -> list[dict] | None:
+    from .host import HEX_HANDLE
+    children = row.get("children")
+    if row.get("contents_complete") is not True or not isinstance(children, list):
+        return None
+    parent = row["event_ref"]
+    seen = {parent, row["parent_event_ref"]}
+    contents = []
+    for child in children:
+        ref = child.get("event_ref") if isinstance(child, dict) else None
+        if not isinstance(ref, str) or not HEX_HANDLE.fullmatch(ref) or ref in seen:
+            return None
+        start, duration = child.get("native_start"), child.get("native_duration")
+        if (child.get("unit") != "part_context" or _number(start) is None or _number(duration) is None
+                or duration < 0 or _number(start + duration) is None):
+            return None
+        seen.add(ref)
+        item = dict(id=f"{project.id}.{parent}.{ref}", event_ref=ref, name=child.get("name"),
+                    native_start=start, native_duration=duration, unit="part_context", editable=False,
+                    muted=child.get("muted") if isinstance(child.get("muted"), bool) else None)
+        for key in ("volume_model_present", "crossfade_linked"):
+            if isinstance(child.get(key), bool):
+                item[key] = child[key]
+        gain = _number(child.get("gain_native_linear"))
+        db = _number(child.get("gain_db"))
+        if gain is not None and (gain == 0 or (gain > 0 and db is not None)):
+            item.update(gain_native_linear=gain, gain_silent=gain == 0, gain_db=db if gain else None)
+        if isinstance(child.get("property_issue"), str):
+            item["property_issue"] = child["property_issue"]
+        if isinstance(child.get("property_edit_issue"), str):
+            item["property_edit_issue"] = child["property_edit_issue"]
+        elif (child.get("editable_properties") == ["gain_db", "muted"]
+              and child.get("parent_content_verified") is True and "property_issue" not in item
+              and item["muted"] is not None and "gain_db" in item):
+            item.update(editable=True, editable_properties=["gain_db", "muted"], parent_content_verified=True)
+        contents.append(item)
+    return contents
+
+
+def audio_child_refs(project: "Project", event: str) -> tuple[str, str] | None:
+    from .host import HEX_HANDLE
+    prefix = project.id + "."
+    if isinstance(event, str) and event.startswith(prefix):
+        part, _, child = event[len(prefix):].partition(".")
+        if HEX_HANDLE.fullmatch(part) and HEX_HANDLE.fullmatch(child):
+            return part, child
+    return None
+
+
+def read_audio_child(session: MailboxSession, project: "Project", refs: tuple[str, str]) -> dict:
+    from .host import HEX_HANDLE
+    rows, issue = _audio_part_rows(session, project)
+    part, child = refs
+    row = rows.get(part)
+    track = row.get("parent_event_ref") if row else None
+    if not isinstance(track, str) or not HEX_HANDLE.fullmatch(track) or track == part:
+        raise BridgeError(f"Audio Part {part} is unavailable in the active project. {issue}")
+    contents = _audio_part_children(project, row)
+    if contents is None:
+        raise BridgeError(row.get("contents_issue") or "The Audio Part child inventory could not be verified.")
+    for item in contents:
+        if item["event_ref"] == child:
+            return dict(item, kind="audio_part_child", part_id=f"{project.id}.{part}",
+                        track_id=f"{project.id}.{track}", read_scope="part_context")
+    raise BridgeError("The Audio Part no longer contains this event. Refresh arrangement_read.")
+
+
+def _populate_audio_parts(session: MailboxSession, project: "Project", parts) -> None:
+    if not parts:
+        return
+    rows, issue = _audio_part_rows(session, project)
+    for clip, item in parts:
+        row = rows.get(clip.ref)
+        if not row or row.get("parent_event_ref") != clip.track_ref:
+            item.update(timing_issue=issue, contents_complete=False)
+            continue
+        a, length = row.get("native_start"), row.get("native_duration")
+        if (_number(a) is not None and _number(length) is not None and length >= 0
+                and _number(a + length) is not None):
+            item["native_bounds"] = dict(unit=row.get("unit"), start=a, duration=length)
+            if row.get("unit") == "project_seconds":
+                item.update(timing_status="verified", project_start_seconds=a, project_end_seconds=a+length,
+                            project_duration_seconds=length)
+        if item.get("timing_status") != "verified":
+            item["timing_issue"] = issue
+        contents = _audio_part_children(project, row)
+        item["contents_complete"] = contents is not None
+        if contents is not None:
+            item["audio_part_events"] = contents
+        elif isinstance(row.get("contents_issue"), str):
+            item["contents_issue"] = row["contents_issue"]
 
 
 def read_arrangement(session: MailboxSession, project: "Project", track_ids: list[str] | None = None,
@@ -452,7 +594,7 @@ def read_arrangement(session: MailboxSession, project: "Project", track_ids: lis
         unclassified = unknown
     page.update(track_tree_complete=True, total_items=total, unclassified_item_count=unclassified,
                 next_offset=end if end < total else None)
-    midi, audio = [], []
+    midi, audio, parts = [], [], []
     for clip in (clips if paged else clips[offset:end]):
         item = ArrangementItem(id=prefix + clip.ref, track_id=prefix + clip.track_ref, name=clip.name,
                                kind=clip.kind, timing_status="unavailable")
@@ -463,8 +605,9 @@ def read_arrangement(session: MailboxSession, project: "Project", track_ids: lis
             item["muted"] = None
             audio.append((clip, item))
         else:
-            item["timing_issue"] = "The native Audio event reader does not report Audio Part bounds."
+            parts.append((clip, item))
 
+    _populate_audio_parts(session, project, parts)
     _populate_midi(session, project, midi)
     if audio:
         # The exact Audio geometry read compares a bounded, whole-project graph.

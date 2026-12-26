@@ -49,6 +49,11 @@ class EditMidiEventChannelsResult(TypedDict):
     request_id: NotRequired[str | None]
     error: NotRequired[str]
     pending_batch: NotRequired[dict]
+    shared_copy: NotRequired[dict]
+    affected_part_ids: NotRequired[list[str]]
+    recording_note: NotRequired[str]
+    undo_steps: NotRequired[int]
+    result_unknown: NotRequired[bool]
 
 
 class _ChannelChange(TypedDict):
@@ -62,10 +67,12 @@ def _channels_engine52(session: MailboxSession, part: Part, edits: list[MidiEven
                        checkpoint: Callable[[], None] | None) -> EditMidiEventChannelsResult | None:
     """Build 52: ONE read_midi_parts (Note/CC rows + shared_copy) and ONE edit_midi_part_events request of `ch` rows."""
     from ..core import midi_caps, midi_fast
-    from ..core.midi_read_fast import unshared_rows
+    from ..core.midi_read_fast import unshared_rows, affected
     if not midi_caps.engine52(part.project):
         return None
-    read = unshared_rows(session, part, ["note", "cc"])
+    read = unshared_rows(session, part, ["note", "cc"], allow_shared=True)
+    if read is None:
+        return None
     result: EditMidiEventChannelsResult = {"part_id": part.id, "changed": [], "unchanged_ids": [], "operation_count": 0,
                                            "batches": [], "status": "no_change"}
     changes = []
@@ -84,6 +91,10 @@ def _channels_engine52(session: MailboxSession, part: Part, edits: list[MidiEven
     fast = midi_fast.event_fields(session, part, [(i, ch - 1, None, None) for i, _, _, ch in changes], checkpoint)
     if fast is None:
         return None
+    result.update(affected(part,read))
+    for key in ("recording_note","undo_steps","result_unknown"):
+        if key in fast:
+            result[key]=fast[key]
     result["operation_count"] = fast["operation_count"]
     result["batches"] = fast["batches"]
     if fast["status"] != "applied":

@@ -31,7 +31,11 @@ class CreatePartResult(TypedDict):
     track_id: str
     name: str
     status: Literal["applied", "incomplete"]
-    outcome: Literal["retained", "not_submitted", "unknown", "applied_pending"]
+    outcome: Literal["retained", "not_submitted", "unknown", "applied_pending", "applied", "not_applied"]
+    recording_note: NotRequired[str]
+    undo_steps: NotRequired[int]
+    result_unknown: NotRequired[bool]
+    receipt_kept: NotRequired[bool]
     part_id: NotRequired[str]
     requested_start_project_tick: NotRequired[Tick]
     requested_end_project_tick: NotRequired[Tick]
@@ -159,19 +163,28 @@ def _wait_original_archive(session: MailboxSession, project: "Project", request_
 
 
 def _original_creation_matches(
-    reply: dict, preview: dict, request_id: int, track_ref: str, path: str, name: str,
+    reply: dict, preview: dict, request_id: int, track_ref: str, path: str, name: str, *, take: bool = False,
 ) -> bool:
     ref = reply.get("new_Part_ref")
+    if type(request_id) is not int or not 0 < request_id < 2**64:
+        return False
+    if take:
+        if (not _txn.take_applied(reply) or reply.get("take_history_group_verified") is not True
+                or reply.get("native_history_owned") is not False or reply.get("receipt_preserved") is not False
+                or reply.get("receipt_id") is not None or reply.get("take_request_id") != f"{request_id:016x}"):
+            return False
+    elif reply.get("receipt_id") != f"{request_id:016x}":
+        return False
     if (
-        not all(reply.get(flag) is True for flag in _CREATE_PROOF_FLAGS)
+        not all(reply.get(flag) is True for flag in _CREATE_PROOF_FLAGS
+                if not take or flag not in {"native_history_owned", "receipt_preserved"})
         or type(reply.get("new_Part_child_count")) is not int
         or reply["new_Part_child_count"] != 0
         or not isinstance(ref, str)
         or not _REF.fullmatch(ref)
-        or reply.get("receipt_id") != f"{request_id:016x}"
         or not all(key in preview and reply.get(key) == preview[key] for key in (
             "requested_start_seconds", "requested_end_seconds", "effective_start_seconds", "effective_end_seconds",
-            "parent_native_start", "parent_native_end", "parent_origin_native", "overlap_policy",
+            "parent_native_start", "parent_native_end", "parent_origin_native", "parent_time_base", "overlap_policy",
         ))
         or not isinstance(reply.get("current_tree"), list)
     ):
@@ -226,89 +239,48 @@ def _format_interval(lo_sec: float, hi_sec: float, lo_tick: int | None, hi_tick:
     return out
 
 
-def _overlap_conflicts(session: MailboxSession, project: "Project", track_id: str,
-                       start_sec: float, end_sec: float, *,
-                       exclude_part_id: str | None = None,
-                       overlap_refs: list[str] | None = None,
-                       grid: ScoreGrid | None = None,
-                       new_ticks: tuple[int | None, int | None] = (None, None)) -> list[dict]:
-    """Return structured conflicts for Parts on `track_id` strictly intersecting `(start_sec, end_sec)`."""
-    try:
-        from .arrangement import read_arrangement
-        items = read_arrangement(session, project, [track_id], 0, 128)["items"]
-    except (BridgeError, ValueError, KeyError, TypeError):
-        return []
-    if grid is None:
-        try:
-            from .host import project_reads
-            grid = ScoreGrid.from_native(project_reads(session, project, "inspect_time_grid")[0])
-        except (BridgeError, ValueError, KeyError, TypeError):
-            grid = None
-    ref_set = set(overlap_refs or ())
-    eps = 1e-6
-    conflicts: list[dict] = []
-    for item in items:
-        pid = item.get("id")
-        if exclude_part_id and pid == exclude_part_id:
+def _placement(project: "Project", frame: dict, seconds: list, ticks, grid: ScoreGrid | None) -> dict:
+    """A description of an existing native observation, never a second edit gate."""
+    refs = [r for r in frame.get("overlapping_Part_refs") or () if isinstance(r, str) and r]
+    if not refs:
+        return {}
+    known = set(refs)
+    details = []
+    def exact(x):
+        return int(x) if type(x) in (float, int) and isfinite(x) and x == int(x) else None
+    for row in frame.get("overlapping_Parts") or ():
+        if not isinstance(row, dict) or not isinstance(row.get("ref"), str) or row["ref"] not in known:
             continue
-        p_lo, p_hi = item.get("project_start_seconds"), item.get("project_end_seconds")
-        if type(p_lo) not in (int, float) or type(p_hi) not in (int, float):
+        a, b = row.get("start"), row.get("end")
+        if not all(type(x) in (float, int) and isfinite(x) for x in (a, b)):
             continue
-        lo, hi = max(float(start_sec), float(p_lo)), min(float(end_sec), float(p_hi))
-        if hi - lo <= eps:
+        left, right = max(a, seconds[0]), min(b, seconds[1])
+        if right <= left:
             continue
-        ref = str(pid).rsplit(".", 1)[-1] if isinstance(pid, str) else ""
-        if ref_set and ref not in ref_set:
-            continue
-        it_lo_tick = item.get("project_start_tick") if type(item.get("project_start_tick")) is int else None
-        it_hi_tick = item.get("project_end_tick") if type(item.get("project_end_tick")) is int else None
-        ov_lo_tick = max(new_ticks[0], it_lo_tick) if (type(new_ticks[0]) is int and it_lo_tick is not None) else None
-        ov_hi_tick = min(new_ticks[1], it_hi_tick) if (type(new_ticks[1]) is int and it_hi_tick is not None) else None
-        conflicts.append({
-            "id": pid,
-            "name": item.get("name"),
-            "part_range": _format_interval(float(p_lo), float(p_hi), it_lo_tick, it_hi_tick, grid),
-            "overlap_range": _format_interval(lo, hi, ov_lo_tick, ov_hi_tick, grid),
-        })
-    return conflicts
+        t0,t1 = exact(row.get("start_tick")),exact(row.get("end_tick"))
+        l = t0 if a >= seconds[0] else ticks[0]
+        r = t1 if b <= seconds[1] else ticks[1]
+        details.append({"id": f"{project.id}.{row['ref']}", "name": row.get("name"),
+                        "part_range": _format_interval(a, b, t0, t1, grid),
+                        "overlap_range": _format_interval(left, right, l, r, grid)})
+    # An older bridge can still supply identities. Do not read the whole
+    # arrangement again on a successful write or guess playback priority.
+    out = {"overlap": {"overlapping_Part_refs": refs, "count": len(refs)}}
+    if details:
+        out["overlaps"] = details
+    return out
 
 
-def overlap_hint(session: MailboxSession, project: "Project", track_id: str, seconds: list,
-                 grid: ScoreGrid | None = None) -> str:
-    """Name the existing Part(s) a refused new Part would overlap, and how to proceed. Read-only, best effort."""
-    advice = ("Choose a start/end that does not overlap an existing Part on this track, move or delete that Part "
-              "first, or pass allow_overlap=true to place the new Part on top of it.")
-    try:
-        from .arrangement import read_arrangement
-        items = read_arrangement(session, project, [track_id], 0, 64)["items"]
-    except (BridgeError, ValueError, KeyError, TypeError):
-        return "Nothing was created. " + advice
-    if grid is None:
-        try:
-            from .host import project_reads
-            grid = ScoreGrid.from_native(project_reads(session, project, "inspect_time_grid")[0])
-        except (BridgeError, ValueError, KeyError, TypeError):
-            grid = None
-    lo, hi = float(seconds[0]), float(seconds[1])
-    timed = [i for i in items if type(i.get("project_start_seconds")) in (int, float)
-             and type(i.get("project_end_seconds")) in (int, float)]
-    hits = [i for i in timed if min(hi, float(i["project_end_seconds"])) - max(lo, float(i["project_start_seconds"])) > 1e-6]
-
-    def where(i: dict) -> str:
-        if grid is not None and type(i.get("project_start_tick")) is int and type(i.get("project_end_tick")) is int:
-            try:
-                from ..musical_notation import format_tick_position
-                a, b = (format_tick_position(grid, i[k])["formatted"] for k in ("project_start_tick", "project_end_tick"))
-                return f"{a}-{b}"
-            except (ValueError, KeyError, TypeError):
-                pass
-        return f"{i['project_start_seconds']:.3f}s-{i['project_end_seconds']:.3f}s"
-
-    named = "; ".join(f"{i.get('name')!r} ({where(i)}, id {i.get('id')})" for i in hits[:4])
-    last = max(timed, key=lambda i: i["project_end_seconds"], default=None)
-    free = f" The last Part on this track ends at {where(last).split('-', 1)[1]}." if last else ""
-    head = f"Nothing was created. It overlaps existing Part {named}." if named else "Nothing was created."
-    return f"{head}{free} {advice}"
+def _placement_refusal(observed: dict, project: "Project", seconds: list, ticks, grid) -> str:
+    info = _placement(project, observed, seconds, ticks, grid)
+    hits = []
+    for item in info.get("overlaps", [])[:4]:
+        w = item["part_range"]
+        start = w.get("start", str(w["start_seconds"])+"s")
+        end = w.get("end", str(w["end_seconds"])+"s")
+        hits.append(f"{item['name'] or item['id']!r} ({start}–{end})")
+    names = " Existing: " + ", ".join(hits) + "." if hits else ""
+    return "Nothing was created. You requested allow_overlap=false." + names + " Omit it to allow overlapping Parts."
 
 
 def create_midi_part(session: MailboxSession, project: "Project", track_id: str | None, name: str,
@@ -332,15 +304,16 @@ def create_midi_part(session: MailboxSession, project: "Project", track_id: str 
     policy = "allow_overlap" if allow_overlap else "refuse_overlap"
     scope = f"expected_pid={project.pid}:expected_root={project.root}"
     prepared = perf_counter_ns()
-    try:
-        preview = checked(session, f"preview_create_midi_part:{scope}:track_path={path}:track_ref={track_ref}"
-                           f":start={seconds[0]:.17g}:end={seconds[1]:.17g}:name_utf8={name.encode('utf-8').hex()}"
-                           f":overlap_policy={policy}")
-    except BridgeError as exc:
-        if "overlaps_existing_Part" not in str(exc):
-            raise
-        raise BridgeError(f"{exc} {overlap_hint(session, project, track_id, seconds, grid)}", outcome=exc.outcome,
-                          request_id=exc.request_id) from exc
+    from .host import require_ok
+    command = (f"preview_create_midi_part:{scope}:track_path={path}:track_ref={track_ref}"
+               f":start={seconds[0]:.17g}:end={seconds[1]:.17g}:name_utf8={name.encode('utf-8').hex()}"
+               f":overlap_policy={policy}")
+    preview = session.call(command, writes=False)
+    if (not allow_overlap and preview.get("ok") is False and preview.get("read_only") is True
+            and preview.get("error") == "requested_interval_overlaps_existing_Part_under_refuse_overlap_policy"):
+        raise BridgeError(_placement_refusal(preview, project, seconds, ticks, grid),
+                          request_id=preview.get("id"))
+    require_ok(preview, command, writes=False)
     token = preview.get("plan_token")
     if (not _valid_token(token) or preview.get("read_only") is not True
             or preview.get("two_complete_snapshots_stable") is not True
@@ -390,7 +363,11 @@ def create_midi_part(session: MailboxSession, project: "Project", track_id: str 
             return result
         result["receipt_id"] = f"{request_id:016x}"
         reply = _wait_original_archive(session, project, request_id)
-        if not _original_creation_matches(reply, preview, request_id, track_ref, path, name):
+        # Only the original request can resolve a timeout. A take never leaves a receipt.
+        if _txn.take_reply(reply):
+            result.pop("receipt_id", None)
+        if not _original_creation_matches(reply, preview, request_id, track_ref, path, name,
+                                          take=_txn.take_reply(reply)):
             return result
         recovered = True
         result["recovered_from_archive"] = True
@@ -408,7 +385,16 @@ def create_midi_part(session: MailboxSession, project: "Project", track_id: str 
         return result
     ref, receipt = reply.get("new_Part_ref"), reply.get("receipt_id")
     actual = [reply.get(f"effective_{bound}_seconds") for bound in ("start", "end")]
-    if (not all(reply.get(flag) is True for flag in _CREATE_PROOF_FLAGS)
+    take = _txn.take_reply(reply) and reply.get("Submit_called") is True
+    if take:
+        # Verify the same independent content, endpoints and tree identity as for a late archive.
+        matches = (_original_creation_matches(reply, preview, reply.get("id"), track_ref, path, name, take=True)
+                   and all(type(v) in (float, int) and isfinite(v) for v in actual) and actual[0] < actual[1])
+        if _txn.settle_take(reply, result, submitted="Submit_called", matches=matches,
+                            defer_success=True) != "applied":
+            result["failure_phase"] = "create_result"
+            return result
+    elif (not all(reply.get(flag) is True for flag in _CREATE_PROOF_FLAGS)
             or reply.get("new_Part_child_count") != 0 or not isinstance(ref, str) or not _REF.fullmatch(ref)
             or not _valid_token(receipt) or not all(type(value) in (float, int) and isfinite(value) for value in actual)
             or actual[0] >= actual[1]):
@@ -423,60 +409,39 @@ def create_midi_part(session: MailboxSession, project: "Project", track_id: str 
         result["requested_start_project_tick"] = ticks[0]
     if ticks[1] is not None:
         result["requested_end_project_tick"] = ticks[1]
-    if recovered and not _inspect_retain_eligibility(session, project, receipt, ref):
-        result["failure_phase"] = "retain_eligibility"
-        result["error"] = "The archived creation is verified. Its original receipt is pending a qualified Retain."
-        return result
-    try:
-        retained = _txn.retain_now(session, pre,
-                                   f"control_created_midi_part:{scope}:receipt_id={receipt}:action=retain")
-    except BridgeError as exc:
-        result["failure_phase"] = "retain_exchange"
-        result["error"] = str(exc)
-        if exc.request_id is not None:
-            result["retain_request_id"] = str(exc.request_id)
-        return result
-    result["retain_request_id"] = str(retained.get("id") or result["request_id"])
-    if _txn.by_transaction(retained):
-        pass  # one receipt for the whole transaction: nothing per item to release
-    elif (retained.get("ok") is not True or retained.get("receipt_released") is not True
-            or retained.get("new_Part_ref") != ref or retained.get("history_command_called") is not False
-            or retained.get("project_content_changed") is not False
-            or (recovered and (
-                retained.get("receipt_id") != receipt
-                or retained.get("known_original_creation_effect_verified") is not True
-                or retained.get("metadata_only") is not True
-                or retained.get("mutation_submitted") is not False
-            ))):
-        result["failure_phase"] = "retain_result"
-        result["error"] = retained.get("error") or "Cubase has not confirmed release of the original creation."
-        return result
-    result.update(status="applied", outcome="retained")
-    # Only report overlap when native preview actually observed overlapping Part refs (never match config key
-    # `overlap_policy`, which previously triggered false overlap notes even on empty tracks and touching Parts).
-    overlap_refs = [str(r) for r in (preview.get("overlapping_Part_refs") or []) if isinstance(r, str) and r]
-    if overlap_refs:
-        conflicts = _overlap_conflicts(
-            session, project, track_id, float(actual[0]), float(actual[1]),
-            exclude_part_id=result["part_id"], overlap_refs=overlap_refs, grid=grid,
-            new_ticks=(ticks[0], ticks[1]),
-        )
-        if conflicts:
-            result["overlaps"] = conflicts  # type: ignore[typeddict-unknown-key]
-            result["overlap"] = {"overlapping_Part_refs": overlap_refs, "count": len(conflicts)}  # type: ignore[typeddict-unknown-key]
-            desc = "; ".join(
-                f"{c.get('name')!r} (id {c.get('id')}, overlap "
-                f"{c['overlap_range'].get('start', str(c['overlap_range']['start_seconds']) + 's')}-"
-                f"{c['overlap_range'].get('end', str(c['overlap_range']['end_seconds']) + 's')})"
-                for c in conflicts[:4]
-            )
-            result["note"] = (  # type: ignore[typeddict-unknown-key]
-                f"The new Part overlaps existing Part(s) on this track: {desc}. Where Parts overlap Cubase plays the top one."
-            )
-        else:
-            # Native preview flagged overlapping refs, e.g. arrangement read unavailable in mock tests.
-            result["overlap"] = {"overlapping_Part_refs": overlap_refs}  # type: ignore[typeddict-unknown-key]
-            result["note"] = (  # type: ignore[typeddict-unknown-key]
-                "The new Part overlaps an existing Part on this track; where Parts overlap Cubase plays the top one."
-            )
+    if take:
+        result.update(status="applied", outcome="applied", undo_steps=0,
+                      recording_note="Cubase read back the new empty Part during the take. No separate undo entry.")
+    else:
+        if recovered and not _inspect_retain_eligibility(session, project, receipt, ref):
+            result["failure_phase"] = "retain_eligibility"
+            result["error"] = "The archived creation is verified. Its original receipt is pending a qualified Retain."
+            return result
+        try:
+            retained = _txn.retain_now(session, pre,
+                                       f"control_created_midi_part:{scope}:receipt_id={receipt}:action=retain")
+        except BridgeError as exc:
+            result["failure_phase"] = "retain_exchange"
+            result["error"] = str(exc)
+            if exc.request_id is not None:
+                result["retain_request_id"] = str(exc.request_id)
+            return result
+        result["retain_request_id"] = str(retained.get("id") or result["request_id"])
+        if _txn.by_transaction(retained):
+            pass  # one receipt for the whole transaction: nothing per item to release
+        elif (retained.get("ok") is not True or retained.get("receipt_released") is not True
+                or retained.get("new_Part_ref") != ref or retained.get("history_command_called") is not False
+                or retained.get("project_content_changed") is not False
+                or (recovered and (
+                    retained.get("receipt_id") != receipt
+                    or retained.get("known_original_creation_effect_verified") is not True
+                    or retained.get("metadata_only") is not True
+                    or retained.get("mutation_submitted") is not False
+                ))):
+            result["failure_phase"] = "retain_result"
+            result["error"] = retained.get("error") or "Cubase has not confirmed release of the original creation."
+            return result
+        result.update(status="applied", outcome="retained")
+    observation = reply if "overlapping_Part_refs" in reply else preview
+    result.update(_placement(project, observation, actual, ticks, grid))
     return result

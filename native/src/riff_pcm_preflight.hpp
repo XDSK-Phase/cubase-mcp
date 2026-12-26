@@ -7,7 +7,7 @@ namespace neon_riff {
 struct Wave {
     uint32_t sample_rate{};
     uint64_t frames{}, data_offset{}, data_size{};
-    uint16_t channels{}, bits{}, block_align{};
+    uint16_t channels{}, bits{}, block_align{}, format{};
 };
 
 inline uint16_t u16(const unsigned char* b) {
@@ -20,9 +20,9 @@ inline uint32_t u32(const unsigned char* b) {
 // Read(offset, destination, length) must fill the full requested span or return false.
 // Read only, seeks past unknown chunks/media, and only commits metadata for a complete file.
 template<class Read>
-bool read_pcm(uint64_t file_size, Read read, Wave& result) {
+bool read_pcm(uint64_t file_size, Read read, Wave& result, bool wide = false) {
     result = {};
-    unsigned char riff[12], chunk[8], fmt[16];
+    unsigned char riff[12], chunk[8], fmt[40]{};
     if (file_size < 44 || !read(0, riff, sizeof riff) ||
          compat_pins::compare(riff, "RIFF", 4) ||  compat_pins::compare(riff + 8, "WAVE", 4) ||
         8ull + u32(riff + 4) != file_size)
@@ -40,13 +40,22 @@ bool read_pcm(uint64_t file_size, Read read, Wave& result) {
             if (!read(body + size, &padding, 1) || padding != 0) return false;
         }
         if (! compat_pins::compare(chunk, "fmt ", 4)) {
-            if (have_fmt || size != sizeof fmt || !read(body, fmt, sizeof fmt) || u16(fmt) != 1)
-                return false;
+            if (have_fmt || (size != 16 && !(wide && (size == 18 || size == 40))) ||
+                !read(body, fmt, size_t(size)) || (size == 18 && u16(fmt + 16))) return false;
+            parsed.format = u16(fmt);
             parsed.channels = u16(fmt + 2);
             parsed.sample_rate = u32(fmt + 4);
             parsed.block_align = u16(fmt + 12);
             parsed.bits = u16(fmt + 14);
-            if (!parsed.channels || !parsed.sample_rate || (parsed.bits != 16 && parsed.bits != 24) ||
+            if (size == 40) {
+                // Only PCM/IEEE extensible WAV with all valid bits. Do not guess from the low GUID word.
+                if (parsed.format != 0xfffe || u16(fmt + 16) != 22 || u16(fmt + 18) != parsed.bits ||
+                     compat_pins::compare(fmt + 26, "\0\0\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71", 14)) return false;
+                parsed.format = u16(fmt + 24);
+            }
+            const bool accepted = (parsed.format == 1 && (parsed.bits == 16 || parsed.bits == 24 || (wide && parsed.bits == 32))) ||
+                                  (wide && parsed.format == 3 && (parsed.bits == 32 || parsed.bits == 64));
+            if (!parsed.channels || !parsed.sample_rate || !accepted ||
                 uint32_t(parsed.channels) * (parsed.bits / 8) != parsed.block_align ||
                 uint64_t(parsed.sample_rate) * parsed.block_align != u32(fmt + 8))
                 return false;

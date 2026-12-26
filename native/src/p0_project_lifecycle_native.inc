@@ -170,6 +170,11 @@ static bool sameBinding(NativeProjectActivationRuntime& runtime, const Request& 
 using SaveDocument = bool (*)(void*, void*, void*);
 using SetFile = void (*)(void*, void*);
 using SetDirty = void (*)(void*);
+using NeedsSave = bool (*)(void*, bool);
+static bool documentModified(uintptr_t image, void* doc) {
+    // skip=false, as in canClose. A mixer change can leave FDocument+0x28 clear.
+    return ((NeedsSave)(image + prof::arrangementNeedsSave))(doc, false);
+}
 
 static bool preamble(FILE* f, Action action, const char* arg, Request& req, NativeProjectActivationRuntime& runtime,
                      uintptr_t& app) {
@@ -183,6 +188,27 @@ static bool preamble(FILE* f, Action action, const char* arg, Request& req, Nati
     app = application(runtime.image);
     if (!app) { controlError(f, "native_application_singleton_type_mismatch"); return false; }
     return true;
+}
+
+// Explicit request only. Same predicate Cubase consults on close, including
+// devices which do not dirty the arrangement. No saving or window commands.
+static void inspectModified(FILE* f, const char* arg) {
+    Request req; NativeProjectActivationRuntime runtime; uintptr_t app = 0;
+    if (!preamble(f, Action::Save, arg, req, runtime, app)) return;
+    Bound src;
+    if (!project_path_native::readActive(runtime, req.root, src.snap) ||
+        !project_path_native::readDocument(runtime.image, src.snap.activeObject, src.doc)) {
+        controlError(f,"active_project_identity_or_document_changed"); return;
+    }
+    uintptr_t vt=0;
+    if (!project_path_native::pointerAt(src.doc.arrangement,0,vt) || vt!=runtime.image+prof::arrangementVtable) {
+        controlError(f,"arrangement_type_mismatch"); return;
+    }
+    const bool modified = documentModified(runtime.image, (void*)src.doc.arrangement);
+    project_path_native::Observation now;
+    if (!sameBinding(runtime,req,src,now)) {controlError(f,"active_document_changed_during_inspection");return;}
+    fprintf(f,"\"ok\":true,\"read_only\":true,\"project_root\":\"%llx\",\"modified\":%s,"
+              "\"modified_source\":\"cubase_close_predicate\"}",(unsigned long long)req.root,modified?"true":"false");
 }
 
 static void saveProject(FILE* f, const char* arg) {
@@ -252,29 +278,39 @@ static void saveCopy(FILE* f, const char* arg) {
 
     auto* doc = (void*)src.doc.arrangement;
     auto* old = (BridgeUnknown*)src.doc.file;
-    old->addRef();  // as the Back up worker does before rebinding
-    ((SetFile)(runtime.image + prof::arrangementSetFile))(doc, destination.file.get());
-    uintptr_t bound = 0;
-    const bool rebound = project_path_native::pointerAt(src.doc.arrangement, prof::arrangementFileOffset, bound) &&
-                         bound == (uintptr_t)destination.file.get();
-    bool native = false;
-    if (rebound) native = ((SaveDocument)(runtime.image + prof::saveDocument))((void*)app, doc, nullptr);
-    // Restore unconditionally (keep-current-project semantics), then drop the extra reference.
-    ((SetFile)(runtime.image + prof::arrangementSetFile))(doc, old);
+    bool modifiedBefore = false;
+    try { modifiedBefore = documentModified(runtime.image, doc); }
+    catch (...) { controlError(f, "source_modified_state_unavailable_before_rebind"); return; }
+    bool rebound = false, native = false, writerThrew = false, restoreThrew = false;
+    old->addRef();
+    try {
+        ((SetFile)(runtime.image + prof::arrangementSetFile))(doc, destination.file.get());
+        uintptr_t bound = 0;
+        rebound = project_path_native::pointerAt(src.doc.arrangement, prof::arrangementFileOffset, bound) &&
+                  bound == (uintptr_t)destination.file.get();
+        if (rebound) native = ((SaveDocument)(runtime.image + prof::saveDocument))((void*)app, doc, nullptr);
+    } catch (...) { writerThrew = true; }
+    // Restore on success, failure and a C++ exception. Never resubmit a write.
+    try { ((SetFile)(runtime.image + prof::arrangementSetFile))(doc, old); }
+    catch (...) { restoreThrew = true; }
     old->release();
     destination.file.reset();
 
     project_path_native::Observation now;
-    const bool restored = sameBinding(runtime, req, src, now);
-    unsigned char dirtyAfterSave = 0xff, dirtyFinal = 0xff;
-    readByte(src.doc.arrangement + prof::arrangementDirtyOffset, dirtyAfterSave);
+    const bool restored = !restoreThrew && sameBinding(runtime, req, src, now);
+    unsigned char dirtyFinal = 0xff;
     bool dirtyReasserted = false;
-    if (src.dirty && dirtyAfterSave == 0) {
-        ((SetDirty)(runtime.image + prof::documentSetDirty))(doc);
-        dirtyReasserted = true;
+    // Only the original active document may have its flag changed. No writes
+    // to individual device nodes and no clearing of new changes.
+    if (restored) {
+        if (modifiedBefore) {
+            ((SetDirty)(runtime.image + prof::documentSetDirty))(doc);
+            dirtyReasserted = true;
+        }
+        try { dirtyFinal = documentModified(runtime.image, doc) ? 1 : 0; }
+        catch (...) { dirtyFinal = 0xff; }
     }
-    readByte(src.doc.arrangement + prof::arrangementDirtyOffset, dirtyFinal);
-    const bool dirtyPreserved = dirtyFinal != 0xff && (dirtyFinal != 0) == (src.dirty != 0);
+    const bool dirtyPreserved = dirtyFinal != 0xff && (!modifiedBefore || dirtyFinal != 0);
 
     const FileFacts sourceAfter = facts(src.doc.path);
     const FileFacts copy = facts(target);
@@ -283,9 +319,10 @@ static void saveCopy(FILE* f, const char* arg) {
     const bool ok = rebound && native && restored && dirtyPreserved && sourceUnchanged && copy.exists && copy.cpr;
     fprintf(f, "\"ok\":%s,\"error\":", ok ? "true" : "false");
     jsonNullable(f, ok ? nullptr
+                     : !restored ? "source_binding_not_restored"
+                     : writerThrew ? "copy_write_exception_no_replay"
                      : !rebound ? "temporary_rebind_not_observed"
                      : !native ? "native_save_returned_false"
-                     : !restored ? "source_binding_not_restored"
                      : !dirtyPreserved ? "source_dirty_state_not_preserved"
                      : !sourceUnchanged ? "source_cpr_changed"
                                         : "copy_missing_or_not_cpr_container");
@@ -300,8 +337,10 @@ static void saveCopy(FILE* f, const char* arg) {
     fprintf(f, ",\"temporary_rebind_observed\":%s,\"source_binding_restored\":%s,\"source_cpr_unchanged\":%s,"
                "\"dirty_before\":%s,\"dirty_after_save\":",
             rebound ? "true" : "false", restored ? "true" : "false", sourceUnchanged ? "true" : "false",
-            src.dirty ? "true" : "false");
-    fputs(dirtyAfterSave == 0xff ? "null" : dirtyAfterSave ? "true" : "false", f);
+            modifiedBefore ? "true" : "false");
+    // An intermediate device predicate would require an extra project walk.
+    fputs("null,\"modified_before_source\":\"cubase_close_predicate\",\"modified_after\":", f);
+    fputs(dirtyFinal == 0xff ? "null" : dirtyFinal ? "true" : "false", f);
     fprintf(f, ",\"dirty_reasserted\":%s,\"dirty_preserved\":%s,\"partial_target_left\":%s,"
                "\"reopen_verified\":false,\"overwrite\":\"refuse\",\"dialog_path_used\":false}",
             dirtyReasserted ? "true" : "false", dirtyPreserved ? "true" : "false",

@@ -339,6 +339,7 @@ def restore(studio, token: str, preview: bool, checkpoint, active_project):
         if ticket.busy:
             return _blocked("restore_in_progress")
         ticket.busy = True
+    initial_read = True
     try:
         try:
             with studio.mailbox.session() as session:
@@ -348,8 +349,17 @@ def restore(studio, token: str, preview: bool, checkpoint, active_project):
                     return _blocked("active_project_changed", preserved=[c.describe() for c in ticket.claims],
                                     restore_token_consumed=not preview)
                 frame = w._frame(session, project)
+                initial_read = False
                 return _return_owned(studio, session, project, ticket, frame, preview, checkpoint, out)
         except (BridgeError, MemoryError) as exc:
+            if initial_read:
+                # A timeout on a census cannot have submitted our inverse edit.
+                consume = False
+                return _blocked("restore_frame_unavailable", preview=preview,
+                                detail="insufficient_memory" if _memory_error(exc) else str(exc),
+                                outcome="not_submitted", failed_outcome="not_submitted",
+                                restore_token_consumed=False, restore_token=token,
+                                hint="No restore was sent. Use the same token in this session when the mixer is available.")
             if _memory_error(exc):
                 if not out["restore_token_consumed"] and getattr(exc, "outcome", "not_submitted") == "not_submitted":
                     # No restore writer was entered. Keep all observed conflicts and require a fresh plan.

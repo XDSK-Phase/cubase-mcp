@@ -237,8 +237,8 @@ static void run(FILE* output, void* channels, unsigned long long id, const char*
              requestedAlready ? nullptr : "original_Insert_power_observed_receipt_released");
         return;
     }
-    if (foreground != GetForegroundWindow() || !eligibleWrite(resolution ? receipt : 0)) {
-        refuse("Insert_power_transport_or_foreground_changed_before_setter", &confirmed);
+    if (!eligibleWrite(resolution ? receipt : 0)) {
+        refuse("Insert_power_transport_or_pending_changed_before_setter", &confirmed);
         return;
     }
 
@@ -274,7 +274,6 @@ static void run(FILE* output, void* channels, unsigned long long id, const char*
     if (release) cleanup();
     const char* failure = !durable ? "Insert_power_after_journal_failed" :
                           !stable || (!verified && !original) ? "Insert_power_result_unverified" :
-                          !sameForeground ? "foreground_window_changed_during_Insert_power" :
                           !verified ? "Insert_power_unchanged" : nullptr;
     emit(output, request, !failure, true, verified, release, !durable || !stable || (!verified && !original),
          stable ? &after : nullptr, failure, foreground || foregroundAfter ? jsonBool(sameForeground) : "null");

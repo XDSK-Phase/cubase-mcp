@@ -89,6 +89,8 @@ class MixerEditResult(TypedDict):
     request_id: NotRequired[str | None]
     observed_value: NotRequired[MixerValue | None]
     failed_edit: NotRequired[dict]
+    solo_guard: NotRequired[dict]
+    automatic_retry_allowed: NotRequired[bool]
     not_attempted: NotRequired[list[MixerField]]
     unexpected_changes: NotRequired[list[dict]]
     collaboration: NotRequired[dict]
@@ -197,7 +199,9 @@ def _prepare(frame: _Frame, edit: MixerEdit, project: "Project") -> str | None:
         if (frame.raw.get("native_solo_frame_complete") is not True or not isinstance(token, str)
                 or not re.fullmatch(r"[0-9a-f]{1,16}", token) or not int(token, 16)):
             raise BridgeError("Cubase could not verify the current Solo and linked-channel switches.")
-        policy = "allow_native_linked_mute_changes" if edit.linked_effects == "mute" else "allow_native_linked_solo_and_mute_changes"
+        # The old mute-only spelling always failed on a real transition.
+        # Keep the input as a native Solo alias and return every actual link.
+        policy = "allow_native_linked_solo_and_mute_changes"
         return (f"set_mixer_solo_transition:{target}:expected_frame={token}:expected_raw={raw!r}:"
                 f"value={float(edit.value)!r}:effect_policy={policy}")
     field = "pan" if edit.field == "pan_normalized" else "mute"
@@ -294,7 +298,7 @@ def _linked(edit: MixerEdit, project: "Project", reply: dict, before: _Frame, af
                 return None
             field = effect.get("field")
             target = (f"{project.id}.{effect.get('track_id')}", field)
-            if field not in ("mute", "solo") or (field == "solo" and edit.linked_effects != "mute_and_solo") or target in expected:
+            if field not in ("mute", "solo") or target in expected:
                 return None
             cells = [effect.get(key) for key in ("before", "after")]
             if not all(isinstance(c, dict) and c.get("available") is True and c.get("field") == field
@@ -332,7 +336,8 @@ def _unexpected_changes(edited: set[tuple[str, str]], before: _Frame, after: _Fr
     return observed
 
 
-def _outside(result: MixerEditResult, before: _Frame, after: _Frame, edited: set[tuple[str, str]]) -> bool:
+def _outside(result: MixerEditResult, before: _Frame, after: _Frame, edited: set[tuple[str, str]], *,
+             confirmed: bool = False) -> bool:
     """A concurrent change is not a failed target. Retain every independently verified write."""
     unexpected = _unexpected_changes(edited, before, after)
     if unexpected is None:
@@ -344,14 +349,46 @@ def _outside(result: MixerEditResult, before: _Frame, after: _Frame, edited: set
             for (cid, field), (old, new) in unexpected.items()]
     else:
         return False
+    result["collaboration"] = {"pause": True, "reasons": ["mixer_context_changed"]}
+    # An independent read has already confirmed every requested change.
+    # A different cell moving is relevant to subsequent exports, not evidence
+    # of an unknown write. A disappearance or a change in any requested
+    # no-op cell is a different case. Solo has its own native linked set.
+    if (confirmed and unexpected is not None and edited
+            and not any((f["channel_id"], f["field"]) in unexpected for f in result["unchanged"])
+            and all(before.channels[cid].get("role") == after.channels[cid].get("role") for cid, _ in edited)):
+        result["status"] = "applied"
+        return True
     result.update(status="incomplete", failed_outcome="unknown",
-                  error="The mixer changed outside the effects Cubase could verify.",
-                  collaboration={"pause": True, "reasons": ["mixer_context_changed"]})
+                  error="The mixer changed outside the effects Cubase could verify.")
     return True
+
+
+def _solo_preflight(before: _Frame, reply: dict) -> dict | None:
+    """Only compare witnesses from this exact read and refusal. A mismatch never authorizes a retry."""
+    detail = reply.get("solo_guard")
+    if (not isinstance(detail, dict) or reply.get("mutation_submitted") is not False
+            or reply.get("setter_calls") != 0):
+        return None
+    out = {"failed": detail.get("failed"), "setter_calls": 0,
+           "inspect_complete": before.raw.get("native_solo_frame_complete"),
+           "inspect_frame": before.raw.get("native_solo_frame_token"),
+           "expected_frame": detail.get("expected_frame"), "observed_frame": detail.get("observed_frame"),
+           "first_complete": detail.get("first_complete"), "second_complete": detail.get("second_complete")}
+    prior, first, second = (before.raw.get("native_solo_probe"), detail.get("first"), detail.get("second"))
+    for key, old, new in (("inspect_to_preflight", prior, first), ("within_preflight", first, second)):
+        if isinstance(old,dict) and isinstance(new,dict):
+            out[key] = [k for k in ("count","channels","names","parameter_bindings","availability","switches","display")
+                        if k in old and k in new and old[k] != new[k]]
+    out["channel_counts"] = [frame.get("count") for frame in (prior,first,second) if isinstance(frame, dict)]
+    return out
 
 
 def _sent_refused(reply: dict, project: "Project") -> str | None:
     reason = str(reply.get("error", ""))
+    if reason.startswith("mixer_Solo_") and (reply.get("setter_calls") not in (None, 0)
+            or txn.outcome_unknown(reply) or reply.get("result_unknown") or reply.get("executed") is True):
+        return None
     if reason in _VOLUME_NOT_SENT:
         return reason if _volume_not_sent(reply, project) else None
     owner_matches = reply.get("pid") == project.pid and reply.get("thread") == project.thread
@@ -374,7 +411,7 @@ def _edit_mixer_batched(session: MailboxSession, project: "Project", edits: list
     """Several volume/pan/mute edits: send them one by one (each a native compare-and-set that verifies its own
     parameter), then confirm ALL of them with ONE independent complete mixer read instead of one read per edit.
     The check is as strict as the per-edit path: every edited cell must read back as requested with the reply's
-    before/after raw values, and no other cell of any channel may change (Read-on automated cells excepted)."""
+    before/after raw values. Report unrelated changes separately from confirmed writes."""
     sent: list[tuple[int, MixerEdit, dict, MixerValue]] = []
     stop: tuple[int, BridgeError, object] | None = None
     # Pass 3: with transactions every write (each after the previous one: a refusal stops the rest, as one by one)
@@ -437,7 +474,8 @@ def _edit_mixer_batched(session: MailboxSession, project: "Project", edits: list
             failure = (index, edit, BridgeError("The independent mixer read did not confirm the requested change.",
                                                 outcome="restored" if restored else "unknown"), reply["id"], target)
     if sent or stop:
-        _outside(result, before, after, {(e.channel_id, e.field) for _, e, _, _ in sent})
+        _outside(result, before, after, {(e.channel_id, e.field) for _, e, _, _ in sent},
+                 confirmed=failure is None and stop is None and len(result["changed"]) == len(sent))
     if failure is None and stop is not None:
         index, exc, request_id = stop
         stopped = edits[index]
@@ -483,6 +521,10 @@ def edit_mixer(session: MailboxSession, project: "Project", edits: list[MixerEdi
             reason = str(reply.get("error", ""))
             owner_matches = reply.get("pid") == project.pid and reply.get("thread") == project.thread
             if _sent_refused(reply, project) is not None:
+                if edit.field == "solo" and reason == "mixer_Solo_full_frame_expected_or_context_changed_no_setter":
+                    result["automatic_retry_allowed"] = False
+                    if (guard := _solo_preflight(before, reply)) is not None:
+                        result["solo_guard"] = guard
                 if reason in _VOLUME_NOT_SENT:
                     result["automatic_retry_allowed"] = False
                 raise BridgeError(f"Cubase refused the mixer change before setting the control: {reason}.")
@@ -503,13 +545,16 @@ def edit_mixer(session: MailboxSession, project: "Project", edits: list[MixerEdi
                                   outcome="restored" if restored else "unknown")
             links = _linked(edit, project, reply, before, after)
             if links is None:
-                if _outside(result, before, after, {(edit.channel_id, edit.field)}) and edit.field != "solo":
+                if _outside(result, before, after, {(edit.channel_id, edit.field)},
+                            confirmed=edit.field != "solo" and index + 1 == len(edits)) and edit.field != "solo":
                     result["changed"].append(AppliedMixerEdit(
                         channel_id=edit.channel_id, field=edit.field, before=value, after=target,
                         request_id=str(request_id), linked_changes=[],
                         **({"requested_db": edit.value} if edit.field == "volume_db" and target != edit.value else {})))
                     result.pop("observed_value")
-                    result["not_attempted"] = [MixerField(channel_id=e.channel_id, field=e.field) for e in edits[index + 1:]]
+                    if index + 1 < len(edits):
+                        result["not_attempted"] = [MixerField(channel_id=e.channel_id, field=e.field)
+                                                   for e in edits[index + 1:]]
                     return result
                 raise BridgeError("The mixer changed outside the effects Cubase could verify.", outcome="unknown")
             result["changed"].append(AppliedMixerEdit(channel_id=edit.channel_id, field=edit.field, before=value,

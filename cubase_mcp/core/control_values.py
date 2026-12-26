@@ -121,8 +121,6 @@ def edit_control_values(session: MailboxSession, part: Part, edits: list[Control
         point = current.get(edit.id)
         if point is None or point.value != edit.expected_value:
             raise BridgeError(f"MIDI control point {edit.id} no longer matches its expected value. Read the part again.")
-        if not supports_fixed_cc(point.controller):
-            raise BridgeError(f"Controller {point.controller} is outside the supported numeric CC range.")
         if edit.value == point.value:
             unchanged.append(edit.id)
         else:
@@ -132,6 +130,11 @@ def edit_control_values(session: MailboxSession, part: Part, edits: list[Control
     if groups and (fast := midi_fast.control_values(
             session, part, [(i, v) for v, ids in groups.items() for i in ids], checkpoint)) is not None:
         return {**fast, "unchanged_ids": unchanged}  # type: ignore[return-value]
+    # Only the legacy fixed-value processor has this controller restriction.
+    for ids in groups.values():
+        for event_id in ids:
+            if not supports_fixed_cc(current[event_id].controller):
+                raise BridgeError(f"Controller {current[event_id].controller} is outside the supported numeric CC range.")
     changed: dict[str, ChangedControl] = {}
     result: EditControlsResult = {
         "part_id": part.id, "changed": [], "unchanged_ids": unchanged, "operation_count": 0, "batches": [],

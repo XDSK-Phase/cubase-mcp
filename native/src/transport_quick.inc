@@ -1,3 +1,16 @@
+// Capture the time and loop at a successful Play on this same dispatcher.
+// Only a later Stop from the same batch uses this optional observation.
+// No new exchange, project walk, persistent session or input monitoring.
+static void emitRunningTransport(FILE* f, p0_transport::Scope& scope) {
+    p0_transport::NativeState run;
+    if (!p0_transport::readState(scope.runtime.image, run) || !run.values.playing ||
+        run.values.recording || !scope.current()) return;
+    const auto tick = GetTickCount64();
+    fprintf(f, "\"transport_tick_ms\":%llu,\"playback_anchor\":", static_cast<unsigned long long>(tick));
+    p0_transport::emitSnapshot(f, &run.values);
+    fputc(',', f);
+}
+
 // D97, read-only. Same transport API as transport_status, with the project
 // pinned and verified throughout. No command dispatch, waiting or message pump.
 // Wire: inspect_transport_playback:play|stop:expected_pid=...:expected_root=...
@@ -27,6 +40,7 @@ static void inspectTransportPlayback(FILE* f, const char* wire) {
     const bool settled = play ? state.playing : (!state.playing && !state.recording);
     // While pending there is no musical position to annotate yet. A terminal
     // snapshot carries the whole ordinary grid, including its own error if any.
+    if (settled && play) emitRunningTransport(f, scope);
     if (settled) {
         fputs("\"time_grid\":{", f);
         inspectTimeGrid(f, nullptr);  // closes the nested object
@@ -62,6 +76,8 @@ static void setTransportPlayback(FILE* f, const char* wire) {
     const bool locators = name == "locators_if_stopped";
     const bool resume = name == "play_after_move";
     const bool pause = op == "stop_for_move";
+    const bool metered = name == "stop_after_sample";
+    p0_transport::MeterAnchor anchor;
     double stoppedAt = 0;
     if (position || locators || resume) {
         if (split == std::string_view::npos || !p0_transport::seconds(op.substr(split + 1), stoppedAt)) {
@@ -72,6 +88,12 @@ static void setTransportPlayback(FILE* f, const char* wire) {
         if (!resume) {
             p0_transport::run(f, tail.data(), position ? p0_transport::Action::Position :
                                                        p0_transport::Action::Locators, &stoppedAt);
+            return;
+        }
+    } else if (metered) {
+        if (split == std::string_view::npos || !anchor.parse(op.substr(split + 1))) {
+            fputs("\"submitted\":false,", f);
+            controlError(f, "invalid_transport_position_guard");
             return;
         }
     } else if (!pause && op != "play" && op != "stop") {
@@ -97,7 +119,13 @@ static void setTransportPlayback(FILE* f, const char* wire) {
     auto reached = [play](const NativeTransportState& s) {
         return play ? s.playing : (!s.playing && !s.recording);
     };
-    auto permitted = [pause, resume, stoppedAt](const NativeTransportState& s) {
+    auto permitted = [&](const NativeTransportState& s) {
+        if (metered) {
+            if (!s.playing || s.recording) return false;
+            p0_transport::NativeState observed;
+            return p0_transport::readState(scope.runtime.image, observed) &&
+                   anchor.agrees(observed.values, GetTickCount64()) && scope.current();
+        }
         if (resume) return !s.playing && !s.recording && s.position == stoppedAt;
         if (pause) return s.playing && !s.recording;
         return true;
@@ -154,6 +182,7 @@ static void setTransportPlayback(FILE* f, const char* wire) {
         controlError(f, "transport_precondition_changed");
         return;
     }
+    if (completed && play) emitRunningTransport(f, scope);
     if (completed) {
         fputs("\"time_grid\":{", f);
         inspectTimeGrid(f, nullptr);

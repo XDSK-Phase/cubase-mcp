@@ -21,6 +21,7 @@ struct Row {
     NativePluginUID cid{};
     p0_insert_power_profile::DeviceBinding power;
     bool anchored=false,bypass=false,effectiveOn=false,slotOn=false;
+    bool controlsComplete=false;
     std::vector<ParameterValue> parameters;
 };
 struct Snapshot {
@@ -70,14 +71,11 @@ static bool eligible(unsigned long long recovering=0) {
         if(!recovering || p.receiptIds[i]!=recovering || strcmp(p.names[i],kind))return false;
     return true;
 }
-static bool captureParameters(void* mixerNode, Row& out) {
-    auto child=slot<BridgeUnknown*(*)(void*,int32_t)>(mixerNode,11)(mixerNode,0);
-    Result query=-1,actual=-1;
-    const char* source=nullptr;
-    out.controller.reset(child?acquiredPluginController(child,&query,&actual,&source):nullptr);
-    if(!out.controller)return false;
-    out.controllerIdentity.reset(pluginStandardIdentity(out.controller.get()));
-    if(!out.controllerIdentity)return false;
+// Inspect and reconcile need the order. A move and its retain check device
+// identity and power. Only an explicit inverse requires a full writable
+// baseline: never let an unrelated meter or an automated knob veto a move.
+enum class RackRead { Order, Instances, Writable };
+static bool captureWritable(Row& out) {
     void* ctl=out.controller.get();
     const auto count=slot<int32_t(*)(void*)>(ctl,8)(ctl);
     if(count<0 || count>65536)return false;
@@ -85,6 +83,9 @@ static bool captureParameters(void* mixerNode, Row& out) {
     for(int i=0;i<count;++i) {
         ControllerParameterInfo p{};
         if(slot<Result(*)(void*,int,ControllerParameterInfo*)>(ctl,9)(ctl,i,&p)!=OK)return false;
+        // A VST3 read-only meter can decay across two observations even when
+        // playback has stopped. It cannot be restored by an inverse slot move.
+        if((p.flags & 2)!=0)continue;
         const auto value=slot<double(*)(void*,uint32_t)>(ctl,14)(ctl,p.id);
         if(!std::isfinite(value) || value<0.0 || value>1.0)return false;
         out.parameters.push_back({p.id,value});
@@ -94,7 +95,30 @@ static bool captureParameters(void* mixerNode, Row& out) {
         [](const auto& a,const auto& b){return a.id==b.id;})==out.parameters.end() &&
         slot<int32_t(*)(void*)>(ctl,8)(ctl)==count;
 }
-static bool capture(void* channels,const Request& req,Snapshot& s,const char*& error) {
+static bool captureController(void* mixerNode, Row& out, RackRead depth) {
+    // Controller calls can re-enter the host. Do not borrow memory-region
+    // metadata from either side of a foreign call.
+    struct OutsideReadStretch {
+        bool prior = nativeRegionCache.suspended;
+        OutsideReadStretch() { suspendNativeRegionCache(); }
+        ~OutsideReadStretch() { clearNativeRegionCache(); nativeRegionCache.suspended = prior; }
+    } outside;
+    auto child=slot<BridgeUnknown*(*)(void*,int32_t)>(mixerNode,11)(mixerNode,0);
+    Result query=-1,actual=-1;
+    const char* source=nullptr;
+    out.controller.reset(child?acquiredPluginController(child,&query,&actual,&source):nullptr);
+    if(!out.controller)return false;
+    out.controllerIdentity.reset(pluginStandardIdentity(out.controller.get()));
+    if(!out.controllerIdentity)return false;
+    if(depth==RackRead::Writable)out.controlsComplete=captureWritable(out);
+    return true;
+}
+static bool capture(void* channels,const Request& req,Snapshot& s,const char*& error,RackRead depth=RackRead::Writable) {
+    // One host-only, non-pumping observation. Reuse the same short-lived
+    // memory-region checks as instrument loading. Always read the actual
+    // identities, code pins, state and final owner from Cubase.
+    // Every subsequent capture starts fresh, in particular across a move.
+    NativeRegionCacheScope regions;
     error="insert_move_requires_exact_active_mixer_owner";
     if(!active(channels,req))return false;
     s.project.reset(pluginCurrentProjectIdentity());
@@ -158,8 +182,8 @@ static bool capture(void* channels,const Request& req,Snapshot& s,const char*& e
         s.instances[i]=uintptr_t(row.instance.get());
         if(!s.instances[i])return false;
         for(int j=0;j<i;++j)if(s.instances[j]==s.instances[i] || s.devices[j]==row.device)return false;
-        error="insert_move_plugin_parameter_census_unavailable";
-        if(!captureParameters(row.mixerNode,row))return false;
+        error="insert_move_controller_identity_unavailable";
+        if(depth!=RackRead::Order && !captureController(row.mixerNode,row,depth))return false;
     }
     error="insert_move_mixer_owner_changed_during_readback";
     if(!active(channels,req,&s))return false;
@@ -177,7 +201,8 @@ static bool capture(void* channels,const Request& req,Snapshot& s,const char*& e
     }
     error=nullptr;return true;
 }
-static bool sameRows(const Snapshot& baseline,const Snapshot& actual,const Frame& projected) {
+static bool sameRows(const Snapshot& baseline,const Snapshot& actual,const Frame& projected,
+                     RackRead depth=RackRead::Writable) {
     if (baseline.folder!=actual.folder || baseline.image!=actual.image || baseline.project!=actual.project ||
         baseline.channel!=actual.channel || baseline.channelIdentity!=actual.channelIdentity ||
         actual.devices!=projected) return false;
@@ -192,7 +217,8 @@ static bool sameRows(const Snapshot& baseline,const Snapshot& actual,const Frame
         if(from.instance!=at.instance || from.controllerIdentity!=at.controllerIdentity ||
            !pluginUIDEqual(from.cid,at.cid) || from.bypass!=at.bypass || from.effectiveOn!=at.effectiveOn ||
            from.slotOn!=at.slotOn || !from.power.sameObjects(at.power) || !from.power.sameValues(at.power) ||
-           from.parameters!=at.parameters)return false;
+           (depth==RackRead::Writable && (!from.controlsComplete || !at.controlsComplete ||
+                                          from.parameters!=at.parameters)))return false;
     }
     return true;
 }
@@ -230,6 +256,7 @@ static bool journal(const Request& r, unsigned long long id,unsigned long long r
 }
 struct Reply {
     bool ok=false,submitted=false,verified=false,released=false,unknown=false,historyAppended=false;
+    bool inverseBaselineComplete=false;
     unsigned long long receipt=0;
     unsigned planned=0,submittedSteps=0,verifiedSteps=0;
     const char* disposition=nullptr;
@@ -243,14 +270,18 @@ static void emit(FILE* f,const Request& r,Action action,const Reply& out) {
               "\"planned_compensation_steps\":%u,\"submitted_compensation_steps\":%u,\"verified_compensation_steps\":%u,",
             tf(out.ok),tf(!out.submitted),r.from,r.to,tf(out.submitted),tf(out.verified),tf(out.released),
             tf(out.unknown),out.receipt,tf(out.historyAppended),out.planned,out.submittedSteps,out.verifiedSteps);
+    if(out.verified && (action==Action::Reorder || action==Action::Empty || action==Action::Retain))
+        fputs("\"verification_scope\":\"rack_order_and_instance_state\",",f);
     fputs("\"recovery_kind\":",f);jsonString(f,action==Action::Undo?"compensating_inverse_moves":nullptr);
     fputs(",\"disposition\":",f);jsonString(f,out.disposition);
     fputs(",\"error\":",f);jsonString(f,out.error);
     fputs(",\"after_instances\":",f);emitFrame(f,out.after?&out.after->instances:nullptr);
     fputs(",\"after_device_ptrs\":",f);emitFrame(f,out.after?&out.after->devices:nullptr);
     if(out.receipt && !out.released) {
+        fprintf(f,",\"inverse_baseline_complete\":%s",tf(out.inverseBaselineComplete));
         const char* steps[]={"retain","undo","reconcile"};
         for(const auto* op:steps) {
+            if(!out.inverseBaselineComplete && !strcmp(op,"undo"))continue;
             fprintf(f,",\"%s_operation\":\"%s_insert_slot_move:",op,op);
             prefix(f,r);fprintf(f,":receipt=%llu\"",out.receipt);
         }
@@ -278,6 +309,16 @@ static void run(FILE* f,void* channels,unsigned long long id,const char* body,Ac
     if(!hwnd || GetWindowThreadProcessId(hwnd,nullptr)!=GetCurrentThreadId()) {
         refuse("qualified_insert_move_owner_thread_required");return;
     }
+    if(action==Action::Inspect) {
+        Snapshot rack;
+        const char* error=nullptr;
+        if(!capture(channels,req,rack,error,RackRead::Order)){refuse(error);return;}
+        fputs("\"ok\":true,\"read_only\":true,\"complete\":true,\"instances\":",f);
+        emitFrame(f,&rack.instances);
+        fputs(",\"anchored\":[",f);
+        for(size_t i=0;i<rack.rows.size();++i)fprintf(f,"%s%s",i?",":"",tf(rack.rows[i].anchored));
+        fputs("]}",f);return;
+    }
     const bool settle=resolution(action);
     if(settle && (!owned() || owned()->inFlight || owned()->id!=req.receipt || !sameScope(owned()->request,req))) {
         refuse("exact_pending_insert_move_scope_and_receipt_required");return;
@@ -285,10 +326,24 @@ static void run(FILE* f,void* channels,unsigned long long id,const char* body,Ac
     if((!settle && owned()) || (!settle && !eligible()) || (action==Action::Undo && !eligible(req.receipt))) {
         refuse("finish_pending_mixer_edits_before_insert_move");return;
     }
-    if(settle)out.receipt=req.receipt;
+    const auto baselineComplete=[](const Snapshot& rack){
+        return std::all_of(rack.rows.begin(),rack.rows.end(),
+            [](const Row& row){return !row.device || row.controlsComplete;});
+    };
+    if(settle) {
+        out.receipt=req.receipt;
+        out.inverseBaselineComplete=baselineComplete(owned()->before);
+        if(action==Action::Undo && !out.inverseBaselineComplete) {
+            refuse("insert_move_inverse_writable_baseline_unavailable");return;
+        }
+    }
     Snapshot now;
     const char* why=nullptr;
-    if(!capture(channels,req,now,why)) {refuse(why);return;}
+    // Reconciliation only retires a lease and reports the live order. An unrelated
+    // unreadable parameter in a newly inserted device must not strand that lease.
+    const auto depth=action==Action::Reconcile ? RackRead::Order :
+                     action==Action::Retain ? RackRead::Instances : RackRead::Writable;
+    if(!capture(channels,req,now,why,depth)) {refuse(why);return;}
     out.after=&now;
 
     if(req.from<0||req.from>=16||req.to<0||req.to>=16){refuse("insert_slot_out_of_range");return;}   // 52.1 gate: bound next to rows[req.to] (parser already refuses)
@@ -296,13 +351,14 @@ static void run(FILE* f,void* channels,unsigned long long id,const char* body,Ac
         if(now.instances!=req.expected){refuse("stale_expected_16_slot_instance_snapshot");return;}
         Frame predicted;
         if(!project(now.devices,req.from,req.to,action==Action::Reorder,now.rows[req.to].anchored,predicted)) {
-            refuse("wrong_insert_source_target_occupancy_or_no_empty_slot_for_reorder");return;
+            refuse("wrong_insert_source_target_occupancy");return;
         }
         if(!journal(req,id,id,"forward_before",&now.devices,&predicted,&now.devices,0)) {
             refuse("insert_move_write_ahead_failed_no_native_call");return;
         }
         Snapshot confirmed;
-        if(!capture(channels,req,confirmed,why) || !sameRows(now,confirmed,now.devices) ||
+        if(!capture(channels,req,confirmed,why,RackRead::Instances) ||
+           !sameRows(now,confirmed,now.devices,RackRead::Instances) ||
            confirmed.rows[req.to].anchored!=now.rows[req.to].anchored || !eligible()) {
             refuse("insert_move_context_changed_after_journal_no_native_call");return;
         }
@@ -311,15 +367,16 @@ static void run(FILE* f,void* channels,unsigned long long id,const char* body,Ac
         pending->request=req;pending->id=id;pending->before=std::move(now);pending->expectedAfter=predicted;
         pending->lastVerified=pending->before.devices;pending->inFlight=true;pending->unknown=true;
         owned()=std::move(pending);
+        out.inverseBaselineComplete=baselineComplete(owned()->before);
         out.submitted=true;out.after=nullptr;
         nativeMove(confirmed,req.from,req.to);
         if(pendingSerial()!=id) {out.unknown=true;refuse("insert_move_owner_lost_after_native_call");return;}
         auto& receipt=*owned();
         receipt.inFlight=false;out.receipt=id;
         Snapshot observed;
-        const bool observable=capture(channels,req,observed,why) && ownershipOnly(receipt.before,observed);
-        const bool verified=observable && sameRows(receipt.before,observed,predicted);
-        const bool unchanged=observable && sameRows(receipt.before,observed,receipt.before.devices);
+        const bool observable=capture(channels,req,observed,why,RackRead::Instances) && ownershipOnly(receipt.before,observed);
+        const bool verified=observable && sameRows(receipt.before,observed,predicted,RackRead::Instances);
+        const bool unchanged=observable && sameRows(receipt.before,observed,receipt.before.devices,RackRead::Instances);
         out.after=observable?&observed:nullptr;
         if(verified) {receipt.forwardVerified=true;receipt.lastVerified=predicted;out.historyAppended=true;}
         const bool durable=journal(req,id,id,"forward_after",&receipt.before.devices,&predicted,
@@ -334,33 +391,44 @@ static void run(FILE* f,void* channels,unsigned long long id,const char* body,Ac
 
     auto& receipt=*owned();
     if(!ownershipOnly(receipt.before,now)) {refuse("insert_move_receipt_owner_or_slot_structure_changed");return;}
-    const bool isBefore=sameRows(receipt.before,now,receipt.before.devices);
-    const bool isAfter=sameRows(receipt.before,now,receipt.expectedAfter);
+    const bool isAfter=action!=Action::Reconcile && sameRows(receipt.before,now,receipt.expectedAfter,depth);
     if(action==Action::Retain || action==Action::Reconcile) {
         out.planned=receipt.compensationPlanned;
         out.submittedSteps=receipt.compensationSubmitted;
         out.verifiedSteps=receipt.compensationVerified;
-        const bool isLast=receipt.compensationVerified && sameRows(receipt.before,now,receipt.lastVerified);
         if(action==Action::Retain && (!isAfter || !receipt.forwardVerified || receipt.compensationSubmitted)) {
             refuse("insert_move_retain_requires_exact_verified_forward_snapshot");return;
         }
-        if(action==Action::Reconcile && !isAfter && !isBefore && !isLast) {
-            out.unknown=true;refuse("insert_move_reconcile_current_snapshot_unowned_receipt_retained");return;
+        if(action==Action::Reconcile) {
+            // Settle ownership, not the user's edits. Require two identical, complete live
+            // orders in the original channel. A different order is never called applied.
+            Snapshot fresh;
+            if(!capture(channels,req,fresh,why,RackRead::Order) || pendingSerial()!=req.receipt ||
+               !ownershipOnly(now,fresh) || fresh.devices!=now.devices || fresh.instances!=now.instances) {
+                out.unknown=true;refuse("insert_move_reconcile_unstable_receipt_retained");return;
+            }
         }
         if(!journal(req,id,receipt.id,action==Action::Retain?"retained": "reconciled",&receipt.before.devices,
                     &receipt.expectedAfter,&now.devices,receipt.compensationVerified)) {
             out.unknown=receipt.unknown;refuse("insert_move_settlement_journal_failed_receipt_retained");return;
         }
-        out.disposition=isAfter?"applied":isBefore?
-            (receipt.compensationSubmitted?"compensated":"unchanged"):"compensation_partially_applied";
-        out.released=true;out.ok=true;out.verified=isAfter||isBefore;
+        // Retain can get here only after matching the requested permutation.
+        // Reconciliation closes the receipt without asserting an applied move.
+        out.disposition=action==Action::Retain?"applied":"current_rack_observed_move_unconfirmed";
+        out.released=true;out.ok=true;out.verified=action==Action::Retain;
         cleanup();emit(f,req,action,out);return;
     }
     if(!receipt.forwardVerified || receipt.compensationSubmitted || !isAfter) {
         refuse("insert_move_compensation_requires_exact_original_after_16_slot_snapshot");return;
     }
     std::vector<p0_insert_move_permutation::Step> steps;
-    if(!p0_insert_move_permutation::plan(now.devices,receipt.before.devices,steps) || steps.empty()) {
+    const bool full = std::find(now.devices.begin(),now.devices.end(),uintptr_t(0)) == now.devices.end();
+    if(full) {
+        Frame inverse;
+        if(!project(now.devices,req.to,req.from,true,now.rows[req.from].anchored,inverse) ||
+           inverse!=receipt.before.devices) {refuse("full_rack_inverse_not_exact");return;}
+        steps.push_back({req.to,req.from});
+    } else if(!p0_insert_move_permutation::plan(now.devices,receipt.before.devices,steps) || steps.empty()) {
         refuse("no_lossless_empty_slot_compensation_plan");return;
     }
     out.planned=receipt.compensationPlanned=static_cast<unsigned>(steps.size());
@@ -371,11 +439,15 @@ static void run(FILE* f,void* channels,unsigned long long id,const char* body,Ac
                     &current,out.verifiedSteps)) {out.unknown=out.submitted;refuse("insert_move_compensation_write_ahead_failed");return;}
         Snapshot in;
         if(!capture(channels,req,in,why) || !sameRows(receipt.before,in,current) || !eligible(req.receipt) ||
-           !current[step.from] || current[step.to]) {
+           step.from<0 || step.from>=16 || step.to<0 || step.to>=16 ||
+           !current[step.from] || (current[step.to]!=0)!=full) {
             out.unknown=out.submitted;refuse("insert_move_compensation_snapshot_drift_no_more_native_calls");return;
         }
         Frame next=current;
-        next[step.to]=next[step.from];next[step.from]=0;
+        if(!project(current,step.from,step.to,full,in.rows[step.to].anchored,next) ||
+           (full && next!=receipt.before.devices)) {
+            out.unknown=out.submitted;refuse("insert_move_compensation_order_changed");return;
+        }
         receipt.inFlight=true;receipt.unknown=true;++receipt.compensationSubmitted;
         out.submitted=true;++out.submittedSteps;
         nativeMove(in,step.from,step.to);
@@ -405,4 +477,3 @@ static void run(FILE* f,void* channels,unsigned long long id,const char* body,Ac
     }
 }
 } // namespace p0_insert_move
-

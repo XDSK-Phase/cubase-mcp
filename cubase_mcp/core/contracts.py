@@ -60,6 +60,9 @@ class NoteIdentity(TypedDict):
 
 
 class ExistingNote(NoteIdentity):
+    seconds: NotRequired[float | None]
+    end_seconds: NotRequired[float]
+    duration_seconds: NotRequired[float]
     start_tick: int | float
     duration_ticks: int | float
     project_start_tick: NotRequired[int | float]
@@ -67,6 +70,8 @@ class ExistingNote(NoteIdentity):
 
 
 class PartBounds(TypedDict):
+    project_start_seconds: NotRequired[float]
+    project_end_seconds: NotRequired[float]
     project_start_tick: int | float
     project_end_tick: int | float
     content_origin_tick: int | float | None
@@ -76,7 +81,11 @@ class MidiPartRead(TypedDict):
     part_id: str
     part_name: str | None
     complete: Literal[True]
-    timing_unit: Literal["part_local_native_tick"]
+    timing_unit: Literal["part_local_native_tick", "part_local_projected_tick"]
+    native_time_unit: NotRequired[Literal["seconds"]]
+    content_origin_seconds: NotRequired[float]
+    parent_time_kind: NotRequired[int]
+    child_time_kind: NotRequired[int]
     part_bounds: NotRequired[PartBounds]
     selection_scope: NotRequired[Literal["editor_selection"]]
 

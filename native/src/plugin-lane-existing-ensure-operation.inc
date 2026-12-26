@@ -86,7 +86,18 @@ static void ensureExistingPluginParameterLaneWire(FILE*f,void*channels,uint64_t 
  if(!pluginLaneCreateSourceProfile(base)){fail("qualified_factory_profile_required_before_create");return;}
  PluginLaneParameterFrame before,justBefore,after;float controlsBefore[3]{},controlsAfter[3]{};
  if(!pluginLaneParameterCapture(s.target.controller,before)||!volumeLaneControls(s.target.channel,controlsBefore)||false){fail("complete_parameter_baseline_required");return;}
- auto history=checkedProjectHistory(s.project,&why);if(!history||bridge_edit::historyBusy(slot<bool(*)(void*)>(history,14)(history))){fail("known_uninhibited_history_required");return;}auto top=bridge_edit::top<void*(*)(void*)>(history);
+ auto history=checkedProjectHistory(s.project,&why);
+ auto grouped=[&](){return bridge_edit::historyBusy(slot<bool(*)(void*)>(history,14)(history));};
+ const bool take=history&&bridge_edit::recordingWrite()&&transport.recording&&grouped();
+ if(!history||(!take&&grouped())){fail("known_uninhibited_history_required");return;}
+ // An open take owns its own group. No project Undo entry is read, retained or attributed to this lane.
+ auto top=take?nullptr:bridge_edit::top<void*(*)(void*)>(history);
+ auto historyBoundary=[&](){
+  if(checkedProjectHistory(s.project,&why)!=history||grouped()!=take)return false;
+  if(!take)return bridge_edit::top<void*(*)(void*)>(history)==top;
+  NativeTransportState current{};
+  return bridge_edit::recordingWrite()&&readNativeTransport(current,&why)&&current.recording&&transportHeld(current,transport);
+ };
  wchar_t journalPath[1200]={};swprintf_s(journalPath,L"%lsplugin-existing-lane-journal.jsonl",bridgeDir);FILE*raw=nullptr;_wfopen_s(&raw,journalPath,L"ab");std::unique_ptr<FILE,decltype(&fclose)>journal(raw,&fclose);
  if(!journal||!pluginJournalCommit(journal.get(),fprintf(journal.get(),"{\"phase\":\"before_create\",\"request\":%llu,\"pid\":%llu,\"project\":\"%llx\",\"owner\":\"%llx\",\"collection\":\"%llx\",\"SDK_id\":%u,\"key\":%u,\"before_missing\":true,\"load_receipt_used\":false}\n",request,pid,root,(unsigned long long)s.owner,(unsigned long long)b.canonicalCollection,r.parameterID,fields.key))){fail("durable_creation_intent_required_no_create");return;}
  PluginOwnerCollectionScan current;current.target=s.owner;pluginOwnerCollectionWalk(s.generic,0,base,current);auto appeared=pluginOwnerExistingLane(current,(int)fields.key,base);bool stillMissing=!appeared&&existingPluginLaneSameScans(b,current);if(appeared)appeared->release();
@@ -104,8 +115,9 @@ static void ensureExistingPluginParameterLaneWire(FILE*f,void*channels,uint64_t 
  bool historyEvaluated=projectCheck.rawRootSame&&projectCheck.canonicalSame;
  bool historyIdentitySame=historyEvaluated&&checkedProjectHistory(s.project,&why)==history;
  bool historyIdle=historyIdentitySame&&!bridge_edit::historyBusy(slot<bool(*)(void*)>(history,14)(history));
- bool historyTopSame=historyIdentitySame&&bridge_edit::top<void*(*)(void*)>(history)==top;
- if(!stillMissing||!sdkJoined||!keySame||!projectCheck.rawRootSame||!projectCheck.canonicalSame||!instanceSame||!parametersCaptured||!parametersSame||!pendingClear||!historyIdentitySame||!historyIdle||!historyTopSame){
+ bool historyTopSame=historyIdle&&!take&&bridge_edit::top<void*(*)(void*)>(history)==top;
+ const bool ready=take?(historyIdentitySame&&historyBoundary()):(historyIdle&&historyTopSame);
+ if(!stillMissing||!sdkJoined||!keySame||!projectCheck.rawRootSame||!projectCheck.canonicalSame||!instanceSame||!parametersCaptured||!parametersSame||!pendingClear||!ready){
   fputs("\"ok\":false,\"create_called\":false,\"mutation_submitted\":false,\"read_only\":true,\"error\":\"scope_or_parameters_changed_before_create_no_replay\",\"precommit_guards\":{",f);
   fprintf(f,"\"missing_same_owner_collection\":%s,\"SDK_join_verified\":%s,\"owner_key_fields_same\":%s,\"raw_project_root_same\":%s,\"canonical_project_identity_same\":%s,\"instance_evaluated\":%s,\"instance_same\":%s,\"parameter_capture_evaluated\":%s,\"parameters_capture_complete\":%s,\"parameters_same\":%s,\"pending_clear\":%s,\"history_evaluated\":%s,\"history_identity_same\":%s,\"history_idle\":%s,\"history_top_same\":%s},",stillMissing?"true":"false",sdkJoined?"true":"false",keySame?"true":"false",projectCheck.rawRootSame?"true":"false",projectCheck.canonicalSame?"true":"false",instanceEvaluated?"true":"false",instanceSame?"true":"false",parameterCaptureEvaluated?"true":"false",parametersCaptured?"true":"false",parametersSame?"true":"false",pendingClear?"true":"false",historyEvaluated?"true":"false",historyIdentitySame?"true":"false",historyIdle?"true":"false",historyTopSame?"true":"false");
   fprintf(f,"\"project_identity_observation\":{\"expected_raw_root\":\"%llx\",\"observed_raw_root\":\"%llx\",\"expected_canonical\":\"%llx\",\"observed_canonical\":\"%llx\",\"namespace_rule\":\"raw_root_compared_to_raw_and_FUnknown_compared_to_FUnknown\"},",(unsigned long long)s.project,(unsigned long long)projectCheck.observedRaw,(unsigned long long)s.projectIdentity,(unsigned long long)projectCheck.observedCanonical);
@@ -115,11 +127,28 @@ static void ensureExistingPluginParameterLaneWire(FILE*f,void*channels,uint64_t 
  bool called=false;s.lane=pluginLaneCreateFromQualifiedScan(current,(int)fields.key,base,called);
  typed=false;s.descriptor=pluginOwnerLaneDescriptor(s.lane,typed);bool empty=false;
  if(typed&&s.descriptor){auto it=slot<BridgeUnknown*(*)(void*)>(s.lane,28)(s.lane);empty=it&&slot<bool(*)(void*)>(it,4)(it);if(it)it->release();}
- PluginOwnerCollectionScan finalScan;finalScan.target=s.owner;pluginOwnerCollectionWalk(s.generic,0,base,finalScan);auto readback=pluginOwnerExistingLane(finalScan,(int)fields.key,base);bool lookup=existingPluginLaneSameScans(current,finalScan)&&existingPluginLaneSameIdentity(s.lane,readback);if(readback)readback->release();
+ PluginOwnerCollectionScan finalScan;finalScan.target=s.owner;pluginOwnerCollectionWalk(s.generic,0,base,finalScan);auto readback=pluginOwnerExistingLane(finalScan,(int)fields.key,base);const bool missingAfter=readback==nullptr;bool lookup=existingPluginLaneSameScans(current,finalScan)&&existingPluginLaneSameIdentity(s.lane,readback);if(readback)readback->release();
  auto afterBinding=mixerAutomationReadBindingSDK(unit,s.target.controller,index,count,r.parameterID,expected,base);auto afterFields=pluginOwnerKeyFields((void*)afterBinding.nativeNodeToken,expected,r.parameterID,base);
  bool ownerKey=afterBinding.explicitSDKJoinVerified&&pluginOwnerKeyFieldsSame(fields,afterFields);
- bool parameters=pluginLaneParameterCapture(s.target.controller,after)&&pluginLaneParameterSame(before,after);bool controls=volumeLaneControls(s.target.channel,controlsAfter)&&! compat_pins::compare(controlsBefore,controlsAfter,sizeof(controlsBefore));auto finalProjectCheck=existingPluginLaneProjectCheck(s.project,s.projectIdentity);bool projectSame=finalProjectCheck.rawRootSame&&finalProjectCheck.canonicalSame&&mixerAutomationBindingSame(channels,r,s.target);bool historySame=checkedProjectHistory(s.project,&why)==history&&!bridge_edit::historyBusy(slot<bool(*)(void*)>(history,14)(history))&&bridge_edit::top<void*(*)(void*)>(history)==top;
+ bool parameters=pluginLaneParameterCapture(s.target.controller,after)&&pluginLaneParameterSame(before,after);bool controls=volumeLaneControls(s.target.channel,controlsAfter)&&! compat_pins::compare(controlsBefore,controlsAfter,sizeof(controlsBefore));auto finalProjectCheck=existingPluginLaneProjectCheck(s.project,s.projectIdentity);bool projectSame=finalProjectCheck.rawRootSame&&finalProjectCheck.canonicalSame&&mixerAutomationBindingSame(channels,r,s.target);bool historySame=projectSame&&historyBoundary();
  bool durable=pluginJournalCommit(journal.get(),fprintf(journal.get(),"{\"phase\":\"after_create\",\"request\":%llu,\"create_called\":%s,\"lane\":\"%llx\",\"typed_empty\":%s,\"owner_key_lookup_verified\":%s,\"parameters_unchanged\":%s}\n",request,called?"true":"false",(unsigned long long)s.lane,typed&&empty?"true":"false",ownerKey&&lookup?"true":"false",parameters?"true":"false"));
- bool created=called&&typed&&empty&&lookup&&ownerKey;bool okay=created&&parameters&&controls&&projectSame&&historySame&&durable;
- fprintf(f,"\"ok\":%s,\"read_only\":%s,\"changed\":%s,\"create_called\":%s,\"mutation_submitted\":%s,\"existing_lane_present_before\":false,\"SDK_parameter_id\":%u,\"actual_native_key\":%u,\"typed_empty_lane_verified\":%s,\"same_owner_key_lookup_verified\":%s,\"all_controller_parameters_unchanged\":%s,\"channel_controls_unchanged\":%s,\"project_instance_unchanged\":%s,\"native_history_unchanged\":%s,\"creation_observation\":{\"kind\":\"durable_creation_observation_not_Undo_or_delete_authority\",\"request_id\":%llu,\"pid\":%llu,\"project\":\"%llx\",\"owner\":\"%llx\",\"lane\":\"%llx\",\"key\":%u},\"load_receipt_used\":false,\"native_Undo_claimed\":false,\"owned_delete_available\":false,\"visible_subrow_observed\":false,\"point_Undo_restores_lane_existence\":false,\"recovery\":\"Keep this explicitly created data lane, or restore the authorized saved test copy by normal close without saving and reopen checkpoint. Existing owned point Undo restores points only, not this newly created lane. Never remove the user plugin or replay unknown create.\",\"scope\":\"loaded_Insert_or_Instrument_continuous_parameter_data_lane_only_no_points_UI_or_playback\",\"error\":",okay?"true":"false",called?"false":"true",created?"true":called?"null":"false",called?"true":"false",called?"true":"false",r.parameterID,fields.key,typed&&empty?"true":"false",ownerKey&&lookup?"true":"false",parameters?"true":"false",controls?"true":"false",projectSame?"true":"false",historySame?"true":"false",request,pid,root,(unsigned long long)s.owner,(unsigned long long)s.lane,fields.key);jsonString(f,okay?nullptr:called?"creation_partial_preserve_journal_no_replay":"create_not_called_no_replay");fputc('}',f);
+ bool created=called&&typed&&empty&&lookup&&ownerKey;
+ const bool proof=parameters&&controls&&projectSame&&historySame&&durable&&!bridge_edit::fault().any;
+ bool okay=created&&proof;
+ bool unchanged=false;
+ if(take&&called){
+  // Only classify a no-op after a second stable lookup. A missing or
+  // incomplete read alone is never proof that the host did nothing.
+  if(proof&&!s.lane&&missingAfter&&ownerKey&&existingPluginLaneSameScans(current,finalScan)){
+   PluginOwnerCollectionScan again;again.target=s.owner;
+   pluginOwnerCollectionWalk(s.generic,0,base,again);
+   auto present=pluginOwnerExistingLane(again,(int)fields.key,base);
+   unchanged=!present&&existingPluginLaneSameScans(finalScan,again)&&historyBoundary()&&
+             mixerAutomationBindingSame(channels,r,s.target)&&!bridge_edit::fault().any;
+   if(present)present->release();
+  }
+  fprintf(f,"\"take_history_group_verified\":%s,\"effect_verified\":%s",historySame?"true":"false",okay?"true":"false");
+  bridge_edit::takeReplyFields(f,okay,unchanged,false,false);fputc(',',f);
+ }
+ fprintf(f,"\"ok\":%s,\"read_only\":%s,\"changed\":%s,\"create_called\":%s,\"mutation_submitted\":%s,\"existing_lane_present_before\":false,\"SDK_parameter_id\":%u,\"actual_native_key\":%u,\"typed_empty_lane_verified\":%s,\"same_owner_key_lookup_verified\":%s,\"all_controller_parameters_unchanged\":%s,\"channel_controls_unchanged\":%s,\"project_instance_unchanged\":%s,\"native_history_unchanged\":%s,\"creation_observation\":{\"kind\":\"durable_creation_observation_not_Undo_or_delete_authority\",\"request_id\":%llu,\"pid\":%llu,\"project\":\"%llx\",\"owner\":\"%llx\",\"lane\":\"%llx\",\"key\":%u},\"load_receipt_used\":false,\"native_Undo_claimed\":false,\"owned_delete_available\":false,\"visible_subrow_observed\":false,\"point_Undo_restores_lane_existence\":false,\"recovery\":\"Keep this explicitly created data lane, or restore the authorized saved test copy by normal close without saving and reopen checkpoint. Existing owned point Undo restores points only, not this newly created lane. Never remove the user plugin or replay unknown create.\",\"scope\":\"loaded_Insert_or_Instrument_continuous_parameter_data_lane_only_no_points_UI_or_playback\",\"error\":",okay?"true":"false",called?"false":"true",created?"true":unchanged?"false":called?"null":"false",called?"true":"false",called?"true":"false",r.parameterID,fields.key,typed&&empty?"true":"false",ownerKey&&lookup?"true":"false",parameters?"true":"false",controls?"true":"false",projectSame?"true":"false",take?"null":historySame?"true":"false",request,pid,root,(unsigned long long)s.owner,(unsigned long long)s.lane,fields.key);jsonString(f,okay?nullptr:unchanged?"cubase_did_not_apply_while_recording":called?"creation_partial_preserve_journal_no_replay":"create_not_called_no_replay");fputc('}',f);
 }

@@ -154,12 +154,15 @@ template<class Ops,class Journal>Outcome submit(Ops&o,Receipt&r,const Bytes&comp
  else if(!observed){r.phase=Receipt::Unknown;z.resultUnknown=true;}
  else if(restoring&&r.unstable){z.byteVerified=false;z.originalRestored=success;r.phase=success?Receipt::Restored:Receipt::RestorePartialKnown;}
  else if(restoring){z.originalRestored=r.expected.state==r.original.state;z.restoreDiff=diff(r.original.state,r.expected.state);
-  z.reencoded=success&&!z.originalRestored&&z.restoreDiff.compA==z.restoreDiff.compB&&z.restoreDiff.contA==z.restoreDiff.contB;
+  // Equal lengths alone cannot distinguish a re-encoding from an ignored setter.
+  const bool unchanged=r.expected.state==before.state;
+  z.reencoded=success&&!z.originalRestored&&!unchanged&&z.restoreDiff.compA==z.restoreDiff.compB&&z.restoreDiff.contA==z.restoreDiff.contB;
+  if(success&&!z.originalRestored&&unchanged)z.error="restore_accepted_but_state_unchanged";
   if(z.reencoded)z.byteVerified=false;
   r.phase=success&&(z.originalRestored||z.reencoded)?Receipt::Restored:Receipt::RestorePartialKnown;}
  else r.phase=success?Receipt::Applied:Receipt::ApplyPartialKnown;
  z.ok=success&&observed&&(!restoring||z.originalRestored||z.reencoded);
- if(success&&observed&&restoring&&!z.originalRestored&&!z.reencoded)z.error="restore_returned_success_but_original_bytes_not_restored";
+ if(success&&observed&&restoring&&!z.originalRestored&&!z.reencoded&&z.error.empty())z.error="restore_returned_success_but_original_bytes_not_restored";
  if(!observed&&z.submitted)z.error="post_set_state_not_stably_observed_no_automatic_restore_or_retry";
  if(!journal(r)){z.ok=false;if(z.submitted){z.resultUnknown=true;r.phase=Receipt::Unknown;r.expectedKnown=false;}z.error="post_submission_journal_failed_keep_original_archive_no_replay";}
  return z;

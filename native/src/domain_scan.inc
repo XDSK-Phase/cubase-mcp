@@ -329,7 +329,7 @@ static void domainScanEmitDomain(FILE* f,BridgeUnknown* service,const char* doma
             // guessed at here. Guessing is the defect this file's header records.
             continue;
         }
-        if(service&&*budget>0){
+        if(service&&*budget>0&&!isMixerHistoryCategory(entry.category)){
             --(*budget);++read;
             Result state=slot<State>(service,8)(service,entry.category,entry.command);
             if(emitted++)fputc(',',f);
@@ -373,7 +373,7 @@ static void domainScanEmitUnion(FILE* f,BridgeUnknown* service,int* budget){
         for(int c=0;c<domainScanCategoryCount;++c){
             const char* category=domainScanCategories[c];
             if(!domainScanCommandMatches(entry,category,entry.command))continue;
-            if(!service||*budget<=0){++skipped;continue;}
+            if(!service||*budget<=0||isMixerHistoryCategory(category)){++skipped;continue;}
             --(*budget);++read;
             Result state=slot<State>(service,8)(service,category,entry.command);
             if(emitted++)fputc(',',f);

@@ -371,7 +371,15 @@ static bool bridgeClosedProjectRetire(const char* kind,unsigned long long id);  
 // build 56 (R94): is a project root still open (complete fresh list)? Used to release, not abandon, on a project switch.
 static bool bridgeHostRootStillOpenRaw(uintptr_t root){std::vector<uintptr_t> roots;uintptr_t active=0;if(!bridgeLedgerOpenRoots(roots,active))return false;for(auto r:roots)if(r==root)return true;return false;}
 static bool bridgeHostRootStillOpen(uintptr_t root){__try{return bridgeHostRootStillOpenRaw(root);}__except(EXCEPTION_EXECUTE_HANDLER){return false;}}
-static const bool kLedgerHooked=(bridge_receipt_ledger::currentRootHook()=&bridgeLedgerCurrentRoot,bridge_receipt_ledger::openRootsHook()=&bridgeLedgerOpenRoots,bridge_receipt_ledger::closedRetireHook()=&bridgeClosedProjectRetire,bridgeHostRootOpenHook()=&bridgeHostRootStillOpen,true);
+// Delivery callbacks are installed by the active host after startBridge has pinned the module.
+// Keep even the callback pointers out of global construction on inactive hosts.
+#define BRIDGE_HAS_LEDGER_BOOTSTRAP 1
+static void bridgeInstallLedgerHooks() {
+    bridge_receipt_ledger::currentRootHook() = &bridgeLedgerCurrentRoot;
+    bridge_receipt_ledger::openRootsHook() = &bridgeLedgerOpenRoots;
+    bridge_receipt_ledger::closedRetireHook() = &bridgeClosedProjectRetire;
+    bridgeHostRootOpenHook() = &bridgeHostRootStillOpen;
+}
 static size_t bridgeLedgerSweepRaw(){return bridge_receipt_ledger::sweep();}
 static size_t bridgeLedgerSweep(){__try{return bridgeLedgerSweepRaw();}__except(EXCEPTION_EXECUTE_HANDLER){bridge_receipt_ledger::state().disabled=true;return 0;}}
 static bool bridgeLedgerPendingRaw(bridge_edit::PendingList* out){return bridge_edit::pendingHook()&&bridge_edit::pendingHook()(*out);}
@@ -384,7 +392,133 @@ static const bool kUiTaintGateInstalled = (p2_ui::uiTaintGate() = [](FILE* f, co
     bridge_transaction::taintReply(f);
     return true;
 }, true);
+namespace bridge_history_detail {
+static bool independentCommand(const char* op) {
+    if (!op) return false;
+    static const char* const prefixes[] = {
+        "set_mixer_", "set_channel_parameter:", "set_plugin_parameter:", "set_plugin_parameters:",
+        "assign_mixer_routing_destination:", "edit_channel_automation_", "ensure_channel_automation_",
+        "edit_plugin_automation_", "create_owned_plugin_automation_lane:", "retain_channel_automation_",
+        "retain_plugin_automation_", "insert_plugin_suppress_editor_window:", "load_instrument_suppress_editor_window:",
+        "retain_scoped_plugin_load:", "clear_scoped_plugin_slot:", "clear_insert_plugin:",
+        "retain_tool_plugin:", "set_insert_slot_", "set_strip_slot_", "retain_insert_slot_", "retain_strip_slot_",
+    };
+    for (auto name : prefixes) if (!strncmp(op,name,strlen(name))) return true;
+    return false;
+}
+static void* partEntry(const char* kind, uint64_t serial, BridgeUnknown* project) {
+    if (!kind || !serial || !project) return nullptr;
+    const bool created = !strcmp(kind, "midi_part_create_owned_or_unknown");
+    if (!created && strcmp(kind, "midi_parts_delete_owned_or_unknown")) return nullptr;
+    const midi_part_create::Receipt& r = created ? midi_part_create::receipt :
+        static_cast<const midi_part_create::Receipt&>(midi_part_delete::receipt);
+    if (!r.applied || r.unknown || !r.verified || !r.afterStable || !r.entryRef || !r.entry ||
+        r.project != project || r.root != (uintptr_t)project || r.serial != serial || !r.history) return nullptr;
+    const char* why = nullptr;
+    return checkedProjectHistory(project, &why) == r.history ? r.entry : nullptr;
+}
+static bool unrelatedPart(const char* op, bool deletion) {
+    // Outer batch envelopes are checked item by item. A fold checks the exact range.
+    if (!op || (!independentCommand(op) && strncmp(op, "transaction:", 12) &&
+                strncmp(op, "apply_to_set:", 13) && strncmp(op, "fold_history_entries:", 21))) return false;
+    BridgeUnknown* p = currentProjectOwned();
+    const bool ok = partEntry(deletion ? "midi_parts_delete_owned_or_unknown" : "midi_part_create_owned_or_unknown",
+                              deletion ? midiPartDeleteSerial() : midiPartCreateSerial(), p) != nullptr;
+    if (p) p->release();
+    return ok;
+}
+}
 // Deploy 35: the host primitives behind transaction undo=single (one project-history entry per transaction).
 #include "bridge-undo-fold-host.inc"
 // Deploy 36: the shared mode-1 edit aggregate behind undo_mode=shared.
 #include "bridge-edit-ambient-host.inc"
+
+
+// A project History step must never follow keyboard focus. All tests, the single
+// step and both observations execute in this dispatch, without pumping input.
+namespace bridge_history_detail {
+static unsigned long long owner(void* entry, const std::wstring& label, bool readable) {
+    const auto* row = entry ? bridge_transaction::findOwnEntry(entry) : nullptr;
+    // Standalone rows pin the entry. Other rows require their unique, live label.
+    if (!row || (!row->pinned && (!readable || row->label.empty() || row->label != label))) return 0;
+    return row->request;
+}
+static void fields(FILE* f, const char* side, void* entry) {
+    std::wstring text;
+    const bool have = entry && mixconsole_history::entryLabelOf((uintptr_t)entry, text);
+    fprintf(f, "\"%s_label\":", side);
+    mixconsole_history::emitWide(f, text, have);
+    const auto id = owner(entry, text, have);
+    fprintf(f, ",\"%s_registered\":%s,\"%s_owner_request_id\":", side, id ? "true" : "false", side);
+    if (id) fprintf(f, "\"%llu\",", id); else fputs("null,", f);
+}
+
+static void snapshot(FILE* f, BridgeUnknown* project, void* undo, void* redo, bool busy) {
+    fputc('{', f);
+    fields(f, "undo", undo);
+    fields(f, "redo", redo);
+    fprintf(f, "\"root\":\"%llx\",\"undo_entry\":\"%llx\",\"redo_entry\":\"%llx\",\"inhibited_or_active_group\":%s}",
+            (unsigned long long)(uintptr_t)project, (unsigned long long)(uintptr_t)undo,
+            (unsigned long long)(uintptr_t)redo, busy ? "true" : "false");
+}
+
+static void step(FILE* f, const char* arg) {
+    auto refuse = [&](const char* why) {
+        fputs("\"step_called\":false,\"write_attempted\":false,\"submitted\":false,", f);
+        controlError(f, why);
+    };
+    if (bridge_edit::txr().on || bridge_edit::active() || bridge_edit::guardedHistory()) {
+        refuse("project_history_step_requires_standalone_dispatch"); return;
+    }
+    unsigned pid = 0;
+    unsigned long long root = 0, expected = 0, request = 0;
+    int used = 0;
+    char action[5]{}, canonical[200]{};
+    if (!arg || sscanf(arg, "expected_pid=%u:expected_root=%llx:action=%4[a-z]:expected_entry=%llx:owner_request_id=%llu%n",
+                       &pid, &root, action, &expected, &request, &used) != 5 || !used || arg[used] ||
+            !root || (request && !expected) || (strcmp(action, "undo") && strcmp(action, "redo"))) {
+        refuse("project_history_step_invalid_arguments"); return;
+    }
+    snprintf(canonical, sizeof canonical, "expected_pid=%u:expected_root=%llx:action=%s:expected_entry=%llx:owner_request_id=%llu",
+             pid, root, action, expected, request);
+    if (strcmp(arg, canonical) || pid != GetCurrentProcessId()) { refuse("project_history_step_pid_or_format_changed"); return; }
+    BridgeUnknown* p = currentProjectOwned();
+    struct Drop { BridgeUnknown* p; ~Drop() { if (p && !bridge_edit::fault().any) p->release(); } } drop{p};
+    if (!p || root != (uintptr_t)p) { refuse("project_history_step_root_changed"); return; }
+    const char* why = nullptr;
+    void* h = checkedProjectHistory(p, &why);
+    if (!h) { refuse(why ? why : "project_history_unavailable"); return; }
+    using Entry = void* (*)(void*);
+    using Flag = bool (*)(void*);
+    const bool backwards = !strcmp(action, "undo");
+    void* undo = bridge_edit::top<Entry>(h);
+    void* redo = bridge_edit::redo<Entry>(h);
+    const bool busy = slot<Flag>(h,14)(h);
+    fprintf(f, "\"action\":\"%s\",\"before\":", action);
+    snapshot(f, p, undo, redo, busy);
+    fputc(',', f);
+    void* from = backwards ? undo : redo;
+    if (busy) { refuse("project_history_inhibited_or_grouped"); return; }
+    if (!from) { refuse(backwards ? "nothing_to_undo" : "nothing_to_redo"); return; }
+    if (undo == redo) { refuse("ambiguous_history_tops"); return; }
+    if (expected && expected != (uintptr_t)from) { refuse("expected_history_top_changed"); return; }
+    if (request) {
+        std::wstring label;
+        const bool readable = mixconsole_history::entryLabelOf((uintptr_t)from, label);
+        if (request != owner(from, label, readable)) { refuse("history_owner_request_changed"); return; }
+    }
+    const bool invoked = bridge_edit::step<Flag>(h, backwards ? 5 : 6);
+    BridgeUnknown* now = currentProjectOwned();
+    Drop releaseNow{now};
+    const bool same = now && now == p && checkedProjectHistory(now, &why) == h;
+    void* u = same ? bridge_edit::top<Entry>(h) : nullptr;
+    void* r = same ? bridge_edit::redo<Entry>(h) : nullptr;
+    const bool moved = same && invoked && from == (backwards ? r : u) && from != (backwards ? u : r)
+                       && from != (backwards ? redo : undo);
+    fprintf(f, "\"step_called\":true,\"step_result\":%s,\"ok\":%s,\"after\":", invoked ? "true" : "false",
+            moved ? "true" : "false");
+    if (same) snapshot(f, now, u, r, slot<Flag>(h,14)(h)); else fputs("null", f);
+    if (!moved) fputs(",\"error\":\"native_project_history_transition_unconfirmed\",\"result_unknown\":true,\"automatic_retry_allowed\":false", f);
+    fputc('}', f);
+}
+} // namespace bridge_history_detail

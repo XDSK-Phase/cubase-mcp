@@ -40,11 +40,22 @@ struct Terminal {
     const char* failure;
 };
 
-inline Terminal classifyTerminal(int32_t nativeResult, bool targetExists, bool productMatches) {
+inline bool renderLengthMatches(uint64_t frames, uint64_t requested) {
+    if (!frames || !requested) return false;
+    return (frames >= requested ? frames - requested : requested - frames) <= 1;
+}
+
+inline Terminal classifyTerminal(int32_t nativeResult, bool targetExists, bool productMatches,
+                                 bool freshTarget=false, uint64_t frames=0, uint64_t requested=0) {
     // The wrapper's cancellation flag also absorbs an ordinary false from
     // the renderer. No callback has certified that a stop was consumed here.
-    if (nativeResult == 0)
+    if (nativeResult == 0) {
+        // The stock boolean also reports an ordinary false. Promote only a *new*
+        // closed RIFF of the requested format and measured duration. Silence is valid.
+        if (freshTarget && targetExists && productMatches && renderLengthMatches(frames, requested))
+            return {TerminalState::Completed, nullptr};
         return {TerminalState::Failed, "native_export_returned_stock_cancel_flag_without_verified_stop"};
+    }
     if (nativeResult != 1)
         return {TerminalState::Failed, "native_export_refused_arguments"};
     if (!targetExists)

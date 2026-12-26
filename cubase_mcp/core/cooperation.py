@@ -37,10 +37,38 @@ PLAYING_BACK_JUMP = True      # False: never judge a step back
 # before our own locate or Play. Uses only selectors the bridge already has.
 GUARD_OWN_TRANSPORT = True
 BACK = "playhead_jumped_back_during_playback"
+
+# These observations only revoke this batch's claim on the transport.
+# Fresh project/object checks still apply to ordinary edits. A new recording,
+# changed document, UI capture or outstanding write is a separate signal.
+_TRANSPORT_ONLY = frozenset({
+    "playback_changed_during_batch", "transport_changed_after_stop", "playhead_moved_while_stopped",
+    "playhead_jumped_during_playback", "playhead_jumped_forward_during_playback", BACK,
+    "playback_stopped", "cycle_or_locators_changed", "transport_changed_before_meter_stop",
+    "transport_precondition_changed", "transport_changed_during_export",
+})
+
+
+def _would_take_transport(name, args, audition):
+    if name == "transport_control":
+        return args.get("action") != "status"
+    if name == "audio_listen":
+        return args.get("action") == "phrase"
+    if name == "audio_export_render":
+        return args.get("action") in ("mixdown_start", "render_in_place")
+    if name == "mixer_meters_read" and args.get("scope") == "range_loudness":
+        # An offline range uses Audio Mixdown. Unlike a live meter poll it
+        # can pause and restart playback, including in the middle of a batch.
+        return args.get("play_from") is not None and args.get("play_seconds") is not None
+    return audition or name in ("project_open", "project_create", "project_switch", "project_close")
+
 # Host writes known not to place the project cursor. Every other host write
 # may move it and therefore suspends the comparison instead of pausing work.
 PLAYHEAD_NEUTRAL = ("midi_", "mixer_")
-PLAYHEAD_NEUTRAL_TOOLS = frozenset({"part_create"})
+PLAYHEAD_NEUTRAL_TOOLS = frozenset({
+    "part_create", "automation_edit", "plugin_parameters_set", "routing_read", "routing_set",
+    "midi_routing_read", "midi_routing_set", "audio_listen",
+})
 _clock = time.monotonic
 
 
@@ -290,6 +318,7 @@ class Turn:
     playing: bool | None = None
     takeover: str | None = None
     transport_origin: bool = False
+    playing_at_entry: bool | None = None
     # Playhead baseline of this turn. Armed by before(), so direct tools keep their semantics.
     watch: bool = False
     mover: bool = False            # the running tool may itself place the cursor
@@ -315,14 +344,41 @@ class Turn:
     # A verified, completed scoped Stop. Its position can still change, e.g.
     # Return to Start Position on Stop. Only compare; never force restoration.
     stopped_sample: tuple[str, float, int] | None = None
-    probe_stop: bool = False
+    running_sample: tuple[str, int, tuple] | None = None
+
+    def remember_running(self, project, frame):
+        """Keep an existing project-bound sample for a later Stop in this batch."""
+        if (not self.watch or self.takeover or frame.get("recovered_from_archive")
+                or frame.get("ok") is not True or frame.get("verified") is not True
+                or frame.get("readback_observed") is not True or frame.get("result_unknown")
+                or (frame.get("pid"), frame.get("thread")) != (project.pid, project.thread)
+                or frame.get("build_id") not in (None, project.build_id)
+                or frame.get("active_root",project.root) != project.root):
+            return
+        row = frame.get("playback_anchor", frame.get("after"))
+        rid, tick = frame.get("id"), frame.get("transport_tick_ms")
+        if (not isinstance(row,dict) or type(rid) is not int or rid <= 0
+                or type(tick) is not int or tick <= 0
+                or rid < self.state_id or rid < self.cursor_id):
+            return
+        # The original sample establishes ownership. A read after a seek must
+        # never adopt the new timeline, even during our own Play settling time.
+        # Renew only after an actual successful transport action in this turn.
+        # A failed locate, status poll or intervening edit keeps the first sample.
+        previous = self.running_sample
+        if previous is not None and (previous[0] != project.id or rid <= previous[1]
+                or not self.transport_origin or frame.get("submitted") is not True
+                or frame.get("read_only") is True):
+            return
+        spot, loop = _playhead(row), _loop(row)
+        if spot and spot[2] and loop:
+            self.running_sample = (project.id, rid, (tick, spot[0], *loop))
 
     def _forget_playhead(self):
         self.cursor = self.cursor_pre = self.cursor_guard = self.cursor_back = self.loop = None
         self.cursor_stopped = self.cursor_rolling = self.cursor_trusted = self.cursor_exact = False
         self.cursor_seen.clear()
-        self.stopped_sample = None
-        self.probe_stop = False
+        self.stopped_sample = self.running_sample = None
 
     def stopped_guard(self):
         """One-shot. The exact stopped position this batch last trusted, for the
@@ -429,6 +485,7 @@ class Turn:
     def transport_seen(self, reply, playhead=True):
         # Observations are from the current turn only. An existing recording
         # is not a lock. Only an observed handover interrupts the old sequence.
+        previous_handoff = self.takeover
         rid = reply.get("id")
         if self.watch:
             # An archive may describe a *past* change of Play/Record. It cannot
@@ -443,7 +500,7 @@ class Turn:
         rec = row.get("recording", reply.get("recording"))
         play = row.get("playing", reply.get("playing"))
         if type(rec) is bool:
-            if self.recording is False and rec and not self.takeover:
+            if self.recording is False and rec and (not self.takeover or self.transport_only):
                 self.takeover = "recording_started_during_batch"
             self.recording = rec
         if type(play) is bool:
@@ -451,6 +508,8 @@ class Turn:
                     and not self.transport_origin and not self.takeover):
                 self.takeover = "playback_changed_during_batch"
             self.playing = play
+            if not play or self.recording:
+                self.running_sample = None
         if playhead and self.watch:
             spot = _playhead(row)
             replay = spot is not None and any(abs(spot[0] - p) <= REPLAY_SECONDS for p in self.cursor_seen)
@@ -465,18 +524,21 @@ class Turn:
                 elif spot[1]:
                     self.cursor_trusted = True
                 self.stopped_sample = None
-                self.probe_stop = False
-        if self.takeover:
+        if self.takeover and previous_handoff != self.takeover:
             self.refresh = True
+
+    @property
+    def transport_only(self):
+        return self.takeover in _TRANSPORT_ONLY
 
     def changed_project(self):
         self._forget_playhead()
         self.refresh = True
-        self.takeover = self.takeover or "active_project_changed"
+        self.takeover = "active_project_changed"
 
     @property
     def busy(self):
-        return bool(self.takeover or self.modal_open or self.unknown or self.receipt_pending or self.review_write
+        return bool((self.takeover and not self.transport_only) or self.modal_open or self.unknown or self.receipt_pending or self.review_write
                     or self.drag_thread or self.pending_export or "export_pending" in self.pause_prints)
 
     def modal_handoff(self):
@@ -576,16 +638,31 @@ class Turn:
                 self.unknown_request = str(rid) if rid is not None else None
             self.unknown |= risk.unknown
             self.receipt_pending |= risk.pending
-            self.review_write |= risk.review
+            # Ending an audition early leaves a partial *measurement*, not an
+            # unverified edit. It must not be replayed, but does not own a write.
+            observed = (name == "mixer_meters_read" and self.transport_only
+                        and result.get("status") == "partial" and result.get("reason") == self.takeover
+                        and result.get("transport_after") in ("stopped", "not_owned")
+                        and isinstance(result.get("audition"), dict)
+                        and result["audition"].get("stop_request_id") is None)
+            self.review_write |= risk.review and not observed
 
     async def before(self, name, args, write):
         import anyio
+        batch_scope.begin_tool()
+        if name == "mixer_meters_read" and args.get("play_from") is None and args.get("play_seconds") is None:
+            write = False
         self.write = write
         local = name in ("media_search","wav_export_verify","mediabay_cache_search") or (
             name=="synth_patch" and _offline_synth(args))
         # A pure status read is an observation, not a transport action of ours.
         status = name == "transport_control" and args.get("action") == "status"
-        self.transport_origin = name in ("transport_control","audio_listen","audio_export_render") and not status
+        audition = (name == "mixer_meters_read" and args.get("play_from") is not None
+                    and args.get("play_seconds") is not None and args.get("scope") != "range_loudness")
+        # A print may observe manual playback in its own preparation, before
+        # it has sent anything. Keep the preceding step's observation until then.
+        self.playing_at_entry = self.playing
+        self.transport_origin = _would_take_transport(name, args, audition)
         if self.mover and not self.closed:
             self.own_at = _clock()  # the previous tool raised. It ended no later than now
         self.cursor_back = None
@@ -595,23 +672,25 @@ class Turn:
             write and not local and not status
             and not (name.startswith(PLAYHEAD_NEUTRAL) or name in PLAYHEAD_NEUTRAL_TOOLS))
         self.cursor_pre = self.cursor_guard = None
-        self.probe_stop = bool(self.stopped_sample and write and not local and not status and not self.mover)
         if self.mover:
-            stopped, self.stopped_sample = self.stopped_sample, None
-            if (stopped is not None and name == "transport_control" and
-                    args.get("action") in ("set_position","set_locators","play","stop")):
+            # An unrelated write never needs a post-Stop transport probe. Carry
+            # the witness until an actual transport command can consume it.
+            stopped = self.stopped_sample
+            if stopped is not None and (audition or (name == "transport_control" and
+                    args.get("action") in ("set_position","set_locators","play","stop"))):
                 # A Stop may not yet be a settled baseline for jump detection.
                 # Still pass its verified double to the native compare-and-act.
+                self.stopped_sample = None
                 self.cursor_guard = stopped[1]
             if self.cursor_trusted and self.cursor_stopped:
                 self.cursor_pre = self.cursor
-                if name == "transport_control" and self.cursor_exact:
+                if (name == "transport_control" or audition) and self.cursor_exact:
                     self.cursor_guard = self.cursor
             self.cursor_trusted = False
             self.loop = self.cursor_back = None  # our tool may toggle Cycle, set locators or move the cursor
         # Catch input capture that started AFTER the previous reply was sampled.
         # The identity belongs to this turn. Poll no window titles or pointer data.
-        if self.ui_thread and not self.drag_thread and not self.takeover and not local:
+        if self.ui_thread and not self.drag_thread and (not self.takeover or self.transport_only) and not local:
             if captured(self.ui_thread):
                 self.drag_thread = self.ui_thread
         if self.refresh or self.drag_thread:
@@ -628,7 +707,7 @@ class Turn:
                 if not active:
                     self.drag_thread = 0
                 self.yielded_drag = bool(active)
-                if active and not self.takeover:
+                if active and (not self.takeover or self.transport_only):
                     self.takeover = capture_reason(active)
                 self.wait_ms += (time.monotonic() - clock) * 1000
             self.invalidate()
@@ -648,8 +727,13 @@ class Turn:
         if (name == "expression_map" and args.get("action", "read") in ("read", "preview", "edit")
                 and not (write and (self.unknown or self.receipt_pending or self.review_write))):
             return None
-        if self.takeover and not local and not status and (write or name not in (
-                "transport_read","cubase_status","project_history","mixdown_status")):
+        if self.transport_only:
+            defer_control = _would_take_transport(name, args, audition)
+        elif self.takeover in ("recording_started_during_batch", "recording_started"):
+            defer_control = write
+        else:
+            defer_control = write or name not in ("transport_read", "cubase_status", "project_history", "mixdown_status")
+        if self.takeover and not local and not status and defer_control:
             reasons = [self.takeover]
             if self.unknown:
                 reasons.append("previous_write_unknown")
@@ -691,7 +775,8 @@ class Turn:
                 or self.unknown or self.receipt_pending or self.review_write):
             return {}
         return {"ui_yields": self.yields, "handoffs": self.refreshes, "wait_ms": round(self.wait_ms, 1),
-                **({"handed_back":self.takeover} if self.takeover else {}),
+                **({"handed_back": self.takeover, "handoff_scope": "transport" if self.transport_only else "session"}
+                   if self.takeover else {}),
                 **({"unresolved_request_id": self.unknown_request} if self.unknown and self.unknown_request else {}),
                 "print_warnings": self.pause_prints, "deferred_groups": len(self.deferred),
                 "outcome_unknown": self.unknown, "receipt_pending": self.receipt_pending,

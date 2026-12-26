@@ -6,8 +6,8 @@ static bool readCommand(void*,uintptr_t p,void*out,size_t n){return nativeWindow
 static bool macroRole(void*p,const unsigned char*h){uintptr_t vt=0,secondary=0;return p&&nativeWindowContextRead((uintptr_t)p,&vt,8)&&nativeWindowContextRead((uintptr_t)p+0x10,&secondary,8)&&vt==(uintptr_t)h+0x5ee1460&&secondary==(uintptr_t)h+0x5ee1568;}
 static void dispose(Stage&s){if(s.macro){((BridgeUnknown*)s.macro)->release();s.macro=nullptr;}}
 // Only queues original-factory commands in a private original MMacroCommand.
-// Caller MUST separately guard complete project/NE/transport/history frames
-// before and after staging and before queue/Submit. This is not a public writer.
+// Caller guards target contents and ownership at the precommit boundary
+// after staging and queuing. This is not a public writer.
 static Stage stage(BridgeUnknown*part,BridgeUnknown*parent,const unsigned char*h,double seconds,bool left,const std::vector<stretch_command_plan::Target>&before){
  Stage s;s.requested=seconds;s.left=left;if(!std::isfinite(seconds)||seconds<0||!partStretchContentProfile(h)||!normalLeftProfile(h)||!midiPartConcreteRole(part,h)){s.error="Stretch_finite_project_seconds_and_exact_native_profile_required";return s;}
  auto probe=probeMidiTimeContext(parent,h);auto pc=normalLeftPrimary(parent,h);auto done=[&]{if(pc)pc->release();};

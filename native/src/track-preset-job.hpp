@@ -16,6 +16,7 @@ struct Request {
     unsigned pid = 0;
     uintptr_t root = 0, hwnd = 0, medium = 0;
     std::string path; // exact, lower-case UTF-16LE bytes from MediaBay
+    uintptr_t projectView = 0; // optional, verified live project window instead of a browser activation
 };
 struct Job {
     Request request;
@@ -87,6 +88,7 @@ inline bool parse(const char* wire, Request& r) {
     else if (!take(s, "action=open")) return false;
     if (!number(s, ":expected_pid=", 10, r.pid) || !number(s, ":expected_root=", 16, r.root)) return false;
     if (r.action == Action::Open) return s.empty();
+    if (s.substr(0,14)==":project_view=" && !number(s, ":project_view=",16,r.projectView)) return false;
     if (!number(s, ":hwnd=", 16, r.hwnd) || !number(s, ":expected_medium=", 16, r.medium) ||
         !take(s, ":expected_path_utf16le=") || !presetPath(s)) return false;
     r.path.assign(s);
@@ -110,7 +112,7 @@ inline const char* submit(Job& job, Id id, Request r, unsigned pid, uintptr_t ac
     if (job.busy()) return "track_preset_job_in_flight";
     if (!id || id == job.id) return "track_preset_job_id_reused";
     if (pid != r.pid) return "expected_pid_mismatch";
-    if (!active || (r.action == Action::Create && active != r.hwnd)) return "track_preset_window_not_active";
+    if (!active || (r.action == Action::Create && active != r.hwnd && active != r.projectView)) return "track_preset_window_not_active";
     job = {};
     job.id = id;
     job.request = std::move(r);

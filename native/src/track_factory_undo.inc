@@ -67,6 +67,9 @@ static bool bridgeLabelShapeOk(const wchar_t* label){
     return true;
 }
 
+// Implemented after the MixConsole label reader and native project-history registry are included.
+namespace bridge_history_detail { static void fields(FILE*, const char*, void*); }
+
 static void undoBridgeTrack(FILE* f,const char* argument){
     using Entry=void*(*)(void*);
     using Flag=bool(*)(void*);
@@ -125,9 +128,11 @@ static void undoBridgeTrack(FILE* f,const char* argument){
     }
 
     void* beforeTop=bridge_edit::top<Entry>(history);
-    const bool owned=beforeTop&&ownedHistoryLabel(beforeTop,label);
+    void* beforeRedo=bridge_edit::redo<Entry>(history);
+    const bool owned=beforeTop&&beforeTop!=beforeRedo&&ownedHistoryLabel(beforeTop,label);
 
-    fprintf(f,"\"ok\":true,\"read_only\":false,"
+    bridge_history_detail::fields(f, "undo", beforeTop);
+    fprintf(f,"\"read_only\":false,"
               "\"method\":\"undo through the project's OWN history. Ownership is an EQUALITY test "
               "against the label the create returned, so this can never revert an edit it did not "
               "make; then history slot 5; then the top is compared and the redo entry is read.\","
@@ -136,7 +141,7 @@ static void undoBridgeTrack(FILE* f,const char* argument){
 
     if(!owned){
         project->release();
-        fputs("\"undo_performed\":false,"
+        fputs("\"ok\":false,\"error\":\"creation_is_not_the_current_undo_entry\",\"undo_called\":false,\"undo_performed\":false,"
               "\"refusal\":\"the current history top does not carry the supplied label, so it belongs "
               "to a different edit -- the user's, another agent's, or a different creation of our own. "
               "Nothing was popped.\"}",f);
@@ -151,6 +156,9 @@ static void undoBridgeTrack(FILE* f,const char* argument){
     void* redoEntry=bridge_edit::redo<Entry>(history);
     const bool redoIsTheUndoneEntry=redoEntry==beforeTop;
 
+    const bool verified = called && moved && redoIsTheUndoneEntry;
+    fputs(verified ? "\"ok\":true,\"undo_performed\":true," :
+          "\"ok\":false,\"error\":\"creation_undo_transition_unconfirmed\",\"result_unknown\":true,\"automatic_retry_allowed\":false,", f);
     fprintf(f,"\"undo_called\":true,\"undo_result\":%s,\"history_top_moved\":%s,"
               "\"redo_entry_is_the_undone_entry\":%s,",
             called?"true":"false",moved?"true":"false",redoIsTheUndoneEntry?"true":"false");

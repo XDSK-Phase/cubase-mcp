@@ -182,14 +182,15 @@ inline void flagNames(FILE* f, int32_t flags) {
 }
 inline bool terminated(const char16_t* t, size_t cap) { for (size_t i = 0; i < cap; ++i) if (!t[i]) return true; return false; }
 
-struct Table { int32_t count = kFault; std::vector<ControllerParameterInfo> infos; bool complete = false; };
+struct Table { int32_t count = kFault; std::vector<ControllerParameterInfo> infos; std::vector<int32_t> sdk, skipped; bool complete = false; };
 inline Table readTable(void* c) {
     Table t; t.count = gCount(c);
     if (t.count < 0 || t.count > 65536) return t;
     t.infos.reserve(size_t(t.count));
     for (int32_t i = 0; i < t.count; ++i) {
         ControllerParameterInfo info{};
-        if (gInfo(c, i, &info) != 0) return t;
+        if (gInfo(c, i, &info) != 0) { t.skipped.push_back(i); continue; }
+        t.sdk.push_back(i);
         info.title[127] = info.shortTitle[127] = info.units[127] = 0;
         t.infos.push_back(info);
     }
@@ -197,7 +198,7 @@ inline Table readTable(void* c) {
     return t;
 }
 inline const ControllerParameterInfo* find(const Table& t, uint32_t id, int32_t* index = nullptr) {
-    for (size_t i = 0; i < t.infos.size(); ++i) if (t.infos[i].id == id) { if (index) *index = int32_t(i); return &t.infos[i]; }
+    for (size_t i = 0; i < t.infos.size(); ++i) if (t.infos[i].id == id) { if (index) *index = t.sdk[i]; return &t.infos[i]; }
     return nullptr;
 }
 // ---- build 54 (Valhalla live finding): plug-ins whose formatter ignores the requested value -----------------------------
@@ -403,18 +404,29 @@ inline void emitWriteDetails(FILE* f, void* c, const ControllerParameterInfo* p,
 // ctx null or !ctx->enabled: READ -- the setter is never called (R92); probe-needing parameters answer a status code.
 inline bool emitValues(FILE* f, void* c, const Wire& w, ProbeCtx* ctx = nullptr) {
     const Table t = readTable(c);
+    if (!t.skipped.empty()) {
+        fprintf(f, "\"skipped_rows\":%zu,\"unreadable_parameter_rows\":[", t.skipped.size());
+        for (size_t i=0;i<t.skipped.size();++i) fprintf(f, "%s%d",i?",":"",t.skipped[i]);
+        fputs("],", f);
+    }
     fprintf(f, "\"parameter_count\":%d,\"table_complete\":%s,\"parameters\":[", t.count, t.complete ? "true" : "false");
     if (!t.complete) { fputs("],\"formats\":[],\"parses\":[]", f); return false; }
     // One table and one read-only formatter classification per ID per exchange.
     // No cross-call reuse of current values, programs or controller handles.
     std::unordered_map<uint32_t, int32_t> index;
-    if (!w.all || !w.formats.empty() || !w.parses.empty()) {
-        index.reserve(t.infos.size());
-        for (int32_t i = 0; i < t.count; ++i) index.emplace(t.infos[i].id, i);
+    index.reserve(t.infos.size());
+    for (int32_t i=0; i<int32_t(t.infos.size()); ++i) {
+        auto result=index.emplace(t.infos[i].id,i);
+        if (!result.second) result.first->second=-2;
     }
     auto lookup = [&](uint32_t id) -> const ControllerParameterInfo* {
         const auto it = index.find(id);
-        return it == index.end() ? nullptr : &t.infos[it->second];
+        return it == index.end() || it->second < 0 ? nullptr : &t.infos[it->second];
+    };
+    auto missing = [&](uint32_t id) {
+        auto it = index.find(id);
+        if(it!=index.end() && it->second==-2) fputs(",\"error\":\"duplicate_parameter_id_in_controller\"",f);
+        else if (!t.skipped.empty()) fputs(",\"error\":\"parameter_not_identifiable_in_partial_controller_table\"",f);
     };
     std::unordered_map<uint32_t, ProbeVerdict> verdicts;
     auto verdictFor = [&](const ControllerParameterInfo& p) {
@@ -424,14 +436,24 @@ inline bool emitValues(FILE* f, void* c, const Wire& w, ProbeCtx* ctx = nullptr)
         return entry.first->second;
     };
     std::vector<int32_t> order;
-    if (w.all) { for (int32_t i = w.offset; i < int32_t(t.infos.size()) && int32_t(order.size()) < w.limit; ++i) order.push_back(i); }
+    if (w.all) {
+        for (int32_t i=0; i<int32_t(t.sdk.size()); ++i) {
+            const int32_t sdk=t.sdk[i];
+            if (sdk<w.offset) continue;
+            if (sdk-w.offset>=w.limit) break;
+            order.push_back(i);
+        }
+    }
     else for (uint32_t id : w.ids) { auto it = index.find(id); order.push_back(it == index.end() ? -1 : it->second); }
     for (size_t k = 0; k < order.size(); ++k) {
         if (k) fputc(',', f);
-        if (order[k] < 0) { fprintf(f, "{\"id\":%u,\"known\":false}", w.ids[k]); continue; }
+        if (order[k] < 0) { fprintf(f, "{\"id\":%u,\"known\":false", w.ids[k]); missing(w.ids[k]); fputc('}', f); continue; }
         const auto& p = t.infos[size_t(order[k])];
+        if (index.at(p.id)<0) {
+            fprintf(f,"{\"id\":%u,\"index\":%d,\"known\":false",p.id,t.sdk[order[k]]); missing(p.id); fputc('}',f); continue;
+        }
         double v = 0; const bool haveV = gNormalized(c, p.id, &v);
-        fprintf(f, "{\"id\":%u,\"known\":true,\"index\":%d,\"title\":", p.id, order[k]); text16(f, p.title);
+        fprintf(f, "{\"id\":%u,\"known\":true,\"index\":%d,\"title\":", p.id, t.sdk[order[k]]); text16(f, p.title);
         fputs(",\"short_title\":", f); text16(f, p.shortTitle);
         fputs(",\"units\":", f); text16(f, p.units);
         fprintf(f, ",\"step_count\":%d,\"default_normalized\":", p.stepCount); number(f, p.defaultNormalizedValue);
@@ -484,6 +506,7 @@ inline bool emitValues(FILE* f, void* c, const Wire& w, ProbeCtx* ctx = nullptr)
     for (size_t k = 0; k < w.formats.size(); ++k) {
         const auto& e = w.formats[k]; const ControllerParameterInfo* info = lookup(e.first);
         fprintf(f, "%s{\"id\":%u,\"known\":%s,\"normalized\":", k ? "," : "", e.first, info ? "true" : "false"); number(f, e.second);
+        if (!info) missing(e.first);
         if (info) {
             const ProbeVerdict verdict = verdictFor(*info);
             if (const char* code = probeBlocked(verdict, ctx)) {
@@ -502,6 +525,7 @@ inline bool emitValues(FILE* f, void* c, const Wire& w, ProbeCtx* ctx = nullptr)
         const auto& e = w.parses[k]; const ControllerParameterInfo* info = lookup(e.first);
         char16_t buf[128]{}; memcpy(buf, e.second.data(), e.second.size() * sizeof(char16_t));
         fprintf(f, "%s{\"id\":%u,\"known\":%s,\"text\":", k ? "," : "", e.first, info ? "true" : "false"); text16(f, buf);
+        if (!info) missing(e.first);
         if (info) {
             double v = -1; const int32_t r = gValue(c, e.first, buf, &v); const bool parsed = r == 0 && std::isfinite(v) && v >= 0 && v <= 1;
             const ProbeVerdict verdict = verdictFor(*info);

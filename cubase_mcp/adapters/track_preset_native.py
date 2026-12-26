@@ -47,6 +47,8 @@ def run_command(session, project, action, *, timeout, checkpoint=None, selection
         if not selection or selection.get("status") != "selected":
             raise ValueError("Select one verified .trackpreset first.")
         path = selection["path"]
+        if selection.get("project_view"):
+            command += f":project_view={_hex(selection['project_view'])}"
         command += (f":hwnd={_hex(selection['hwnd'])}:expected_medium={_hex(selection['medium'])}"
                     f":expected_path_utf16le={path.encode('utf-16-le').hex()}")
     try:

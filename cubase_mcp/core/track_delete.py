@@ -106,7 +106,7 @@ def scope_refs(tree: list[dict], targets: list[str]) -> set[str]:
     return scope
 
 
-def classify(tree: list[dict], mixer_channels: list[dict]) -> dict[str, str]:
+def classify(tree: list[dict], mixer_channels: list[dict], joined=None) -> dict[str, str]:
     """ref -> kind for every track node; channel tracks resolved by unique mixer name, containers detected."""
     tracks = track_nodes(tree)
     by_name: dict[str, list[str]] = {}
@@ -117,7 +117,9 @@ def classify(tree: list[dict], mixer_channels: list[dict]) -> dict[str, str]:
     for ref, n in tracks.items():
         kind = FAMILY_KIND.get(n.get("native_class_family") or "") or RVA_KIND.get(n.get("native_class_rva") or "", "other")
         if kind == "channel":
-            roles = set(by_name.get(n.get("name") or "", []))
+            channel = (joined or {}).get(ref) or {}
+            role = MIXER_CHANNEL_KIND.get(channel.get("role"))
+            roles = {role} if role else set(by_name.get(n.get("name") or "", []))
             kind = roles.pop() if len(roles) == 1 else "channel"
         kinds[ref] = kind
     by_parent = _child_index(tree)
@@ -348,11 +350,120 @@ def send_destinations(mixer_frame: dict) -> dict[str, list[dict]]:
             if not isinstance(slot, dict):
                 continue
             i = slot.get("slot")
-            dest = next((c.get("display") for c in slot.get("identity_candidates") or []
+            identity = next((c for c in slot.get("identity_candidates") or []
                          if isinstance(c, dict) and c.get("field") == f"send{i}_identity_outputBus" and c.get("available")), None)
             on = next((c.get("raw") for c in slot.get("controls") or []
                        if isinstance(c, dict) and c.get("field") == f"send{i}_enabled"), None)
-            if isinstance(dest, str):
-                sends.append({"slot": i, "destination": dest, "enabled": bool(on) if on in (0, 1) else None})
+            if identity and isinstance(identity.get("display"), str):
+                send = {"slot": i, "destination": identity["display"], "enabled": bool(on) if on in (0, 1) else None}
+                if identity.get("raw") is not None:
+                    send["destination_raw"] = identity["raw"]
+                sends.append(send)
         out[str(row.get("track_id"))] = sends
     return out
+
+
+def same_route(before: dict, after: dict) -> bool:
+    """Filter unchanged destinations in a set of identically named live buses."""
+    return bool(before.get("output_id") and before.get("output_id") == after.get("output_id")
+                and before.get("output") == after.get("output")
+                and before.get("sends") == after.get("sends")
+                and all("destination_raw" in s for s in before.get("sends", ())))
+
+
+def history_steps(before: dict, submitted: list[dict], after: dict) -> int | None:
+    """Count contiguous native folder-level commands, never infer steps from target count."""
+    if before.get("inhibited") or after.get("inhibited") or not submitted:
+        return None
+    prior = before.get("undo_entry")
+    if not prior:
+        return None
+    seen = {prior}
+    for row in submitted:
+        changed = row.get("undo_entry_after")
+        if (row.get("undo_entry_before") != prior or not changed or changed == "0" or changed in seen
+                or row.get("redo_entry_after") != "0"
+                or (row.get("native") or {}).get("one_new_history_top_state1") is False):
+            return None
+        seen.add(changed)
+        prior = changed
+    if after.get("undo_entry") == prior and after.get("redo_entry") == "0":
+        return len(submitted)
+    return None
+
+
+def link_removal_folds(records, registered, reply, scope):
+    """Relate the native fold to the *original* IDs, never to a coincident pointer alone.
+
+    registered is chronological [(history entry, tuple(request IDs)), ...].
+    Keep one inverse only when the fold lies wholly inside this removal.
+    For a wider fold the batch owns Undo. Never use a child request to undo
+    unrelated work. This consumes existing evidence and issues no commands.
+    """
+    if not records or reply.get("ok") is not True or reply.get("folded") is not True:
+        return
+    touched = {str(rid) for _, ids in registered for rid in ids}
+    if not touched:
+        return
+    entry = reply.get("resulting_entry")
+    owner = str(reply.get("id") or "")
+    targets = [a for a, _ in registered]
+    for rid, rec in list(records.items()):
+        owners = list(rec.get("undo_owners", ()))  # newest first
+        if not touched.intersection(owners):
+            continue
+        rows = list(rec["undo_tops"])
+        newest = list(reversed(targets))
+        # An entry shared with any other command no longer means this delete.
+        start = rows.index(newest[0]) if newest and newest[0] in rows else -1
+        end = start + len(newest)
+        member = (start >= 0 and rows[start:end] == newest and len(owners) == len(rows)
+                  and list(reversed([(x,) for x in owners[start:end]])) == [ids for _, ids in registered])
+        if (not member or not isinstance(entry, str) or not entry or entry == "0"
+                or not owner.isdecimal() or int(owner) <= 0):
+            records.pop(rid)
+            scope.removal_folds[rid] = None
+            continue
+        rows[start:end] = [entry]
+        owners[start:end] = [owner]
+        rec.update(steps=len(rows), undo_tops=rows, undo_owners=owners,
+                   undo_after=rows[0], redo_after_full_undo=rows[-1])
+        scope.removal_folds[rid] = len(rows)
+
+
+def folded_removal_result(out, scope):
+    """Render the final step count with its inverse, not a pre-fold recipe."""
+    hints = getattr(scope, "removal_folds", None)
+    undo = out.get("undo")
+    if not hints or not isinstance(undo, dict) or undo.get("scope") != "track_removal":
+        return out
+    rid = str(undo.get("request_id"))
+    if rid not in hints:
+        return out
+    count = hints[rid]
+    proof = dict(out.get("verification") or {})
+    if "history_entries_added" in proof:
+        proof["entries_before_grouping"] = proof.pop("history_entries_added")
+    if count is None:
+        return {**out, "verification": proof, "undo": {"reason": "part_of_larger_native_group"},
+                "undo_note": "The batch owns this history step. This delete has no separate Undo."}
+    proof["history_entries_added"] = count
+    proof["grouped_by_host"] = True
+    return {**out, "verification": proof, "undo": {**undo,
+            "note": f"Undoes this removal through Cubase history ({count} step(s)). Restored IDs may change."}}
+
+
+def joined_channels(project_id, tree, links, channels):
+    """Accept only canonical links from the same track frame. Never zip names or ordinals."""
+    if not isinstance(links, dict):
+        return {}
+    by_id = {row.get("id"): row for row in channels}
+    valid = {}
+    for ref in track_nodes(tree):
+        native = links.get(ref)
+        if not isinstance(native, str):
+            continue
+        ch = by_id.get(f"{project_id}.{native}")
+        if ch:
+            valid[ref] = ch
+    return valid

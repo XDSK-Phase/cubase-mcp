@@ -5,8 +5,8 @@ static bool sizingMovesCommandBinary(const unsigned char*h){
  static constexpr const auto& expected = ::compat_pins::tokens.k1235;
  unsigned char actual[sizeof(expected)]={};return nativeWindowContextRead((uintptr_t)h+0x3172500,actual,sizeof(actual))&&! compat_pins::compare(actual,expected,sizeof(actual));
 }
-static NormalLeftPlan stageSizingMovesLeft(BridgeUnknown*g,BridgeUnknown*parent,BridgeUnknown*edit,const unsigned char*h,double requested){
- auto r=planNativeNormalLeft(g,parent,h,requested);if(!r.available)return r;
+static NormalLeftPlan stageSizingMovesLeft(BridgeUnknown*g,BridgeUnknown*parent,BridgeUnknown*edit,const unsigned char*h,double requested,const NormalLeftPlan* checked=nullptr){
+ auto r=checked?*checked:planNativeNormalLeft(g,parent,h,requested);if(!r.available)return r;
  if(!sizingMovesCommandBinary(h)||!midiNoteTimeEditModeZero(edit,h)){r.available=false;r.error="original_MSizeCommand_or_mode0_unavailable";return r;}
  r.nativeOffset=r.beforeNativeOffset; // content follows new left edge; no Normal offset compensation
  if(r.canonicalStart!=requested){r.available=false;r.error="canonical_left_edge_required";return r;}

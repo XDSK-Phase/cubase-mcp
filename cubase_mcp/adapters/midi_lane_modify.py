@@ -9,6 +9,7 @@ import math
 import re
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
+from ..core import transaction as txn
 from ..core.mailbox import BridgeError, MailboxSession
 from ..core.midi_values import read_event_payload
 from ..core.midi_caps import batch_cap
@@ -178,7 +179,13 @@ def edit_lane_values(
         return result
     request_id = str(reply["id"])
     result["request_id"] = request_id
+    if take := txn.settle_take(reply, result):
+        if take == "applied":
+            result.update(updated_ids=changed_ids, operation_count=1)
+        return result
     receipt = reply.get("receipt")
+    if receipt == "0":
+        receipt = None
     if reply.get("ok") is not True or reply.get("submitted") is not True or reply.get("effect_verified") is not True or not receipt:
         if reply.get("submitted") is True and reply.get("undo_available") is True and receipt:
             try:
@@ -377,7 +384,16 @@ def edit_lane_fields(
             )
             return result
         request_id = str(reply["id"])
+        if take := txn.settle_take(reply, result):
+            result["request_id"] = request_id
+            if take != "applied":
+                return result
+            result["updated_ids"].extend(eid for eid, _ in group)
+            result["operation_count"] += 1
+            continue
         receipt = reply.get("receipt")
+        if receipt == "0":
+            receipt = None
         if reply.get("ok") is not True or reply.get("submitted") is not True or reply.get("effect_verified") is not True or not receipt:
             if reply.get("submitted") is True and reply.get("undo_available") is True and receipt:
                 try:

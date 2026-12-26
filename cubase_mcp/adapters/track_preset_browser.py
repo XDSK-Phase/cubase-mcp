@@ -54,10 +54,47 @@ class _Browser:
         self.timeout, self.checkpoint = timeout, checkpoint
         self.lane = UiLane(session.request.parent, timeout)
         self.hwnd = self.owner = None
+        self.activations = []
+        self.project_view = None
+        self.project_candidate = None
+        self.supports = getattr(project, "supports", lambda _: False)
+        self.reactivated = False
 
     def check(self):
         if self.checkpoint is not None:
             self.checkpoint()
+
+    def activate(self, handle, *, project=False):
+        active = self.lane.call("ui_active_window")
+        if active.get("ok") is not True:
+            raise _Stop("The active Cubase window could not be checked.")
+        current = _hex(active["active_window"]) if active.get("active_window") not in (None, "0") else None
+        if current == handle:
+            self.project_view = None
+            return
+        if (current and not project and self.supports("track_preset_from_project_v1") is True
+                and self.supports("inspect_native_window_controllers") is True):
+            from .track_ops import resolve_project_hwnd
+            if not self.project_candidate:
+                self.project_candidate = _hex(resolve_project_hwnd(self.session, self.project))
+            if self.project_candidate == current:
+                self.project_view = current
+                return
+        self.project_view = None
+        if self.supports("ui_activate") is not True:
+            raise _Stop("MediaBay is not the active Cubase window.", reason="track_preset_window_not_active")
+        if self.hwnd and not project:
+            if self.reactivated:
+                raise _Stop("MediaBay did not stay active.", reason="track_preset_focus_changed")
+            self.reactivated = True
+        self.check()
+        reply = self.lane.call(f"ui_activate:{handle}")
+        self.activations.append({"target": "project" if project else "MediaBay", "window": handle,
+                                 "foreground_changed": reply.get("foreground_changed_by_call")})
+        current = self.lane.call("ui_active_window")
+        if (reply.get("ok") is not True or current.get("ok") is not True
+                or current.get("active_window") in (None, "0") or _hex(current["active_window"]) != handle):
+            raise _Stop("Cubase could not activate this window.", reason="track_preset_window_not_active")
 
     def window(self):
         self.check()
@@ -70,22 +107,31 @@ class _Browser:
         candidates = [w for w in rows if w.get("visible") and
                       re.fullmatch(r"(?:Cubase[^-]*-\s*)?Media\s*Bay(?:\s+[-–—]\s+.*)?",
                                    str(w.get("title", "")).strip(), re.I)]
-        if len(candidates) > 1 or (candidates and not candidates[0].get("enabled")):
-            raise _Stop("MediaBay is disabled or more than one browser window matches.")
+        if len(candidates) > 1 or (candidates and (not candidates[0].get("enabled") or candidates[0].get("iconic"))):
+            raise _Stop("MediaBay is disabled or minimized, or more than one browser window matches.")
         handle = _hex(candidates[0].get("handle")) if candidates else None
         if self.hwnd is not None and handle != self.hwnd:
             raise _Stop("The MediaBay window changed. No preset was submitted.")
         if handle:
-            active = self.lane.call("ui_active_window")
-            if active.get("ok") is not True or _hex(active.get("active_window")) != handle:
-                raise _Stop("MediaBay is already open. Select its window in Cubase to continue.",
-                            reason="track_preset_window_not_active")
+            self.activate(handle)
         return handle
 
     def open(self):
         self.hwnd = self.window()
         if self.hwnd:
             return
+        self.check()
+        if self.supports("ui_activate") is True and self.supports("inspect_native_window_controllers") is True:
+            from .track_ops import resolve_project_hwnd
+            handle = _hex(resolve_project_hwnd(self.session, self.project))
+            rows = ui_ops.windows(self.lane)
+            busy = ui_ops.lifecycle_busy(rows)
+            if busy:
+                raise _Stop(busy["error"], busy=True, reason=busy["reason"], stopped_on=busy["stopped_on"])
+            if not any(w.get("visible") and w.get("enabled") and not w.get("iconic") and w.get("handle")
+                       and _hex(w["handle"]) == handle for w in rows):
+                raise _Stop("The verified project window is unavailable.")
+            self.activate(handle, project=True)
         self.check()
         job = run_command(self.session, self.project, "open", timeout=self.timeout, checkpoint=self.checkpoint)
         if job.get("state") != "returned" or job.get("error"):
@@ -215,11 +261,17 @@ class _Browser:
             raise _Stop("MediaBay selected file or Medium changed before handoff.")
         if _selection(self.interaction(query)) != [medium]:
             raise _Stop("MediaBay selection changed before handoff.")
-        return dict(status="selected", hwnd=self.hwnd, medium=medium, path=path)
+        self.window()  # recheck after the last read, before native create rechecks HWND, owner, path and selection
+        selection = dict(status="selected", hwnd=self.hwnd, medium=medium, path=path)
+        if self.activations:
+            selection["activations"] = self.activations
+        if self.project_view:
+            selection["project_view"] = self.project_view
+        return selection
 
 
 def select_preset(session, project, path: str, *, timeout=8.0, checkpoint=None) -> dict:
-    """Select and independently verify a native row. No UI activation, keystrokes or automatic retries."""
+    """Select and independently verify a native row. In-process activation only, no keystrokes or retried writes."""
     target = PureWindowsPath(path)
     if not target.is_absolute() or target.suffix.casefold() != ".trackpreset":
         return dict(status="not_submitted", error="Supply the full .trackpreset path.")

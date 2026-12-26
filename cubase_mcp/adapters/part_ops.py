@@ -8,7 +8,7 @@ import math
 import re
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
-from ..core import transaction as txn
+from ..core import part_bounds, transaction as txn
 from ..core.mailbox import BridgeError, MailboxSession
 
 if TYPE_CHECKING:
@@ -16,8 +16,28 @@ if TYPE_CHECKING:
 
 PartEditAction = Literal["move", "resize_left", "resize_right", "slip", "stretch_left", "stretch_right", "split"]
 _TOKEN16 = re.compile(r"[0-9a-f]{16}")
-_DELETE_BATCH = 8
-_DELTA_BATCH = 8
+_DYNAMIC_PARTS = "inspect_midi_part_batch_limits"
+
+
+def _groups(entries, prefix, dynamic, *, delete=False):
+    """Budget complete ASCII rows (including separators), keeping legacy bridge limits."""
+    budget = ((64 << 20)-1 if dynamic else 1200 if delete else 3500)-len(prefix.encode("ascii"))
+    if delete and not dynamic:
+        budget=min(1023,budget)
+    max_items=(1<<20 if delete else 65536) if dynamic else (8 if delete else 65536)
+    group,used=[],0
+    for entry in entries:
+        text=f"{entry.ref}@{entry.path}" if delete else entry
+        n=len(text.encode("ascii"))
+        if n>budget:
+            raise ValueError("This Part path exceeds the active bridge's wire capacity.")
+        if group and (used+n+1>budget or len(group)>=max_items):
+            yield group
+            group,used=[],0
+        used+=n+bool(group)
+        group.append(entry)
+    if group:
+        yield group
 _SETTLED = object()  # a chunk that was verified and kept before the next one was sent
 _SLIP_RETAIN = "retain_midi_part_slip_delta"
 _SLIP_UNDO = "undo_midi_part_slip_delta"
@@ -130,17 +150,20 @@ def edit_midi_part(
 
     request_id = str(reply["id"])
     result["request_id"] = request_id
-    accepted = (
-        reply.get("accepted_boundary_seconds")
-        or reply.get("accepted_boundary_project_seconds")
-        or reply.get("canonical_position_seconds")
-    )
+    if action in ("stretch_left", "stretch_right"):
+        for key in ("stretch_check", "stretch_us", "queued_child_timing_changed"):
+            if key in reply:
+                result[key] = reply[key]
+    accepted = next((reply[k] for k in ("accepted_boundary_seconds", "accepted_boundary_project_seconds",
+                                         "canonical_position_seconds") if reply.get(k) is not None), None)
     if type(accepted) in (int, float) and math.isfinite(accepted):
         result["accepted_seconds"] = float(accepted)
 
     if reply.get("error") == "no_change_requested" and reply.get("submitted") is not True:
         # Blind d2-b31: the Part already has that boundary (e.g. resize_right to its current end). Nothing to do.
         result.update(status="no_change", note=f"The Part already has that {action} position; nothing was changed.")  # type: ignore[typeddict-unknown-key]
+        return result
+    if txn.settle_take(reply, result):
         return result
     if reply.get("ok") is not True or reply.get("submitted") is not True or reply.get("effect_verified") is not True:
         if reply.get("submitted") is True and reply.get("undo_available") is True and not (
@@ -160,10 +183,12 @@ def edit_midi_part(
             retain_request_id=str(exc.request_id) if exc.request_id is not None else None,
             error=f"MIDI part {action} succeeded (request {request_id}), but receipt finalization failed: {exc}",
         )
+        _pending_geometry(result,reply)
         return result
     result["retain_request_id"] = str(kept["id"])
     if kept.get("ok") is not True or kept.get("receipt_released") is not True:
         result["error"] = kept.get("error") or "MIDI part edit succeeded, but receipt was not released."
+        _pending_geometry(result,reply,kept)
         return result
     result["status"] = "applied"
     return result
@@ -177,7 +202,7 @@ def delete_midi_parts(
     include_contents: bool = False,
     checkpoint: Callable[[], None] | None = None,
 ) -> DeletePartsResult:
-    """Preview, delete, and retain deletion of 1..N MIDI parts in batches of up to 8."""
+    """Preview, delete, and retain deletion of 1..N MIDI parts in native batches sized by the bridge wire."""
     if not parts:
         raise ValueError("Provide at least one MIDI part to delete.")
     if len({p.ref for p in parts}) != len(parts):
@@ -191,7 +216,8 @@ def delete_midi_parts(
         "status": "applied",
     }
 
-    for group in batched(parts, _DELETE_BATCH):
+    prefix=f"preview_delete_midi_parts:{project.wire}:content_policy={policy}:targets="
+    for group in _groups(parts,prefix,project.supports(_DYNAMIC_PARTS),delete=True):
         if checkpoint is not None:
             checkpoint()
         targets_wire = ";".join(f"{p.ref}@{p.path}" for p in group)
@@ -396,36 +422,55 @@ def batch_delta_midi_parts(
     mode: Literal["move", "slip"],
     delta_seconds: float,
     checkpoint: Callable[[], None] | None = None,
+    *, absolute_seconds: float | None = None, current_bounds: list[dict] | None = None,
 ) -> PartsBatchDeltaResult:
-    """Move or slip MIDI parts by delta_seconds (background-safe, zero UI selection). The native op takes up to 8
-    parts; more are sent as chunks of 8 queued in ONE transaction (one History entry; a refused chunk rolls the whole
-    tool call back when the bridge has transactions, else the chunks run in order and the result names what stayed)."""
+    """Move or slip by a delta or one absolute target. Read the origin once and bind the CAS to that read."""
     if not parts:
         raise ValueError(f"Provide at least one MIDI part for batch {mode}.")
     if len({p.ref for p in parts}) != len(parts):
         raise ValueError("Each MIDI part may appear at most once.")
-    if not math.isfinite(delta_seconds) or delta_seconds == 0.0 or abs(delta_seconds) > 1_000_000:
+    if absolute_seconds is not None:
+        if len(parts)!=1 or not math.isfinite(absolute_seconds) or (mode=="move" and absolute_seconds<0):
+            raise ValueError("Expected a single Part and a finite absolute target.")
+    elif not math.isfinite(delta_seconds) or delta_seconds == 0.0 or abs(delta_seconds) > 1_000_000:
         raise ValueError("delta_seconds must be finite, non-zero, and within +/-1,000,000.")
 
     scoped_slip = mode == "slip" and project.supports(_SLIP_RETAIN) and project.supports(_SLIP_UNDO)
-    # All bounds reads first (one exchange when queued), then the checks.
-    reads = [session.call(f"inspect_midi_part_endpoint_frames:{project.wire}:part_paths={p.path}:scope=part_bounds")
-             for p in parts]
-    # The slip CAS consumes signed scalar seconds, separate from the projected native tick.
+    # Carry the same row into both delta_beats conversion and the CAS. A
+    # stale ID/path, or an observed origin change, is never replanned here.
+    compact = project.supports(part_bounds.OP)
+    if compact:
+        reads = (current_bounds if current_bounds is not None
+                 else part_bounds.complete_bounds(session, project, parts))
+    else:
+        reads = [session.call(f"inspect_midi_part_endpoint_frames:{project.wire}:part_paths={p.path}:scope=part_bounds")
+                 for p in parts]
     part_entries: list[str] = []
-    for p, ep in zip(parts, reads):
-        rows = ep.get("parts") or []
-        if ep.get("ok") is not True or len(rows) != 1 or not isinstance(rows[0], dict):
-            raise BridgeError(f"Could not read current bounds for MIDI part {p.id}.")
-        row = rows[0]
-        if row.get("part_id") != p.ref or row.get("part_path") != p.path:
-            raise BridgeError(f"Cubase returned bounds for a different MIDI part than {p.id}.")
-        if mode == "move":
-            val = ((row.get("Part_start") or {}).get("native_inverse_scalar") or {}).get("value")
+    for p, ep in zip(parts, reads, strict=True):
+        if compact:
+            if ep.get("id") != p.ref or ep.get("path") != p.path:
+                raise BridgeError(f"Mismatched current MIDI Part {p.id}.")
+            val = ep["start"] if mode == "move" else ep["origin"]
         else:
-            val = (row.get("formal_content_origin_scalar") or {}).get("value")
+            rows = ep.get("parts") or []
+            if ep.get("ok") is not True or len(rows) != 1 or not isinstance(rows[0], dict):
+                raise BridgeError(f"Could not read current bounds for MIDI part {p.id}.")
+            row = rows[0]
+            if row.get("part_id") != p.ref or row.get("part_path") != p.path:
+                raise BridgeError(f"Cubase returned bounds for a different MIDI part than {p.id}.")
+            if mode == "move":
+                val = ((row.get("Part_start") or {}).get("native_inverse_scalar") or {}).get("value")
+            else:
+                val = (row.get("formal_content_origin_scalar") or {}).get("value")
         if type(val) not in (int, float) or not math.isfinite(val):
             raise BridgeError(f"Cubase did not return canonical {mode} origin seconds for part {p.id}.")
+        if absolute_seconds is not None:
+            delta_seconds=absolute_seconds-val
+            if delta_seconds==0:
+                return {"status":"no_change","project_id":project.id,"mode":mode,"delta_seconds":0,
+                        "accepted_seconds":val,"targets":[],"undo_steps":0}
+            if abs(delta_seconds)>1_000_000:
+                raise ValueError("The native Part delta must be within +/-1,000,000 seconds.")
         if mode == "slip" and not scoped_slip and (val < 0 or val + delta_seconds < 0):
             raise BridgeError("The active Cubase bridge does not support a negative MIDI content origin.")
         # Strict canonical %.17g format required by C++ parser!
@@ -440,7 +485,8 @@ def batch_delta_midi_parts(
         "status": "incomplete",
     }
     out: dict = result  # type: ignore[assignment]
-    chunks = [list(c) for c in batched(part_entries, _DELTA_BATCH)]
+    chunks = list(_groups(part_entries,f"{op}:{project.wire}:delta_seconds={float(delta_seconds):.17g}:parts=",
+                          project.supports(_DYNAMIC_PARTS)))
 
     def build(field: Callable[[str], str]) -> str:
         if scoped_slip:
@@ -461,6 +507,7 @@ def batch_delta_midi_parts(
         sent.append((reply, pre, len(chunk)))
         if pre is None:  # the write already ran (no transaction): settle before the next chunk
             if not _settle_delta(session, project, reply, None, mode, scoped_slip, out):
+                sent.pop()  # already settled, never repeat a failed finalization
                 break
             sent[-1] = (reply, _SETTLED, len(chunk))
     done = 0
@@ -476,10 +523,26 @@ def batch_delta_midi_parts(
     if len(chunks) > 1:
         out.update(chunks=len(chunks), parts_moved=done)
         if "error" in out and done:
-            out["error"] += f" {done} of {len(parts)} parts were already moved and stay (Undo removes them)."
+            out["error"] += f" {done} of {len(parts)} parts were already moved and stay."
     if "error" not in out and done == len(parts):
         out.update(targets=targets, status="applied")
+        if absolute_seconds is not None and len(targets)==1:
+            key="accepted_content_origin_seconds" if mode=="slip" else "accepted_start_seconds"
+            if type(targets[0].get(key)) in (float,int):
+                out["accepted_seconds"]=targets[0][key]
     return result
+
+
+def _pending_geometry(out: dict, reply: dict, kept=None) -> None:
+    """A verified submission and an unconfirmed receipt are separate facts.
+    Legacy bridges can still request a retain during the take."""
+    if reply.get("submitted") is True and reply.get("effect_verified") is True and not txn.rolled_back(reply):
+        out.update(outcome="applied_pending", applied=True, receipt_pending=True,
+                   automatic_retry_allowed=False, retryable=False)
+        if isinstance(kept,dict) and kept.get("error"):
+            out["retain_error"]=kept["error"]
+        if reply.get("targets"):
+            out["submitted_targets"]=reply["targets"]
 
 
 def _settle_delta(session: MailboxSession, project: Project, reply, pre, mode: str, scoped_slip: bool, out: dict) -> bool:
@@ -491,6 +554,13 @@ def _settle_delta(session: MailboxSession, project: Project, reply, pre, mode: s
         return False
     req_id = str(reply.get("id"))
     out.setdefault("request_id", req_id)
+    take = txn.settle_take(reply, out, matches=(not scoped_slip or pre is not None
+                                                or reply.get("mutation_request_id") == req_id))
+    if take:
+        if take == "applied":
+            out["_targets"] = reply.get("targets") or []
+            out["status"] = "incomplete"  # the whole request is applied only after its last chunk
+        return take == "applied"
     retain_cmd, undo_cmd = "retain_midi_part_geometry", "undo_midi_part_geometry"
     if scoped_slip and reply.get("submitted") is True:
         control = f"{project.wire}:mutation_request_id={reply.get('mutation_request_id') or req_id}"
@@ -522,11 +592,13 @@ def _settle_delta(session: MailboxSession, project: Project, reply, pre, mode: s
             retain_request_id=str(exc.request_id) if exc.request_id is not None else None,
             error=f"Batch {mode} succeeded (request {req_id}), but retain failed: {exc}",
         )
+        _pending_geometry(out,reply)
         return False
     if kept.get("id") is not None:
         out.setdefault("retain_request_id", str(kept["id"]))
     if kept.get("ok") is not True or kept.get("receipt_released") is not True:
         out["error"] = kept.get("error") or "Batch part edit succeeded, but receipt was not released."
+        _pending_geometry(out,reply,kept)
         return False
     out["_targets"] = reply.get("targets") or []
     return True
@@ -691,6 +763,23 @@ def import_smf_into_part(
     result["request_id"] = str(req_id)
     mut_id = reply.get("mutation_request_id")
     rec_id = reply.get("receipt_id")
+    after = reply.get("after")
+    ids = after.get("new_event_ids") if isinstance(after, dict) else None
+    if txn.take_reply(reply):
+        if txn.settle_take(reply, result, matches=(
+                str(mut_id) == str(req_id) and reply.get("independent_fresh_readback") is True
+                and not reply.get("restored_by_owned_undo") and isinstance(ids, list) and bool(ids))):
+            if result["status"] == "applied":
+                result.update(source_ppqn=reply.get("source_ppqn"), source_sha256=reply.get("source_sha256"),
+                              ignored_meta_event_count=reply.get("ignored_meta_event_count"), new_event_ids=ids)
+            return result
+    if (reply.get("recording") is True and reply.get("submitted") is True
+            and reply.get("history_ownership") is False):
+        # R11 omitted the take proof and event IDs even if the import succeeded.
+        result.update(outcome="unknown", result_unknown=True, undo_steps=0,
+                      error="SMF import submitted during recording. The bridge did not prove the result. "
+                            "Read the Part before attempting another import.")
+        return result
     if (
         reply.get("ok") is not True
         or reply.get("submitted") is not True

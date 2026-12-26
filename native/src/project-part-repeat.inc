@@ -25,18 +25,60 @@ template<class IsPart,class Capture>static Census fromTree(const project_track_t
  }out.complete=true;return out;
 }catch(const std::bad_alloc&){Census out;out.error="complete_Part_census_allocation_failed";return out;}
  catch(const std::length_error&){Census out;out.error="complete_Part_census_size_unrepresentable";return out;}
-static Census census(BridgeUnknown*project,const unsigned char*host)try{
+// Share the same complete resolver + formal peer walk as Part creation.
+// The directory order is still the formal track tree, including nested tracks.
+// Payload, owner/data checks and priority are freshly observed on every call.
+static Census censusRead(BridgeUnknown*project,const unsigned char*host)try{
  Census out;if(!project||!midiPartConcreteLayout(host)){out.error="unsupported_concrete_midi_part_layout";return out;}
- auto tree=project_track_tree::capture(project);
- return fromTree(tree,[&](const project_track_tree::Node&node){return midiPartConcreteRole((BridgeUnknown*)node.id,host);},[&](Part&row,const char*&error){
+ {
+  auto tree=project_track_tree::capture(project);
+  out=fromTree(tree,[&](const project_track_tree::Node&node){return midiPartConcreteRole((BridgeUnknown*)node.id,host);},
+               [](Part&,const char*&){return true;});
+ }
+ if(!out.complete||out.parts.empty())return out;
+ out.complete=false;size_t cursor=0;
+ auto&error=out.error;
+ auto readPart=[&](BridgeUnknown*event,BridgeUnknown*parent,BridgeUnknown*own,const auto*path,size_t depth){
+  if(cursor>=out.parts.size()||!event||!parent||!own)return false;
+  auto&row=out.parts[cursor];
+  if((uintptr_t)event!=row.id||depth!=size_t(row.depth)||
+     !std::equal(row.path,row.path+row.depth,path,[](int a,auto b){return a==int(b);}))return false;
  uintptr_t primary=row.id-0x20,pvt=0,gvt=0,method=0;static constexpr const auto& leaf = ::compat_pins::tokens.k253;unsigned char bytes[5]{};if(row.id<0x20||!nativeWindowContextRead(primary,&pvt,8)||pvt!=(uintptr_t)host+0x5f3f960||!nativeWindowContextRead(row.id,&gvt,8)||gvt!=(uintptr_t)host+0x5f3fd10||!nativeWindowContextRead(pvt+0x230,&method,8)||method!=(uintptr_t)host+0x1bc0400||!nativeWindowContextRead((uintptr_t)host+0x31baef0,bytes,5)|| compat_pins::compare(bytes,leaf,5)||!nativeWindowContextRead(primary+0x58,&row.data,8)||!row.data||!nativeWindowContextRead(row.data,&row.dataVT,8)){error="formal_Part_data_getter_profile_or_data_unreadable";return false;}
-  if(!midiDynamicPartSnapshot(project,row.id,host,row.snapshot,&error,MidiDynamicCaptureScope::UnifiedPayload))return false;
+  if(!midiDynamicPartSnapshotResolved(event,parent,own,host,row.snapshot,&error,MidiDynamicCaptureScope::UnifiedPayload))return false;
   uintptr_t dataAfter=0;if(!nativeWindowContextRead(primary+0x58,&dataAfter,8)||dataAfter!=row.data){error="Part_data_identity_changed_during_read";return false;}
-  row.priorityKnown=part_layer::readPriority([](uintptr_t a,void*o,size_t n){return nativeWindowContextRead(a,o,n);},row.id,(uintptr_t)host,row.priority);return true;
- });
+  row.priorityKnown=part_layer::readPriority([](uintptr_t a,void*o,size_t n){return nativeWindowContextRead(a,o,n);},row.id,(uintptr_t)host,row.priority);
+  ++cursor;return true;
+ };
+ std::vector<MidiPartTargetCandidate>observed;
+ const auto first=out.parts.front().id;
+ {
+  MidiNoteReadArgument selector;selector.hasPartId=true;selector.partId=first;
+  MidiCensusFind find;MidiDynamicFindLease lease{find};
+  if(!midiNoteTimeResolve(project,selector,find,&observed)||
+     !readPart(find.event,find.parentContext,find.partContext,find.indexPath,size_t(find.indexPathLength))){
+   if(!error)error="complete_MIDI_Part_resolution_failed";return out;
+  }
+ }
+ if(out.parts.size()>1&&!captureConcreteMidiPartPeers(project,host,first,observed,
+    [&](BridgeUnknown*event,BridgeUnknown*parent,BridgeUnknown*own,const std::vector<unsigned>&path){
+     return readPart(event,parent,own,path.data(),path.size());
+    })){
+  if(!error)error="complete_MIDI_Part_peer_resolution_failed";return out;
+ }
+ out.complete=cursor==out.parts.size();
+ if(!out.complete)error="complete_MIDI_Part_directory_changed";
+ return out;
 }catch(const std::bad_alloc&){Census out;out.error="complete_Part_census_allocation_failed";return out;}
  catch(const std::length_error&){Census out;out.error="complete_Part_census_size_unrepresentable";return out;}
 
+static Census census(BridgeUnknown*project,const unsigned char*host){
+ Census out;
+ auto observe=[&]{NativeRegionCacheScope regions;out=censusRead(project,host);};
+ if(!nativeGuardedWindow(observe,"project_MIDI_Part_census")){
+  out.complete=false;out.error="host_fault_during_MIDI_Part_census";
+ }
+ return out;
+}
 static const Part*find(const Census&c,uintptr_t id){for(auto&p:c.parts)if(p.id==id)return &p;return nullptr;}
 static std::vector<part_layer::Layer>censusLayers(const Census&c);
 // R76 (build 51): priority compared as the ORDER among overlapping Parts (part_layer::sameOrder), not the raw value.

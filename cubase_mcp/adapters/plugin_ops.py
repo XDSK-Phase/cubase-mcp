@@ -74,6 +74,8 @@ class SearchPluginParamsResult(TypedDict):
 
 
 _PARAMETER_NOT_WRITTEN = frozenset({
+    "duplicate_parameter_id_in_controller",
+    "parameter_not_identifiable_in_partial_controller_table",
     "instrument_parameter_identity_or_value_unverified",  # bridge could not read the parameter before any write
 })
 
@@ -198,14 +200,41 @@ def forget_published(plugin_id: str | None = None, *, prefix: str | None = None)
         _PUBLISHED_CACHE.clear()
 
 
+class _ParameterListing(dict):
+    """One current controller. Preserve row order and duplicate titles for name resolution."""
+    def __init__(self):
+        super().__init__()
+        self.rows = []
+        self.holes = []
+        self.duplicates = set()
+
+    def append_page(self, page):
+        self.holes.extend(page.get("unreadable_parameter_rows", ()))
+        self.duplicates.update(page.get("duplicate_parameter_ids", ()))
+        for item in page["parameters"]:
+            row = dict(item)
+            pid = row["parameter_id"]
+            if pid in self:
+                self.duplicates.add(pid)
+                self[pid]["parameter_error"] = "duplicate_parameter_id_in_controller"
+            if pid in self.duplicates:
+                row["parameter_error"] = "duplicate_parameter_id_in_controller"
+            self.rows.append(row)
+            self.setdefault(pid, row)
+
+    def __bool__(self):
+        # An all-unreadable controller is not evidence that the slot changed.
+        return bool(len(self) or self.holes)
+
+
 @fresh_reads()
 def _published_parameters(session: MailboxSession, project: "Project", plugin_id: str,
                           wanted: list[int] | None = None) -> dict[int, PluginParameter] | None:
     """Parameters the plugin publishes, keyed by id; None when the list cannot be read (preflight is skipped).
 
-    With `wanted`, paging stops as soon as every wanted id has been seen and none of them is read-only (the verdict
-    of parameter_ids_error cannot change after that); a missing or read-only id still reads the whole list so the
-    message can name the full count. The first page is small so the common case (low ids) is one short request."""
+    With `wanted`, stop once all requested IDs are present and writable. The native
+    setter is authoritative for duplicates beyond this numeric fast path. Name lookups
+    visit all pages and keep partial listings out of the cache."""
     want = set(wanted or ())
     # The same node/controller can change parameter names anywhere in its
     # listing on program change. Never resolve names from cached pages, even
@@ -220,7 +249,7 @@ def _published_parameters(session: MailboxSession, project: "Project", plugin_id
         # refused natively. An Insert write addresses the slot alone, so the preflight page stays its identity check.
         return cached
     try:
-        known: dict[int, PluginParameter] = {}
+        known = _ParameterListing()
         offset: int | None = 0
         queue = []
         count = None
@@ -236,19 +265,17 @@ def _published_parameters(session: MailboxSession, project: "Project", plugin_id
                 forget_published(plugin_id)
                 return None
             count = page.get("parameter_count")
-            rows = {row["parameter_id"]: row for row in page["parameters"]}
-            if known.keys() & rows.keys():
-                # A repeated ID across pages means the listing is inconsistent.
-                forget_published(plugin_id)
-                return None
-            known.update(rows)
+            known.append_page(page)
             offset = page["next_offset"]
+            if known.duplicates or known.holes:
+                forget_published(plugin_id)
             if offset is None or (want and want <= known.keys() and not any(known[pid].get("read_only") for pid in want)):
                 if offset is None:
                     # A complete listing supersedes old metadata, including
                     # parameters that disappeared after a program change.
                     forget_published(plugin_id)
-                _remember_published(plugin_id, known)
+                if not known.holes and not known.duplicates:
+                    _remember_published(plugin_id, known)
                 return known
         return None
     except Exception:  # noqa: BLE001 - preflight is best effort; the native write still validates each parameter
@@ -259,7 +286,14 @@ def parameter_ids_error(requested: list[int], known: dict[int, PluginParameter] 
     """Message when a requested id is not published or is read-only; None when fine or the list is unknown."""
     if not known:
         return None
+    duplicate = [pid for pid in requested if pid in getattr(known, "duplicates", ())
+                 or (known.get(pid) or {}).get("parameter_error") == "duplicate_parameter_id_in_controller"]
+    if duplicate:
+        return f"Nothing was written: duplicate_parameter_id_in_controller for {duplicate}. Other IDs remain usable."
     missing = [pid for pid in requested if pid not in known]
+    if missing and getattr(known, "holes", ()):
+        return (f"Nothing was written: parameter_not_identifiable_in_partial_controller_table for {missing}. "
+                f"{len(known.holes)} SDK row(s) unreadable. Use a listed readable ID.")
     locked = [pid for pid in requested if pid in known and known[pid].get("read_only")]
     if not missing and not locked:
         return None
@@ -336,6 +370,7 @@ def set_plugin_parameters(
         if type(item.normalized) not in (int, float) or not math.isfinite(item.normalized) or not 0.0 <= item.normalized <= 1.0:
             raise ValueError(f"Normalized parameter value must be in 0.0..1.0, got {item.normalized!r}.")
 
+    _retry_rack_observation(session, project)
     # Deploy 33: no full parameter listing before the write (Cubase refuses an unknown/read-only id itself, before
     # writing it); a listing the caller already holds is still used to catch a bad id before the first write.
     # D151: a bridge that advertises plugin_target_identity_v1 takes the expected root/node/controller on the Insert
@@ -389,6 +424,8 @@ def set_plugin_parameters(
                          display_after: str | None = None,
                          normalized_after: float | None = None) -> tuple[bool, bool]:
         """Process one single-parameter reply into `result`. Returns (handled_ok, should_return_now)."""
+        if type(reply.get("skipped_rows")) is int and reply["skipped_rows"] > 0:
+            result["skipped_rows"] = max(result.get("skipped_rows", 0), reply["skipped_rows"])
         normalized_after = observed_normalized(normalized_after)
         if normalized_after is not None:
             result.setdefault("_after_by_id", {})[item.parameter_id] = (display_after, normalized_after)
@@ -773,7 +810,7 @@ def search_plugin_parameters(
     if not needle and not automatable_only and include_hidden:
         page = read_plugin_parameters(session, project, plugin_id, offset, limit)
         params_out = [_annotate_unit(p) for p in page["parameters"]]
-        return SearchPluginParamsResult(
+        result = SearchPluginParamsResult(
             plugin_id=plugin_id,
             total_plugin_parameters=page["parameter_count"],
             matched_count=page["parameter_count"],
@@ -781,12 +818,21 @@ def search_plugin_parameters(
             next_offset=page["next_offset"],
             parameters=params_out,
         )
+        for key in ("skipped_rows", "unreadable_parameter_rows", "duplicate_parameter_ids"):
+            if key in page:
+                result[key] = page[key]
+        if page.get("skipped_rows"):
+            result["matched_count"] -= page["skipped_rows"]
+            result["matched_count_is_upper_bound"] = page["parameter_count"] > limit
+        return result
 
     all_matched: list[PluginParameter] = []
     partial: list[tuple[int, PluginParameter]] = []   # d54.1 d7: rows matching some of the words
     terms = needle.split()
     total = None
-    seen_ids = set()
+    seen_ids = {}
+    duplicate_ids = set()
+    holes = []
     stopped_early = False
     # d53c (live, HALion 7 with 9,793 parameters): a bindings page costs ~70 ms in Cubase whatever its size and holds at
     # most 256 rows, so pages are full (was 128: 77 pages, 8.4 s) and, after the first, go 16 per exchange (read_batch).
@@ -797,12 +843,14 @@ def search_plugin_parameters(
             forget_published(plugin_id)
             raise BridgeError("The plugin parameter count changed during the search. Read the parameters again.")
         total = page["parameter_count"]
+        holes.extend(page.get("unreadable_parameter_rows", ()))
         for param in page["parameters"]:
-            # Validate the complete page before filtering, including hidden rows.
-            if param["parameter_id"] in seen_ids:
+            pid = param["parameter_id"]
+            if pid in seen_ids:
                 forget_published(plugin_id)
-                raise BridgeError("Cubase returned a repeated parameter ID across pages. Read the parameters again.")
-            seen_ids.add(param["parameter_id"])
+                duplicate_ids.add(pid)
+                seen_ids[pid]["parameter_error"] = param["parameter_error"] = "duplicate_parameter_id_in_controller"
+            seen_ids[pid] = param
             _annotate_unit(param)
             if not include_hidden and param["hidden"]:
                 continue
@@ -859,13 +907,18 @@ def search_plugin_parameters(
         next_offset=offset + limit if offset + limit < len(all_matched) else None,
         parameters=sliced,
     )
-    if len(exact) == 1:
+    if holes:
+        result.update(skipped_rows=len(holes), unreadable_parameter_rows=holes)
+    if duplicate_ids:
+        result["duplicate_parameter_ids"] = sorted(duplicate_ids)
+    if len(exact) == 1 and not exact[0].get("parameter_error"):
         result["name_match"] = {"name": exact[0]["title"], "parameter_id": exact[0]["parameter_id"]}
-    title_counts: dict[str, int] = {}
-    for p in sliced:
+    # Include name collisions on other pages already read, without another request.
+    title_counts = {" ".join(str(p.get("title") or "").split()).casefold(): 0 for p in sliced}
+    for p in (all_matched if title_counts else ()):
         t_key = " ".join(str(p.get("title") or "").split()).casefold()
-        if t_key:
-            title_counts[t_key] = title_counts.get(t_key, 0) + 1
+        if t_key and t_key in title_counts:
+            title_counts[t_key] += 1
     dup_titles = sorted(k for k, c in title_counts.items() if c > 1)
     if dup_titles:
         result["duplicate_titles_note"] = (  # type: ignore[typeddict-unknown-key]
@@ -1017,6 +1070,7 @@ def clear_scoped_plugin_slot(
         if target_guard.supported(project):
             wire += f":expected_instance={expected_instance}"
             guarded = True
+    _retry_rack_observation(session, project)
     out: dict = {"channel_id": channel_id, "section": section, "slot_index": slot_index, "status": "incomplete"}
     if expected_instance is not None:
         out["instance_checked_by_bridge"] = guarded
@@ -1029,10 +1083,16 @@ def clear_scoped_plugin_slot(
                    result_unknown=exc.outcome == "unknown")
         return out
     out["request_id"] = str(reply.get("id"))
+    out.update(_plugin_observations(reply))
+    if "editor_was_open" not in out and isinstance(reply.get("before"), dict):
+        out["editor_was_open"] = reply["before"].get("editor_open")
     if reply.get("ok") is True and reply.get("already_empty") is True:
         out["status"] = "already_empty"
         return out
-    if reply.get("ok") is True and reply.get("effect_verified") is True:
+    if ((reply.get("ok") is True or _ui_only_legacy(reply, (
+            "foreground_changed_during_SetFx_clear", "preferences_changed_or_unobserved_during_SetFx_clear")))
+            and reply.get("effect_verified") is True and not reply.get("result_unknown")):
+        out["mixer_history_context"] = _history_context(reply, project, channel_id, slot_index, track_ref, "remove")
         out.update(status="cleared", removed_class_id=reply.get("removed_class_id") or cid,
                    discard_question_skipped=reply.get("discard_question_skipped") is True)
         return out
@@ -1110,6 +1170,7 @@ def set_slot_bypass(
     if type(bypassed) is not bool:
         raise ValueError("bypassed must be true or false.")
     family = "strip" if section == "Strips" else "insert"
+    _retry_rack_observation(session, project)
     before = inspect_slot_controls(session, project, channel_id, slot_index, section=section)
     scope = _slot_control_scope(project, channel_id, slot_index, section)
     cid = before.get("plugin_class_id")
@@ -1126,7 +1187,7 @@ def set_slot_bypass(
         f":expected_cid={cid}:expected_instance={inst}:expected_bypass={exp_b}:bypass={des_b}"
     )
     result: dict = {"channel_id": channel_id, "section": section, "slot_index": slot_index,
-                    "bypassed": bypassed, "status": "incomplete"}
+                    "bypassed": bypassed, "before_bypassed": before["bypassed"], "status": "incomplete"}
     try:
         reply = session.call(wire, writes=True, checkpoint=checkpoint)
     except BridgeError as exc:
@@ -1140,6 +1201,11 @@ def set_slot_bypass(
         result.update(error="Cubase did not confirm the submitted Strip slot identity.", result_unknown=True)
         return result
     receipt_id = reply.get("receipt_id") or 0
+    result.update(_plugin_observations(reply))
+    if reply.get("result_unknown") or (receipt_id and receipt_id != reply.get("id")):
+        result.update(error=reply.get("error") or "Bypass unconfirmed.", result_unknown=True,
+                      automatic_retry_allowed=False)
+        return result
     if section == "Strips":
         result.update(receipt_id=receipt_id, result_unknown=bool(reply.get("result_unknown")))
     state_verified = reply.get("effect_verified") is True
@@ -1202,7 +1268,7 @@ def _strip_power_matches(after: object, before: dict, power: bool) -> bool:
         and all(after.get(field) is power for field in _POWER_FIELDS)
         and after.get("plugin_class_id") == before["plugin_class_id"]
         and after.get("plugin_instance") == before["plugin_instance"]
-        and after.get("bypassed") is before["bypassed"]
+        and type(before.get("bypassed")) is bool and after.get("bypassed") is before["bypassed"]
     )
 
 
@@ -1306,6 +1372,7 @@ def set_slot_power(
         raise ValueError("power must be true or false.")
     scope = _slot_control_scope(project, channel_id, slot_index, section)
     family = "strip" if section == "Strips" else "insert"
+    _retry_rack_observation(session, project)
     before = inspect_slot_power(session, project, channel_id, slot_index, section=section)
     cid = before["plugin_class_id"]
     inst = before["plugin_instance"]
@@ -1316,7 +1383,8 @@ def set_slot_power(
         f"set_{family}_slot_power:{scope}"
         f":expected_cid={cid}:expected_instance={inst}:expected_power={exp_p}:power={des_p}"
     )
-    result: dict = {"channel_id": channel_id, "slot_index": slot_index, "power": power, "status": "incomplete"}
+    result: dict = {"channel_id": channel_id, "slot_index": slot_index, "power": power,
+                    "before_slot_power_on": before["power"], "status": "incomplete"}
     if section == "Strips":
         result["section"] = section
     try:
@@ -1329,6 +1397,14 @@ def set_slot_power(
 
     result["request_id"] = str(reply["id"])
     result["after"] = reply.get("after")
+    result.update(_plugin_observations(reply))
+    if (_ui_only_legacy(reply, ("foreground_window_changed_during_Insert_power",))
+            and _strip_power_matches(reply.get("after"), before, power)):
+        reply = dict(reply, ok=True)
+    if reply.get("result_unknown") or (reply.get("receipt_id") and reply["receipt_id"] != reply["id"]):
+        result.update(error=reply.get("error") or "Slot power unconfirmed.", result_unknown=True,
+                      automatic_retry_allowed=False)
+        return result
     if section == "Strips":
         return _settle_strip_power(session, scope, before, reply, result)
 
@@ -1412,6 +1488,7 @@ def apply_slot_preset(
     del data
     path_hex = str(p).encode("utf-8").hex()
 
+    _retry_rack_observation(session, project)
     before = inspect_slot_preset_state(session, project, channel_id, section, slot_index)
     native, _ = _channel_address(project, channel_id)
     cid = before["plugin_class_id"]
@@ -1466,33 +1543,70 @@ def load_plugin_suppress_editor(
     slot_index: int | None = None,
     track_ref: str | None = None,
     require_empty: bool = False,
+    previous: dict | None = None,
     checkpoint: Callable[[], None] | None = None,
 ) -> dict:
     return _scoped_load(session, project, channel_id, kind, class_id, slot_index=slot_index, track_ref=track_ref,
-                        checkpoint=checkpoint, require_empty=require_empty)
+                        checkpoint=checkpoint, require_empty=require_empty, previous=previous)
 
 
-# d54.1 blind d7 (stopped the run): the bridge re-checks the slot, pending edits, recording and the desktop's foreground
-# window right before Submit (p0_background_plugin_load_native.inc 552..564) and refuses when any moved in those few
-# ms - before Submit and before its Record exists, so nothing changed in Cubase. One more attempt is the right answer.
-MOVED_BEFORE_SUBMIT = "SetFx_slot_transport_or_foreground_changed_before_submit"
+def _plugin_observations(reply: dict) -> dict:
+    """Desktop and MixConsole facts. Missing history flags do not mean false."""
+    keys = ("foreground_window_unchanged", "host_preferences_unchanged_observed",
+            "retired_editor_receipt", "editor_release_reason", "editor_was_open",
+            "verification_scope", "inverse_baseline_complete",
+            "mixconsole_history_appended", "native_history_owned", "native_mixconsole_undo_called")
+    return {key: reply.get(key) for key in keys if key in reply or key in keys[-3:]}
 
 
-def _load_once_more_if_moved(session: MailboxSession, wire: str, checkpoint, result: dict) -> dict:
-    from ..core.prewrite_refusals import PreWriteRefusal
-    for attempt in (1, 2):
-        try:
-            reply = session.call(wire, writes=True, checkpoint=checkpoint)
-        except PreWriteRefusal as exc:
-            if exc.code != MOVED_BEFORE_SUBMIT or attempt == 2:
-                raise
-            result["retried_after"] = {"refusal": exc.code, "request_id": str(exc.request_id), "written": False}
-            continue
-        if reply.get("ok") is False and reply.get("error") == MOVED_BEFORE_SUBMIT and attempt == 1:
-            result["retried_after"] = {"refusal": MOVED_BEFORE_SUBMIT, "request_id": str(reply.get("id")), "written": False}
-            continue
-        return reply
-    raise AssertionError("unreachable")
+def _history_context(reply, project, channel_id, slot_index, track_ref, action):
+    """Bind the original SetFx observations only. The caller checks the live MixConsole head separately."""
+    before = reply.get("replaced" if action == "replace" else "before")
+    after = reply.get("after")
+    def identity(frame):
+        if not isinstance(frame, dict):
+            return None
+        return {k: frame.get(k) for k in ("empty", "class_id", "instance", "device", "editor_open")}
+    from ..core import mixer_history
+    rid = reply.get("id")
+    candidate = mixer_history._candidate(reply, project, rid) if type(rid) is int else None
+    extra = {}
+    if track_ref is None or action == "replace":
+        if (candidate and f"{project.id}.{candidate['track_id']}" == channel_id
+                and candidate["kind"] == ("replace" if action == "replace" else "clear")
+                and ((track_ref is None and candidate["version"] == 1 and candidate["slot"] == slot_index)
+                     or (track_ref is not None and candidate["version"] == 2 and candidate["track_ref"] == track_ref))):
+            extra["guarded_undo"] = {"tool": "undo_edit",
+                                     "args": {"scope": "mixer_undo", "request_id": str(rid)},
+                                     "requires_current_native_step": True, "verified": False}
+        else:
+            extra["guard_unavailable"] = reply.get("mixer_candidate_issue") or "No scoped native SetFx witness."
+    return {"project_id": project.id, "channel_id": channel_id, **extra,
+            "section": "Synth" if track_ref is not None else "Inserts",
+            "slot_index": slot_index, "track_ref": track_ref, "action": action,
+            "request_id": str(reply["id"]) if reply.get("id") else None,
+            "before": identity(before), "after": identity(after),
+            "mixconsole_history_appended": reply.get("mixconsole_history_appended"),
+            "parameter_restore_verified": False}
+
+
+def _ui_only_legacy(reply: dict, codes: tuple[str, ...]) -> bool:
+    # Older 15 bridges attached a UI observation failure to a separately verified mutation.
+    return (reply.get("ok") is False and reply.get("error") in codes
+            and reply.get("submitted") is True and reply.get("effect_verified") is True
+            and reply.get("result_unknown") is False and not reply.get("host_fault"))
+
+
+def _still_original(reply: dict, requested: str) -> bool:
+    current, old = reply.get("after"), reply.get("replaced")
+    return (isinstance(current, dict) and isinstance(old, dict)
+            and current.get("empty") is False and old.get("empty") is False
+            and isinstance(old.get("class_id"), str)
+            and old["class_id"].upper() != requested.upper()
+            and re.fullmatch(r"[0-9a-fA-F]{32}", old["class_id"]) is not None
+            and bool(old["class_id"].strip("0")) and current.get("class_id") == old["class_id"]
+            and all(isinstance(old.get(k), str) and re.fullmatch(r"[1-9a-fA-F][0-9a-fA-F]{0,15}", old[k])
+                    and current.get(k) == old[k] for k in ("device", "instance")))
 
 
 def _scoped_load(
@@ -1506,6 +1620,7 @@ def _scoped_load(
     track_ref: str | None = None,
     checkpoint: Callable[[], None] | None = None,
     require_empty: bool = False,
+    previous: dict | None = None,
 ) -> dict:
     """Load a VST3 effect or instrument with host editor auto-open suppressed. Build 33: an OCCUPIED slot is replaced
     in place through the same SetFx entry the slot menu uses. The history entry is host-dependent."""
@@ -1522,7 +1637,6 @@ def _scoped_load(
         if require_empty:
             load_wire += ":require_empty=1"
         retain_prefix = f"retain_scoped_plugin_load:{project.wire}:track_id={native}:section=Inserts:slot={slot_index}"
-        undo_prefix = f"undo_scoped_plugin_load:{project.wire}:track_id={native}:section=Inserts:slot={slot_index}"
     else:
         if not track_ref:
             raise ValueError("track_ref is required for silent instrument loading.")
@@ -1531,25 +1645,38 @@ def _scoped_load(
             f":track_ref={track_ref}:cid={class_id}:suppress_editor_window=1"
         )
         retain_prefix = f"retain_scoped_plugin_load:{project.wire}:track_id={native}:section=Synth:track_ref={track_ref}"
-        undo_prefix = f"undo_scoped_plugin_load:{project.wire}:track_id={native}:section=Synth:track_ref={track_ref}"
+
+    if previous is not None:
+        if kind != "instrument" or not project.supports("synth_load_identity_v1"):
+            raise ValueError("The loaded bridge cannot bind this replacement to the previous instrument.")
+        ch, section, _, node, ctl = _parameter_address(project, previous["plugin_id"])
+        old = str(previous["class_id"]).upper()
+        if (section != "Instrument" or ch != native or previous.get("device") != node
+                or not re.fullmatch(r"[0-9A-F]{32}", old) or not int(old, 16)):
+            raise ValueError("Instrument snapshot and target refer to different slots.")
+        load_wire += f":prior_cid={old}:node={node}:controller={ctl}"
 
     result: dict = {
         "kind": kind,
         "channel_id": channel_id,
         "slot_index": slot_index,
         "class_id": class_id,
-        "host_auto_open_suppressed": False,
+        "host_auto_open_suppressed": None,
         "status": "incomplete",
     }
+    _retry_rack_observation(session, project)
     try:
-        reply = _load_once_more_if_moved(session, load_wire, checkpoint, result)
+        reply = session.call(load_wire, writes=True, checkpoint=checkpoint)
     except BridgeError as exc:
         result.update(request_id=str(exc.request_id) if exc.request_id is not None else None, error=str(exc))
-        if require_empty:
-            result.update(outcome=exc.outcome, result_unknown=exc.outcome == "unknown")
+        result.update(outcome=exc.outcome, result_unknown=exc.outcome == "unknown")
+        if exc.outcome == "unknown":
+            result.update(automatic_retry_allowed=False, retryable=False)
         return result
 
     result["request_id"] = str(reply["id"])
+    if previous is not None and reply.get("submitted") is False and reply.get("result_unknown") is not True:
+        result.update(outcome="not_submitted", result_unknown=False, automatic_retry_allowed=False)
     if require_empty:
         if reply.get("result_unknown"):
             result.update(result_unknown=True, outcome="unknown", automatic_retry_allowed=False)
@@ -1563,66 +1690,77 @@ def _scoped_load(
         result["replaced"] = reply["replaced"]
         result["replace_undo"] = reply.get("replace_undo") or "unknown"
         result["replace_undo_verified"] = False
-    suppressed = reply.get("host_auto_open_suppressed") is True
-    editor_closed = isinstance(after, dict) and after.get("editor_open") is False
-    result["host_auto_open_suppressed"] = suppressed and editor_closed
+    result.update(_plugin_observations(reply))
+    observed = after if isinstance(after, dict) else {}
+    result["editor_open"] = observed.get("editor_open")
+    result["host_auto_open_suppressed"] = (False if observed.get("editor_open") is True
+                                           else None if observed.get("editor_open") is None
+                                           else reply.get("host_auto_open_suppressed"))
     receipt_id = reply.get("receipt_id") or 0
-    # The bridge flags any change of the desktop's foreground window during the load, because a plug-in that pops
-    # its editor steals focus. When the user is simply working in another window at that moment, the same flag
-    # trips although the load is fine. Keep the load when everything else the guard protects is verified: the
-    # plug-in is in the slot, its editor is closed, auto-open was suppressed and host preferences are unchanged.
-    focus_only = (
-        reply.get("ok") is False and reply.get("error") == "foreground_changed_during_SetFx"
-        and reply.get("effect_verified") is True and reply.get("result_unknown") is False
-        and reply.get("host_preferences_unchanged_observed") is True and bool(receipt_id) and suppressed and editor_closed
-    )
-    if focus_only:
-        result["note"] = ("Another window took keyboard focus while the plug-in loaded (for example the user "
-                          "switched windows). The plug-in editor stayed closed and the load was verified, so it was kept.")
-    if not focus_only and (reply.get("ok") is not True or reply.get("effect_verified") is not True
-                           or not receipt_id or not suppressed or not editor_closed):
-        if receipt_id:
-            try:
-                restored = session.call(f"{undo_prefix}:receipt={receipt_id}", writes=True)
-                if restored.get("ok") is True:
-                    from ..core import own_receipts
-                    own_receipts.done(receipt_id)
-                result["restore_request_id"] = str(restored["id"])
-                result["receipt_released"] = restored.get("receipt_released") is True
-                if restored.get("ok") is not True:
-                    result["restore_error"] = restored.get("error") or "Cubase did not confirm restoring the original slot."
-            except ModalDialogUp as exc:
-                if not require_empty:
-                    raise
-                result.update(busy=True, reason="modal_dialog_open", receipt_pending=True, receipt_released=False,
-                              error=str(exc), restore_request_id=str(exc.request_id))
-                return result
-            except BridgeError as exc:
-                result["restore_request_id"] = str(exc.request_id) if exc.request_id is not None else None
-                result["restore_error"] = str(exc)
-        err = reply.get("error")
-        result["requires_foreground_ui"] = reply.get("requires_foreground_ui")
-        result["error"] = err or "Cubase did not verify the background plugin load and closed editor state."
+    # A release is scoped to *this* mutation. Never undo a verified slot to repair a
+    # window observation. Never touch an unrelated outstanding receipt on refusal.
+    legacy_verified = (_ui_only_legacy(reply, (
+        "foreground_changed_during_SetFx", "preferences_changed_or_unobserved_during_SetFx",
+        "plugin_editor_observed_open_after_scoped_SetFx", "plugin_editor_state_unverified_after_scoped_SetFx"))
+        and observed.get("slot_power_on") is True and observed.get("processor_active") is not False
+        and str(observed.get("class_id")).upper() == class_id.upper() and observed.get("empty") is False)
+    if ((reply.get("ok") is not True and not legacy_verified) or reply.get("effect_verified") is not True
+            or reply.get("result_unknown") is True or not receipt_id or receipt_id != reply["id"]):
+        if receipt_id and receipt_id == reply["id"]:
+            result.update(receipt_id=str(receipt_id), receipt_released=reply.get("receipt_released"),
+                          receipt_pending=reply.get("receipt_released") is not True)
+        elif receipt_id:
+            result.pop("receipt_id", None)
+            result["blocking_receipt_id"] = str(receipt_id)
+        if reply.get("submitted") is False and reply.get("result_unknown") is not True:
+            result.update(outcome="not_submitted", result_unknown=False)
+        if reply.get("submitted") is True or reply.get("result_unknown"):
+            result.update(automatic_retry_allowed=False, result_unknown=reply.get("result_unknown"))
+        result.update(requires_foreground_ui=reply.get("requires_foreground_ui"),
+                      error=reply.get("error") or "Cubase did not verify this plug-in load.")
+        if _still_original(reply, class_id):
+            result["original_instance_observed"] = True
+            result["note"] = (f"The slot still held the original {observed['class_id']} instance at readback. "
+                              "The replacement was not observed.")
         return result
 
     from ..core import own_receipts  # d55: a receipt left pending here is retained before any project change
     result.update(plugin_loaded=True, automatic_retry_allowed=False)
+    if result.get("replaced"):
+        result["mixer_history_context"] = _history_context(reply, project, channel_id, slot_index, track_ref, "replace")
+        if "guarded_undo" in result["mixer_history_context"]:
+            result["replace_undo"] = "See mixer_history_context.guarded_undo for the conditional MixConsole step."
     own_receipts.note(receipt_id, "scoped_suppress_editor_load", f"{retain_prefix}:receipt={receipt_id}")
     try:
         kept = session.call(f"{retain_prefix}:receipt={receipt_id}", writes=True)
         if kept.get("ok") is True and kept.get("receipt_released") is True:
             own_receipts.done(receipt_id)
     except ModalDialogUp as exc:
-        result.update(receipt_id=receipt_id, receipt_released=False, retain_request_id=str(exc.request_id),
+        result.update(receipt_id=str(receipt_id), receipt_released=False, receipt_pending=True,
+                      retain_request_id=str(exc.request_id),
                       error="Plugin loaded. Receipt release was blocked by a dialog.")
         return load_progress.blocked(result, exc)
     except BridgeError as exc:
         result["retain_request_id"] = str(exc.request_id) if exc.request_id is not None else None
+        result.update(receipt_id=str(receipt_id), receipt_released=None if exc.outcome == "unknown" else False,
+                      receipt_pending=True, retryable=False, retain_outcome=exc.outcome)
         result["error"] = f"Plugin loaded, but receipt release was unconfirmed: {exc}"
         return result
     result["retain_request_id"] = str(kept["id"])
     result["receipt_released"] = kept.get("receipt_released") is True
+    context = result.get("mixer_history_context")
+    commit = kept.get("mixer_commit")
+    if (context and "guarded_undo" in context and isinstance(commit, dict)
+            and commit.get("request_id") == context["request_id"]):
+        context["commit_at_retain"] = {k: commit.get(k) for k in ("observed", "sealed_at", "issue")}
+        issue = commit.get("issue")
+        if issue not in (None, "", "MixConsole_SetFx_still_pending"):
+            # The slot load succeeded. Only its conditional native Undo became unavailable.
+            context.pop("guarded_undo", None)
+            context["guard_unavailable"] = issue
+            result.pop("replace_undo", None)
     if kept.get("ok") is not True or kept.get("receipt_released") is not True:
+        result.update(receipt_id=str(receipt_id), receipt_pending=True, retryable=False)
         result["error"] = kept.get("error") or "Plugin loaded, but receipt was not released."
         return result
     if isinstance(after, dict) and "slot_power_on" in after:
@@ -1653,8 +1791,9 @@ def _scoped_load(
     if result.get("replaced"):
         prev = result["replaced"]
         label = prev.get("name") or prev.get("plugin_name") or prev.get("class_id") or "the previous plug-in"
-        result["note"] = (f"Replaced {label} in that slot. Check the actual MixConsole history entry before undo. "
-                          "Undo may revert an unrelated mixer edit.")
+        result["note"] = (f"Replaced {label}. Use its request ID for a guarded MixConsole undo."
+                          if (result.get("mixer_history_context") or {}).get("guarded_undo") else
+                          f"Replaced {label}. Check the current MixConsole step before undo.")
     return result
 
 
@@ -1769,8 +1908,89 @@ def clear_instrument_slot_native(
     return out
 
 
+# A reconcile consumes only this client's exact receipt. It does not move or undo a plug-in.
+_PENDING_RACK: dict[str, str] = {}
+
+
+def _retry_rack_observation(session, project) -> dict | None:
+    wire = _PENDING_RACK.get(getattr(project, "id", None))
+    if wire is None:
+        return None
+    try:
+        reply = session.call(wire, writes=True)
+    except (BridgeError, ValueError) as exc:
+        return {"receipt_released": False, "error": str(exc)}
+    if reply.get("receipt_released") is True or reply.get("error") == "exact_pending_insert_move_scope_and_receipt_required":
+        if _PENDING_RACK.get(project.id) == wire:
+            _PENDING_RACK.pop(project.id, None)
+    return {k: reply[k] for k in ("id", "receipt_id", "receipt_released", "after_instances", "disposition",
+                                  "error", "result_unknown") if k in reply}
+
+
+def _observe_unsettled_move(session, project, scope, result, reply):
+    rid = reply.get("receipt_id")
+    if (type(rid) is not int or rid <= 0 or rid != reply.get("id") or reply.get("submitted") is not True
+            or reply.get("receipt_released") or not project.supports("reconcile_insert_slot_move")):
+        return result
+    result["receipt_id"] = str(rid)
+    return _reconcile_move_request(session, project, scope, result, rid)
+
+
+def _reconcile_move_request(session, project, scope, result, rid):
+    # A lost reply proves only that this request was sent. The bridge compares
+    # project, exact channel, original frame, endpoints and request ID before
+    # releasing a receipt. This observation never reorders the rack.
+    wire = f"reconcile_insert_slot_move:{scope}:receipt={rid}"
+    _PENDING_RACK[project.id] = wire
+    result.update(automatic_retry_allowed=False, retryable=False)
+    observed = _retry_rack_observation(session, project) or {}
+    result.update(reconciliation=observed, receipt_released=observed.get("receipt_released") is True)
+    if observed.get("result_unknown") is True:
+        result.update(result_unknown=True, outcome="unknown")
+    if (observed.get("receipt_released") is False and str(observed.get("receipt_id")) == str(rid)
+            and observed.get("error") != "exact_pending_insert_move_scope_and_receipt_required"):
+        result["receipt_pending"] = True
+    if observed.get("after_instances"):
+        result["after_instances"] = observed["after_instances"]
+    if result["receipt_released"]:
+        for k in ("reconcile_operation", "undo_operation", "retain_operation"):
+            result.pop(k, None)
+    return result
+
+
+def _checked_frame(values) -> list[str]:
+    if not isinstance(values, (list, tuple)) or len(values) != 16 or any(
+            not isinstance(t, str) or not _SLOT_INSTANCE_TOKEN.fullmatch(t) for t in values):
+        raise ValueError("An insert frame needs 16 canonical lowercase hex tokens ('0' for empty).")
+    used = [t for t in values if t != "0"]
+    if len(set(used)) != len(used):
+        raise ValueError("Each occupied insert must have a unique instance.")
+    return list(values)
+
+
+def _describe_history(result, before):
+    # This is MixConsole accounting. Do not suggest that Project Edit|Undo reverses a rack move.
+    result.update(undo_scope="mixconsole", before_instances=list(before))
+    steps = result.get("steps", [result])
+    counts = [s.get("mixconsole_history_appended") for s in steps]
+    result["undo_steps"] = (sum(counts) if all(type(x) is bool for x in counts)
+                             and not any(s.get("result_unknown") for s in steps) else None)
+    result["undo_steps_basis"] = "bridge_reported_mixconsole_appends_not_independent_history_count"
+    if result.get("status") == "applied" and result.get("after_instances") is not None:
+        result["restore_order"] = dict(action="restore_order", channel=result["channel_id"],
+                                       slot_index=result["to_slot"], target_slot_index=result["from_slot"],
+                                       expected_instances=list(result["after_instances"]), original_instances=list(before))
+    return result
+
+
 def _capture_16_slot_instances(session: MailboxSession, project: Project, channel_id: str, serial: int) -> list[str]:
     """Capture the 16-slot canonical lowercase-hex instance frame ('0' for empty) via selector + slot controls."""
+    if project.supports("inspect_insert_rack_instances"):
+        native, _ = _channel_address(project, channel_id)
+        reply = session.call(f"inspect_insert_rack_instances:{project.wire}:track_id={native}")
+        if not all(reply.get(flag) is True for flag in ("ok", "read_only", "complete")):
+            raise BridgeError(reply.get("error") or "Incomplete insert rack.", request_id=reply.get("id"))
+        return _checked_frame(reply.get("instances"))
     selectors = _slot_selectors(session, serial, range(16))
     if len(selectors) != 16:
         raise BridgeError("Cubase did not return a complete 16-slot insert selector frame for this channel.")
@@ -1798,9 +2018,10 @@ def move_insert_slot(
     channel_id: str,
     from_slot: int,
     to_slot: int,
-    mode: Literal["move", "move_to_empty", "reorder"],
+    mode: Literal["move", "move_to_empty", "reorder", "restore_order"],
     *,
     expected_instances: Sequence[str] | None = None,
+    original_instances: Sequence[str] | None = None,
     checkpoint: Callable[[], None] | None = None,
 ) -> dict:
     """Losslessly move (to empty slot) or reorder (stock shift into occupied slot) a same-channel Insert (7659+ Ticket 2R).
@@ -1811,19 +2032,26 @@ def move_insert_slot(
         raise ValueError("to_slot must be an integer 0..15.")
     if from_slot == to_slot:
         raise ValueError("from_slot and to_slot must be different.")
-    if mode not in ("move", "move_to_empty", "reorder"):
-        raise ValueError("mode must be 'move', 'move_to_empty', or 'reorder'.")
-
+    if mode not in ("move", "move_to_empty", "reorder", "restore_order"):
+        raise ValueError("Unknown insert move mode.")
     native, serial = _channel_address(project, channel_id)
-    if expected_instances is not None:
-        frame = list(expected_instances)
-        if len(frame) != 16 or any(not isinstance(t, str) or _SLOT_INSTANCE_TOKEN.fullmatch(t) is None for t in frame):
-            raise ValueError("expected_instances must contain 16 canonical lowercase-hex tokens ('0' for empty).")
-        non_zero = [t for t in frame if t != "0"]
-        if len(non_zero) != len(set(non_zero)):
-            raise ValueError("Occupied expected_instances tokens must be unique.")
+    _retry_rack_observation(session, project)
+    if mode == "restore_order":
+        frame, original = _checked_frame(expected_instances), _checked_frame(original_instances)
+        if frame[from_slot] == "0" or sorted(frame) != sorted(original):
+            raise ValueError("Restore requires the same insert instances and the original moved plug-in.")
+        # The reverse of an empty move is a swap. A list move may also shift holes within the range.
+        swapped = list(frame)
+        swapped[to_slot], swapped[from_slot] = swapped[from_slot], swapped[to_slot]
+        if original != list_move_frame(frame, from_slot, to_slot) and not (
+                frame[to_slot] == "0" and original == swapped):
+            raise ValueError("Restore must be the inverse of one recorded move or reorder.")
+        if original != swapped and frame[to_slot] == "0":
+            return _reorder_by_empty_moves(session, project, channel_id, frame, original, from_slot, to_slot,
+                                           mode, checkpoint)
     else:
-        frame = _capture_16_slot_instances(session, project, channel_id, serial)
+        frame = (_checked_frame(expected_instances) if expected_instances is not None
+                 else _capture_16_slot_instances(session, project, channel_id, serial))
 
     if frame[from_slot] == "0":
         raise ValueError(f"Source insert slot {from_slot} is empty.")
@@ -1831,10 +2059,6 @@ def move_insert_slot(
     # Pass 4 (blind g6): the destination decides what Cubase does - an empty slot takes the plug-in (move), an occupied
     # one makes Cubase shift the plug-ins in between (reorder). The requested mode is reported, never refused.
     effective_mode = "move_to_empty" if frame[to_slot] == "0" else "reorder"
-    if effective_mode == "reorder":
-        if "0" not in frame:
-            raise ValueError("All 16 insert slots are occupied; Ticket 2R requires at least one empty slot for safe recovery.")
-
     if effective_mode == "reorder":
         desired = list_move_frame(frame, from_slot, to_slot)
         native_ok = all(native_reorder_frame(frame, from_slot, to_slot, anchored) == desired for anchored in (False, True))
@@ -1858,35 +2082,54 @@ def move_insert_slot(
         "from_slot": from_slot,
         "to_slot": to_slot,
         "status": "incomplete",
-        "native_history_owned": False,
-        "native_mixconsole_undo_called": False,
+        "native_history_owned": None,
+        "native_mixconsole_undo_called": None,
     }
     try:
         reply = session.call(f"{op_name}:{scope}", writes=True, checkpoint=checkpoint)
     except BridgeError as exc:
-        result.update(request_id=str(exc.request_id) if exc.request_id is not None else None, error=str(exc))
-        return result
+        rid = exc.request_id
+        result.update(request_id=str(rid) if rid is not None else None, error=str(exc))
+        if exc.outcome != "not_submitted":
+            result.update(result_unknown=True, automatic_retry_allowed=False, retryable=False)
+            if type(rid) is int and 0 < rid < 2**64 and project.supports("reconcile_insert_slot_move"):
+                _reconcile_move_request(session, project, scope, result, rid)
+        else:
+            result.update(status="refused", outcome="not_submitted")
+        return _describe_history(result, frame)
 
     result["request_id"] = str(reply["id"])
     result["disposition"] = reply.get("disposition")
     result["after_instances"] = reply.get("after_instances")
     result["after_device_ptrs"] = reply.get("after_device_ptrs")
-    result["mixconsole_history_appended"] = bool(reply.get("mixconsole_history_appended"))
+    result.update(_plugin_observations(reply))
     receipt_id = reply.get("receipt_id") or 0
 
-    if reply.get("receipt_released") is True and reply.get("disposition") == "unchanged":
-        result["status"] = "no_change"
-        return result
+    if (reply.get("ok") is False and reply.get("submitted") is False
+            and reply.get("result_unknown") is False and reply.get("receipt_id") == 0
+            and reply.get("mixconsole_history_appended") is False):
+        result.update(status="refused", outcome="not_submitted", automatic_retry_allowed=False,
+                      retryable=False, error=reply.get("error") or "Insert move was not submitted.")
+        return _describe_history(result, frame)
+    if (reply.get("receipt_released") is True and reply.get("disposition") == "unchanged"
+            and not reply.get("result_unknown") and list(frame) == reply.get("after_instances")):
+        result.update(status="no_change", outcome="no_change", receipt_released=True)
+        return _describe_history(result, frame)
+    if receipt_id and (type(receipt_id) is not int or receipt_id != reply.get("id")):
+        result.update(error="Insert move receipt did not belong to this request.", result_unknown=True,
+                      automatic_retry_allowed=False)
+        return _describe_history(result, frame)
 
-    if reply.get("ok") is not True or reply.get("effect_verified") is not True or not receipt_id:
-        result["result_unknown"] = bool(reply.get("result_unknown"))
+    if (reply.get("ok") is not True or reply.get("effect_verified") is not True or not receipt_id
+            or reply.get("result_unknown") is True):
+        result["result_unknown"] = reply.get("result_unknown")
         for key in ("retain_operation", "undo_operation", "reconcile_operation"):
             if reply.get(key):
                 result[key] = reply[key]
         result["error"] = reply.get("error") or f"Cubase did not verify {op_name} ({from_slot} -> {to_slot})."
-        return result
+        return _describe_history(_observe_unsettled_move(session, project, scope, result, reply), frame)
 
-    retain_wire = reply.get("retain_operation") or f"retain_insert_slot_move:{scope}:receipt={receipt_id}"
+    retain_wire = f"retain_insert_slot_move:{scope}:receipt={receipt_id}"
     try:
         kept = session.call(retain_wire, writes=True)
     except BridgeError as exc:
@@ -1895,15 +2138,15 @@ def move_insert_slot(
             reconcile_operation=reply.get("reconcile_operation"),
             error=f"Insert slot moved (request {result['request_id']}), but retain failed: {exc}",
         )
-        return result
+        return _describe_history(_observe_unsettled_move(session, project, scope, result, reply), frame)
     result["retain_request_id"] = str(kept["id"])
     if kept.get("ok") is not True or kept.get("receipt_released") is not True:
         result["reconcile_operation"] = kept.get("reconcile_operation") or reply.get("reconcile_operation")
         result["error"] = kept.get("error") or "Insert slot moved, but receipt was not released."
-        return result
-    result["status"] = "applied"
+        return _describe_history(_observe_unsettled_move(session, project, scope, result, reply), frame)
+    result.update(status="applied", receipt_released=True)
     result.update(describe_slot_move(frame, result.get("after_instances"), from_slot, to_slot))
-    return result
+    return _describe_history(result, frame)
 
 
 def list_move_frame(frame: Sequence[str], from_slot: int, to_slot: int) -> list[str]:
@@ -1921,8 +2164,6 @@ def native_reorder_frame(frame: Sequence[str], from_slot: int, to_slot: int, anc
     """Python copy of the bridge's reorder prediction (p0_insert_move_wire.hpp project(), occupied target)."""
     after = list(frame)
     after[from_slot] = "0"
-    if "0" not in frame:
-        return None
     hole = from_slot
     if not anchored:
         hole = to_slot
@@ -1981,7 +2222,8 @@ def _reorder_by_empty_moves(session: MailboxSession, project: Project, channel_i
         cur, chain_ok = list(frame), True
         for _, a, b in chain:
             want = list_move_frame(cur, a, b)
-            chain_ok = chain_ok and all(native_reorder_frame(cur, a, b, anch) == want for anch in (False, True))
+            chain_ok = (chain_ok and cur[a] != "0" and cur[b] != "0"
+                        and all(native_reorder_frame(cur, a, b, anch) == want for anch in (False, True)))
             cur = want
         if chain_ok and cur == desired and (steps is None or len(chain) <= len(steps)):
             steps, route = chain, "one_slot_upward_reorders"
@@ -1995,22 +2237,47 @@ def _reorder_by_empty_moves(session: MailboxSession, project: Project, channel_i
     for kind, frm, to in steps:
         step = move_insert_slot(session, project, channel_id, frm, to, kind, expected_instances=current,
                                 checkpoint=checkpoint)
-        result["steps"].append({k: step.get(k) for k in ("from_slot", "to_slot", "status", "request_id", "error")
+        result["steps"].append({k: step.get(k) for k in ("from_slot", "to_slot", "status", "request_id", "error",
+                                                  "retain_request_id", "receipt_id", "verification_scope",
+                                                  "inverse_baseline_complete", "outcome", "result_unknown",
+                                                  "reconciliation", "receipt_released", "receipt_pending", "mixconsole_history_appended")
                                 if step.get(k) is not None})
         after = step.get("after_instances")
         if step.get("status") != "applied" or not isinstance(after, list):
             done = len(result["steps"]) - 1
-            result["error"] = (f"Step {frm} -> {to} failed after {done} verified move(s): {step.get('error')}. "
-                               "Every completed step is a verified move; plugins_read_slots shows the order now.")
-            result["after_instances"] = current
-            return result
+            result.update(completed_steps=done, last_confirmed_instances=current, after_instances=after,
+                          automatic_retry_allowed=False, retryable=False)
+            # The earlier steps are all settled. Carry the failed step's
+            # actual lease state up without losing a lost dispatch reply.
+            if "receipt_released" in step:
+                result["receipt_released"] = step["receipt_released"]
+            elif step.get("outcome") == "not_submitted":
+                result["receipt_pending"] = False
+            if step.get("receipt_pending") is True:
+                result["receipt_pending"] = True
+            if step.get("result_unknown"):
+                result.update(result_unknown=True, outcome="unknown")
+            elif done or step.get("mixconsole_history_appended") is True:
+                result["outcome"] = "partial"
+            elif step.get("outcome"):
+                result["outcome"] = step["outcome"]
+            if isinstance(after, list) and len(after) == 16:
+                result["observed_order_changed"] = after != list(frame)
+            observed = (" The observed rack differs from the starting order."
+                        if result.get("observed_order_changed") else "")
+            reason = step.get("error") or ("Cubase left the order unchanged." if step.get("status") == "no_change"
+                                           else "No complete verification.")
+            result["error"] = (f"Stopped at step {frm} -> {to} after {done} settled move(s). "
+                               f"{reason}{observed} "
+                               "Keep completed moves. Inspect only the outstanding step.")
+            return _describe_history(result, frame)
         current = list(after)
     result["after_instances"] = current
     result["status"] = "applied" if current == desired else "incomplete"
     if current != desired:
         result["error"] = "The moves were verified one by one, but the final order differs from the requested one."
     result.update(describe_slot_move(frame, current, from_slot, to_slot))
-    return result
+    return _describe_history(result, frame)
 
 
 def describe_slot_move(before: Sequence[str], after: object, from_slot: int, to_slot: int) -> dict:
@@ -2055,9 +2322,9 @@ def undo_insert_slot_move(
         "disposition": reply.get("disposition"),
         "planned_compensation_steps": reply.get("planned_compensation_steps"),
         "verified_compensation_steps": reply.get("verified_compensation_steps"),
-        "mixconsole_history_appended": bool(reply.get("mixconsole_history_appended")),
-        "native_history_owned": bool(reply.get("native_history_owned")),
-        "native_mixconsole_undo_called": bool(reply.get("native_mixconsole_undo_called")),
+        "mixconsole_history_appended": reply.get("mixconsole_history_appended"),
+        "native_history_owned": reply.get("native_history_owned"),
+        "native_mixconsole_undo_called": reply.get("native_mixconsole_undo_called"),
         "after_instances": reply.get("after_instances"),
         "reconcile_operation": reply.get("reconcile_operation"),
         "error": reply.get("error"),

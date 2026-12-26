@@ -74,6 +74,19 @@ static const char* windowReady(HWND hwnd) {
     if (plugin_file_drop::disabledVisibleRoots()) return "host_or_plugin_modal_dialog_up_write_refused";
     return nullptr;
 }
+// Native Media/Create Track can be dispatched with the existing project
+// window as recipient. Keep that exact active window across both checks,
+// and check the separate, bound MediaBay (including selection) as before.
+static const char* readyFor(const Request&r,uintptr_t active){
+    if(auto error=windowReady(HWND(active)))return error;
+    if(r.action!=Action::Create || active==r.hwnd)return nullptr;
+    HWND browser=HWND(r.hwnd);
+    if(!r.projectView || r.projectView!=active ||
+       !plugin_file_drop::ownVisibleTopLevel(browser) ||
+       GetWindowThreadProcessId(browser,nullptr)!=bridgeThread ||
+       IsIconic(browser) || !IsWindowEnabled(browser))return "track_preset_browser_unavailable";
+    return nullptr;
+}
 static const char* checkOpen(uintptr_t b) {
     // Do not assume Open MediaBay is idempotent on an already open window.
     if (!nativeWindowContextBinary(b)) return "native_window_manager_binary_unverified";
@@ -130,13 +143,13 @@ struct Host {
             pendingDispatchBusy() || bridge_edit::txr().on || collectNativeActivationPending().any())
             return "another_host_operation_in_flight";
         if (faulted()) return "track_preset_prior_host_fault";
-        if (auto error = windowReady(HWND(active))) return error;
+        if (auto error = readyFor(r,active)) return error;
         if (!sameProject(r.root)) return "expected_active_project_root_mismatch";
         const auto b = uintptr_t(GetModuleHandleW(nullptr));
         if (auto error = r.action == Action::Open ? checkOpen(b) : checkSelected(b, r)) return error;
         if (!sameProject(r.root)) return "expected_active_project_root_mismatch";
         if (faulted()) return "track_preset_prior_host_fault";
-        return windowReady(HWND(active));
+        return readyFor(r,active);
     }
     const char* service() {
         using Lookup = Result(*)(void*, const unsigned char*, void**);

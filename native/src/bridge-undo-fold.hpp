@@ -17,9 +17,20 @@
 // remove EN..E2 from the stack. One Undo then reverts EN..E1 in reverse order; one Redo replays E1..EN.
 // Each item still executes and verifies against Cubase at its own Submit; only the history is regrouped.
 #include <cstddef>
+#include <string_view>
 #include <vector>
 
 namespace bridge_undo_fold {
+
+// A new native action drops Redo. Its allocator may reuse the exact address
+// of an unpinned transaction (including the anchor of an earlier fold).
+// Only the current request's observed Submit and live matching label can
+// supersede that former registration. A stack address alone proves nothing.
+inline bool canRegisterReusedAddress(bool pinned, unsigned long long prior, std::wstring_view priorLabel,
+                                     bool witnessed, unsigned long long current, std::wstring_view label) {
+    return !pinned && witnessed && prior && current && prior != current &&
+        !priorLabel.empty() && !label.empty() && priorLabel != label;
+}
 
 struct Session {
     void* project = nullptr;   // retained by open(), released by close()
@@ -48,6 +59,7 @@ struct Host {
     bool (*labelled)(void* entry, const wchar_t* text);
     void* (*redoTop)(void* history);            // Deploy 37: slot 8, the real redo top (foreign Redo detection, H4)
     bool (*undo)(void* history);                // Deploy 36: slot 5, host Undo of the top entry
+    unsigned (*rangeBlockers)(const std::vector<void*>&) = nullptr;
 };
 
 struct Outcome {
@@ -154,7 +166,7 @@ static Outcome finish(const Host& h, const Session& s, bool fold, const wchar_t*
     if (!s.bracketable) { o.error = s.openError ? s.openError : "history_fold_profile_unavailable"; return o; }
     if (e.empty()) { o.verified = true; return o; }
     if (h.inhibited(s.history)) { o.error = "history_inhibited_or_grouped_at_close"; return o; }
-    if (const unsigned n = h.pendingReceipts()) { (void)n; o.error = "item_receipts_still_pending_retain_them_inside_the_transaction"; return o; }
+    if (const unsigned n = h.rangeBlockers ? h.rangeBlockers(e) : h.pendingReceipts()) { (void)n; o.error = "item_receipts_still_pending_retain_them_inside_the_transaction"; return o; }
     if (h.top(s.history) != e.front()) { o.error = "undo_top_is_not_the_newest_transaction_entry"; return o; }
     for (void* x : e) if (!h.foldable(x)) { o.error = "foreign_or_not_done_history_entry_in_transaction_range"; return o; }
     size_t held = 0;

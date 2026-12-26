@@ -8,7 +8,9 @@
 //   length = main+0xb8  (getter 0x1bb29d0 `movsd xmm0,[rcx+0B8h]; ret`, slot 29 of the Note main vtable)
 //   expression contents = main+0x90 (note-expression census pin)
 // Seconds are derived from the Part context's origin and the verified tempo map; a witness compares them bit-exactly
-// with the host's own getters on the first and last event of every walk.
+// with the host's own getters on the first and last event of every musical walk.
+// A linear child has a local seconds coordinate, witnessed on every row.
+// Only the modern batch reader/editor projects these rows to the tick planner.
 #include "midi-tick-core.hpp"
 namespace midi_part_tick {
 using namespace midi_tick;
@@ -48,7 +50,21 @@ static bool layoutPins(const unsigned char* h) {
     return midiNoteRawLayout(h) && midiControllerRawLayout(h) && midiEventChannelBinary(h);
   });
 }
+// Exact store decoder shared with ccEnvelopePartSnapshot. Lack of an explicit
+// store is not evidence of a particular shape (e.g. a stepped controller).
+static void readCurve(Row& r, const unsigned char* h) {
+  auto store=ccReadOpaqueStore(nullptr,ccEnvelopeRead,r.id-0x20,(uintptr_t)h);
+  if (!store.available) return;
+  if (!store.payload) { r.curve.kind=-1; return; }
+  auto s=ccReadCurveShape(nullptr,ccEnvelopeRead,store.payload,(uintptr_t)h);
+  if (!s.available) return;
+  if (s.parameterNamesVerified && std::isfinite(s.x) && std::isfinite(s.y) && std::isfinite(s.w)) {
+    r.curve.kind=1; r.curve.xyw[0]=s.x; r.curve.xyw[1]=s.y; r.curve.xyw[2]=s.w;
+  } else if (s.interpolatorVtable==(uintptr_t)h+0x6668380) r.curve.kind=0;
+  else if (s.interpolatorVtable==(uintptr_t)h+0x66683c0) r.curve.kind=2;
+}
 struct Source {
+  bool attached=true;
   BridgeUnknown* it = nullptr; const unsigned char* h = nullptr; size_t hint = 256; const char* error = nullptr; MidiEventChannelReadProfile profile;
   bool end() { using End = bool (*)(void*); return slot<End>(it, 4)(it); }
   void* next() { using Next = BridgeUnknown* (*)(void*); return slot<Next>(it, 3)(it); }
@@ -72,6 +88,7 @@ struct Source {
     if (!cls) { r.kind = Other; error = "event_class_without_pinned_tick_layout"; return false; }
     r.kind = cls->kind; memcpy(&r.local, main + 0x58, 8); if (!std::isfinite(r.local)) { error = "stored_tick_not_finite"; return false; }
     { uint32_t fl = 0; memcpy(&fl, main + 0x30, 4); r.muted = ((fl >> 1) & 1) != 0; }   // R86
+    if (attached && curveFamily(r.kind)) readCurve(r,h);
     if (r.kind == Note) {
       if (!readableNative(main, kNoteBlockBytes)) { error = "note_block_unreadable"; return false; }
       memcpy(&r.length, main + 0xb8, 8); r.hasLength = true; if (!std::isfinite(r.length)) { error = "stored_length_not_finite"; return false; }
@@ -90,16 +107,84 @@ struct Source {
   }
 };
 // Part context timeline: origin (native ticks) and the context's tempo map, read once per Part.
-struct PartTime { bool ok = false; double origin = 0; uintptr_t map = 0; const char* error = "not_read"; };
-static PartTime partTime(BridgeUnknown* partContext, const unsigned char* h) {
+struct PartTime {
+  bool ok = false; double origin = 0; uintptr_t map = 0; const char* error = "not_read";
+  bool linear = false; double linearOrigin = 0;
+};
+static bool linearSecondsProfile(const CorrectedTimeSnapshot& snap) {
+  if (!snap.legacy.available || !snap.legacy.providerAbsent || !snap.origin.observed ||
+      !snap.originLayoutPinned || !std::isfinite(snap.origin.coordinate)) return false;
+  const auto& d=snap.legacy.descriptor58; const auto& o=snap.origin.descriptor88;
+  double period=0; memcpy(&period,&d.payload8,sizeof(period));
+  // J13 on one linear track: payload16 varies between the two descriptors,
+  // even on the same unit-second parent at origin 0. It is not a period
+  // or mapper witness. Keep both unit checks and direct event getter evidence.
+  return d.kind==1 && o.kind==1 && period==1.0 && d.payload8==o.payload8;
+}
+static PartTime partTime(BridgeUnknown* partContext, const unsigned char* h, bool allowLinear=false) {
   PartTime p; auto probe = probeMidiTimeContext(partContext, h);
   if (probe.error || !probe.time_snapshot.legacy.available || !probe.time_snapshot.origin.observed) { p.error = probe.error ? probe.error : "part_context_time_snapshot_unavailable"; return p; }
-  p.origin = probe.time_snapshot.origin.coordinate; p.map = (uintptr_t)probe.time_snapshot.legacy.descriptor58.payload8;
+  const auto& snap=probe.time_snapshot;
+  const auto& d=snap.legacy.descriptor58;
+  const auto& o=snap.origin.descriptor88;
+  // Kind 1 carries a scalar period, never a map pointer. Never dispatch a call
+  // until both the descriptor and the same profile as positionTimelineRead match.
+  if (d.kind==1 && allowLinear) {
+    // Unit-period seconds, verified by the existing time profile. Neither
+    // descriptor payload is a tempo map. Get the project's pinned mapper.
+    p.linear=true;
+    if (!linearSecondsProfile(snap)) { p.error="linear_part_seconds_profile_mismatch"; return p; }
+    auto t=positionTimelineRead();
+    if (!t.ok || !t.map || !t.forward || !t.inverse) { p.error="linear_part_project_mapper_unavailable"; return p; }
+    p.linearOrigin=snap.origin.coordinate; p.map=t.map;
+    p.origin=t.toTick(p.linearOrigin);
+    if (!std::isfinite(p.origin)) { p.error="linear_part_origin_unrepresentable"; return p; }
+    p.ok=true; p.error=nullptr; return p;
+  }
+  if (d.kind!=0) { p.error=d.kind==1 ? "linear_child_context_requires_seconds_route" : "unsupported_midi_part_time_descriptor"; return p; }
+  if (o.kind!=d.kind || o.payload8!=d.payload8 || o.payload16!=d.payload16 || !snap.descriptor58Payload8.observed) {
+    p.error="midi_context_origin_descriptor_mismatch"; return p;
+  }
+  p.origin=snap.origin.coordinate; p.map=(uintptr_t)d.payload8;
+  void *vt=nullptr,*inv=nullptr,*fwd=nullptr;
+  if (!nativePointerAt((void*)p.map,0,&vt) || vt!=h+tempoOwnerMapVtableRva ||
+      !nativePointerAt(vt,0x28,&inv) || inv!=h+0x31dc430 || !nativePointerAt(vt,0x30,&fwd) || fwd!=h+0x31dc850) {
+    p.error="midi_part_tempo_mapper_profile_mismatch"; return p;
+  }
   if (!std::isfinite(p.origin) || !p.map) { p.error = "part_origin_or_map_unreadable"; return p; }
   p.ok = true; p.error = nullptr; return p;
 }
 static double mapSeconds(const unsigned char* h, uintptr_t map, double absTick) { ++calls().tempo; return nativeTimeVerifiedCalls((uintptr_t)h).toScalar((void*)map, absTick); }
 static double mapTick(const unsigned char* h, uintptr_t map, double seconds) { ++calls().tempo; return nativeTimeVerifiedCalls((uintptr_t)h).fromScalar((void*)map, seconds); }
+// Convert one stored linear row exactly once. Absolute start and absolute
+// end use the same project tempo owner, including across tempo ramps. Direct
+// scalar getters witness both raw fields, also on detached insert candidates.
+static bool projectLinearRow(BridgeUnknown* ctx,const unsigned char* h,const PartTime& t,Row& r) {
+  if (!t.linear) return true;
+  if (!t.map || !ctx || !r.id || r.kind==Other) return false;
+  const double start=t.linearOrigin+r.local, end=start+(r.hasLength?r.length:0.0);
+  if (!std::isfinite(start) || !std::isfinite(end) || end<start) return false;
+  using Get=double (*)(void*,void*);
+  BridgeUnknown* g=nullptr; ++calls().query;
+  if (((BridgeUnknown*)r.id)->query(genericEventID,(void**)&g)!=OK || !g) {
+    if (g) g->release(); return false;
+  }
+  auto image=midiCensusImage();
+  bool ok=midiCensusCallable(image,g,20,nullptr) && (!r.hasLength || midiCensusCallable(image,g,22,nullptr));
+  if (ok) {
+    ++calls().getter;
+    const double actual=slot<Get>(g,20)(g,ctx);
+    ok=actual==start;
+    if (ok && r.hasLength) { ++calls().getter; ok=slot<Get>(g,22)(g,ctx)==r.length; }
+  }
+  g->release();
+  if (!ok) return false;
+  const double a=mapTick(h,t.map,start), b=r.hasLength?mapTick(h,t.map,end):a;
+  if (!std::isfinite(a) || !std::isfinite(b) || b<a || (r.hasLength && r.length>0 && b==a)) return false;
+  r.linearLocal=r.local; r.linearLength=r.length;
+  r.local=a-t.origin; r.length=b-a;
+  return std::isfinite(r.local) && std::isfinite(r.length);
+}
 // Witness: host getPosition/getDuration on one event vs stored ticks through the map, bit-exact.
 static bool witness(BridgeUnknown* partContext, const unsigned char* h, const PartTime& t, const Row& r) {
   using Get = double (*)(void*, void*); BridgeUnknown* g = nullptr; auto& c = calls(); ++c.query;
@@ -122,12 +207,20 @@ static bool readPartUnguarded(const MidiCensusFind& find, const unsigned char* h
   out = Read{}; using Iterator = BridgeUnknown* (*)(void*);
   if (!find.event || !find.partContext) { out.error = "part_not_resolved"; return false; }
   if (!layoutPins(h) || !nativeTimeRoundtripBinary(nullptr, timeSnapshotCandidateRead, (uintptr_t)h)) { out.error = "unsupported_event_tick_layout_binary"; return false; }
-  out.time = partTime(find.partContext, h); if (!out.time.ok) { out.error = out.time.error; return false; }
+  out.time = partTime(find.partContext, h, true); if (!out.time.ok) { out.error = out.time.error; return false; }
   Source src; src.h = h; src.hint = 256; ++calls().iterator; src.it = slot<Iterator>(find.event, 28)(find.event); if (!src.it) { out.error = "part_iterator_unavailable"; return false; }
   bool ok = walk(src, out.frame, ordinal); src.it->release();
   if (!ok) { out.error = src.error ? src.error : out.frame.error; return false; }
   if (!src.profile.revalidate()) { out.error = "MIDI_channel_binary_changed_during_read"; return false; }
   out.frame.part = (uintptr_t)find.event; out.frame.origin = out.time.origin;
+  if (out.time.linear) {
+    out.frame.linear=true; out.frame.linearOrigin=out.time.linearOrigin;
+    for (auto& row:out.frame.rows) if (!projectLinearRow(find.partContext,h,out.time,row)) {
+      out.error="linear_event_seconds_witness_failed"; return false;
+    }
+    out.witnessed=true;
+    return true;
+  }
   // Witness: the first Note (start AND end, so a non-identity local transform cannot pass), plus the first and last
   // Note/CC rows. An empty Part, or one without any witnessable row at a nonzero position, is not witnessed.
   out.witnessed = out.frame.rows.empty();
@@ -239,23 +332,43 @@ static void inspectReadParts(FILE* f, const char* arg) {
   for (size_t i = 0; i < req.parts.size(); ++i) {
     MidiCensusFind find; Read& rd = reads[i]; if (!first) fputc(',', f); first = false;
     fprintf(f, "{\"part_id\":\"%llx\",", (unsigned long long)req.parts[i]);
-    if (!resolvePart(project, req.parts[i], {}, find) || !readPart(find, h, rd)) { fputs("\"ok\":false,\"error\":", f); jsonString(f, rd.error ? rd.error : find.targetError ? find.targetError : "part_resolution_failed"); fputc('}', f); releaseMidiCensusFind(find); continue; }
+    if (!resolvePart(project, req.parts[i], {}, find) || !readPart(find, h, rd)) { fputs("\"ok\":false,\"error\":", f); jsonString(f, rd.error ? rd.error : find.targetError ? find.targetError : "part_resolution_failed");
+      if (rd.time.linear) fputs(",\"child_time_kind\":1",f);
+      fputc('}', f); releaseMidiCensusFind(find); continue; }
     const bool secondsFromMap = req.seconds && rd.witnessed;
     fputs("\"ok\":true,\"time_base\":", f); track_time_base::emit(f, track_time_base::ofContext(find.parentContext)); fputc(',', f);   // build 55
-    position_wire::emit(f, "origin", rd.time.origin, meter, secondsFromMap ? mapSeconds(h, rd.time.map, rd.time.origin) : 0, secondsFromMap);
+    position_wire::emit(f, "origin", rd.time.origin, meter, secondsFromMap ? (rd.time.linear ? rd.time.linearOrigin : mapSeconds(h, rd.time.map, rd.time.origin)) : 0, secondsFromMap);
     { const auto x = partFacts(req.parts[i], h); fputs(",\"bounds\":", f);
-      if (x.boundsRead) { fputc('{', f); position_wire::emit(f, "start", x.start, meter, secondsFromMap ? mapSeconds(h, rd.time.map, x.start) : 0, secondsFromMap); fputc(',', f);
-        position_wire::emit(f, "end", x.start + x.length, meter, secondsFromMap ? mapSeconds(h, rd.time.map, x.start + x.length) : 0, secondsFromMap); fputc(',', f);
-        position_wire::emitLength(f, "length", x.length, secondsFromMap ? mapSeconds(h, rd.time.map, x.start + x.length) - mapSeconds(h, rd.time.map, x.start) : 0, secondsFromMap);
-        fprintf(f, ",\"start_equals_origin\":%s,\"source\":\"stored_Part_primary_start_length_pinned_getters\"}", x.start == rd.time.origin ? "true" : "false"); }
+      // The Part belongs to its parent's domain. A linear track can still
+      // contain a musical child context. Map both endpoints, never the duration.
+      auto parent=probeMidiTimeContext(find.parentContext,h);
+      const auto& ps=parent.time_snapshot;
+      const int parentKind=(!parent.error && ps.legacy.available && ps.origin.observed &&
+        ps.origin.descriptor88.kind==ps.legacy.descriptor58.kind && ps.origin.coordinate==0 &&
+        ps.origin.descriptor88.payload8==ps.legacy.descriptor58.payload8 &&
+        (ps.legacy.descriptor58.kind==1 ? linearSecondsProfile(ps) :
+          (ps.legacy.descriptor58.kind==0 && ps.origin.descriptor88.payload16==ps.legacy.descriptor58.payload16)))
+        ? (int)ps.legacy.descriptor58.kind : -1;
+      double a=x.start, b=x.start+x.length;
+      if (x.boundsRead && parentKind==1 && timeline.ok && std::isfinite(b)) { a=timeline.toTick(a); b=timeline.toTick(b); }
+      if (x.boundsRead && (parentKind==0 || (parentKind==1 && timeline.ok)) && std::isfinite(a) && std::isfinite(b) && b>=a) {
+        const bool haveSeconds=secondsFromMap || (req.seconds && parentKind==1);
+        const double sa=parentKind==1 ? x.start : secondsFromMap ? mapSeconds(h,rd.time.map,a) : 0;
+        const double sb=parentKind==1 ? x.start+x.length : secondsFromMap ? mapSeconds(h,rd.time.map,b) : 0;
+        fputc('{', f); position_wire::emit(f,"start",a,meter,sa,haveSeconds); fputc(',', f);
+        position_wire::emit(f,"end",b,meter,sb,haveSeconds); fputc(',', f);
+        position_wire::emitLength(f,"length",b-a,sb-sa,haveSeconds);
+        fprintf(f,",\"start_equals_origin\":%s,\"source\":\"stored_Part_primary_start_length_pinned_getters\",\"stored_domain\":\"%s\"}",tickEq(a,rd.time.origin)?"true":"false",parentKind==1?"seconds":"ticks"); }
       else fputs("null", f);
-      fputs(",\"shared_copy\":", f);
+      fprintf(f,",\"parent_time_kind\":%d,\"child_time_kind\":%d,",parentKind,rd.time.linear?1:0);
+      fputs("\"shared_copy\":", f);
       if (!req.cohort) fputs("{\"scanned\":false,\"enable\":\"cohort=1\"}", f);
       else if (!x.dataRead) fputs("{\"scanned\":false,\"error\":\"formal_Part_data_getter_profile_or_data_unreadable\"}", f);
       else if (!cohort.complete) { fputs("{\"scanned\":false,\"error\":", f); jsonString(f, cohort.error ? cohort.error : "cohort_scan_failed"); fputc('}', f); }
       else { size_t n = 0; fprintf(f, "{\"scanned\":true,\"data_token\":\"%llx\",\"cohort_part_ids\":[", (unsigned long long)x.data);
         for (auto& c : cohort.parts) if (c.second == x.data) fprintf(f, "%s\"%llx\"", n++ ? "," : "", (unsigned long long)c.first);
         fprintf(f, "],\"cohort_size\":%zu,\"is_shared\":%s,\"semantics\":\"same_formal_Part_data_token = Shared Copies (one event list; an edit in one Part is an edit in all)\"}", n, n > 1 ? "true" : "false"); } }
+    fprintf(f,",\"lane_revision\":\"%llx\"",(unsigned long long)laneRevision(rd.frame));
     size_t returned = 0; fputs(",\"rows\":[", f);
     for (const auto& r : rd.frame.rows) {
       if (!req.filter.accept(r, rd.time.origin)) continue; if (returned++) fputc(',', f);
@@ -264,12 +377,21 @@ static void inspectReadParts(FILE* f, const char* arg) {
       if (position_wire::integralTick(abs)) fprintf(f, "%lld,", (long long)abs); else fprintf(f, "%.17g,", abs);
       if (r.hasLength) { if (position_wire::integralTick(r.length)) fprintf(f, "%lld,", (long long)r.length); else fprintf(f, "%.17g,", r.length); } else fputs("null,", f);
       if (bbt.ok) { if (position_wire::integralTick(bbt.sub)) fprintf(f, "\"%lld.%lld.%lld\",", bbt.bar, bbt.beat, (long long)bbt.sub); else fprintf(f, "\"%lld.%lld.%.6f\",", bbt.bar, bbt.beat, bbt.sub); } else fputs("null,", f);
-      if (secondsFromMap) { const double s = mapSeconds(h, rd.time.map, abs); fprintf(f, "%.17g,", s); if (r.hasLength) fprintf(f, "%.17g,", mapSeconds(h, rd.time.map, abs + r.length) - s); else fputs("null,", f); } else fputs("null,null,", f);
+      if (secondsFromMap) { const double s = rd.time.linear ? rd.time.linearOrigin + r.linearLocal : mapSeconds(h, rd.time.map, abs); fprintf(f, "%.17g,", s); if (r.hasLength) fprintf(f, "%.17g,", rd.time.linear ? r.linearLength : mapSeconds(h, rd.time.map, abs + r.length) - s); else fputs("null,", f); } else fputs("null,null,", f);
       if (r.kind == Note) fprintf(f, "%d,%s,", r.releaseByte, r.expression ? "true" : "false"); else fputs("null,null,", f);
       fputs(r.muted ? "true]" : "false]", f);
     }
-    fprintf(f, "],\"event_count\":%zu,\"returned\":%zu,\"note_expression_notes\":%d,\"time_source\":\"stored_native_ticks\",\"seconds_source\":\"%s\"}", rd.frame.rows.size(), returned, rd.frame.expressionNotes,
-            !req.seconds ? "omitted" : rd.witnessed ? "tempo_map_witnessed_against_host_getters" : "omitted_witness_mismatch");
+    fputs("],\"curves\":[",f);
+    size_t nCurve=0;
+    for (const auto& r : rd.frame.rows) {
+      if (!curveFamily(r.kind) || !req.filter.accept(r,rd.time.origin)) continue;
+      fprintf(f,"%s[\"%llx\",%d",nCurve++?",":"",(unsigned long long)r.id,r.curve.kind);
+      if (r.curve.kind==1) fprintf(f,",%.9g,%.9g,%.9g",r.curve.xyw[0],r.curve.xyw[1],r.curve.xyw[2]);
+      fputc(']',f);
+    }
+    fprintf(f, "],\"event_count\":%zu,\"returned\":%zu,\"note_expression_notes\":%d,\"time_source\":\"%s\",\"seconds_source\":\"%s\"}", rd.frame.rows.size(), returned, rd.frame.expressionNotes,
+            rd.time.linear ? "native_seconds_projected_by_endpoints" : "stored_native_ticks",
+            !req.seconds ? "omitted" : rd.time.linear ? "stored_seconds_witnessed_against_host_getters" : rd.witnessed ? "tempo_map_witnessed_against_host_getters" : "omitted_witness_mismatch");
     releaseMidiCensusFind(find);
   }
   fputs("],", f); emitCalls(f, calls()); fputs(",\"note_expression_summary\":\"per_note_has_expression_flag; points via inspect_note_expression_census\",\"project_touched\":false}", f); project->release();
@@ -282,4 +404,51 @@ static bool positionPartTimeBase(uintptr_t partId, int& type, const char** why) 
     if (!midi_part_tick::resolvePart(project, partId, {}, find)) *why = find.targetError ? find.targetError : "part_not_resolved";
     else { const auto r = track_time_base::ofContext(find.parentContext); if (r.ok) { type = r.type; ok = true; } else *why = r.error; }
     releaseMidiCensusFind(find); project->release(); return ok;
+}
+
+// The fields are a report of an operation that already finished. Look up
+// time bases on the current objects only. No caller-provided ID is a pointer
+// source, no edit is re-issued and no metadata survives this reply.
+static void positionPartTimeBases(std::map<std::string, std::string>& result) {
+    if (result.empty()) return;
+    NativeRegionCacheScope regions;  // caller holds nativeGuardedWindow
+    std::unordered_map<uintptr_t,std::string*> wanted;
+    for (auto& entry:result) {
+        const auto& key=entry.first;
+        if(key.empty()||key.size()>16||!std::all_of(key.begin(),key.end(),
+                 [](char ch){return isxdigit((unsigned char)ch)!=0;})) {
+            entry.second="!part_reference_not_hex";continue;
+        }
+        auto id=(uintptr_t)strtoull(key.c_str(),nullptr,16);
+        if (!id) {entry.second="!part_not_resolved";continue;}
+        auto placed=wanted.emplace(id,&entry.second);
+        if(!placed.second) {
+            entry.second="!ambiguous_part_reference";
+            *placed.first->second=entry.second;
+        }
+    }
+    if (wanted.empty()) return;
+    if (result.size()==1) {
+        int type=-1;const char* why=nullptr;
+        bool ok=positionPartTimeBase(wanted.begin()->first,type,&why);
+        result.begin()->second=ok?track_time_base_name(type):std::string("!")+(why?why:"part_not_resolved");
+        return;
+    }
+    BridgeUnknown* project=liveBroker?currentProjectOwned():nullptr;
+    if (!project){for(auto& item:result)item.second="!project_unavailable";return;}
+    MidiDynamicRef retained(project);
+    std::unordered_set<uintptr_t> seen;
+    ConcreteMidiPartVisitor collect=[&](BridgeUnknown*event,BridgeUnknown*parent,BridgeUnknown*,const std::vector<unsigned>&) {
+        auto id=(uintptr_t)event;
+        auto at=wanted.find(id);if(at==wanted.end())return true;
+        auto& item=*at->second;
+        if (!seen.insert(id).second||item=="!ambiguous_part_reference") {
+            item="!ambiguous_part_reference";return true;
+        }
+        const auto r=track_time_base::ofContext(parent);
+        item=r.ok?track_time_base_name(r.type):std::string("!")+(r.error?r.error:"time_base_unavailable");
+        return true;
+    };
+    auto tree=project_track_tree::capture(project,false,&collect);
+    if (!tree.complete) for(auto& item:result)item.second="!time_base_tree_incomplete";
 }

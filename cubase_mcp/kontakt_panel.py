@@ -7,9 +7,7 @@ a targeted replacement. Its empty space accepts additions.
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
-import subprocess
 import tempfile
 import time
 import unicodedata
@@ -18,34 +16,13 @@ from .adapters import win_ocr
 
 
 def _words(path: Path, width: int, height: int, *, region=None):
-    """The same one-shot Windows OCR used for preset browsers, retaining positions."""
+    """The same shared Windows OCR used for preset browsers, retaining positions."""
     # No local image templates, model downloads or plug-in binary dependencies.
     x0,y0,x1,y1 = region or (0,0,1,1)
     scale = 3 if region else max(1, min(3, 4000 // max(width, height)))
-    prefix, marker, _ = win_ocr._SCRIPT.partition("foreach ($line in $result.Lines)")
-    if not marker:
-        return []
-    src = prefix.replace(" * 3;", " * "+str(scale)+";").replace(" * 3\n", " * "+str(scale)+"\n") + r"""
-$words = foreach ($line in $result.Lines) {
-    foreach ($word in $line.Words) {
-        $b = $word.BoundingRect
-        [PSCustomObject]@{s=$word.Text; x=$b.X; y=$b.Y; w=$b.Width; h=$b.Height}
-    }
-}
-ConvertTo-Json -InputObject @($words) -Compress
-"""
-    with tempfile.TemporaryDirectory(prefix="kontakt-read-") as td:
-        script = Path(td)/"read.ps1"
-        script.write_text(src, encoding="utf-8-sig")
-        try:
-            cp = subprocess.run([win_ocr.windows_powershell(),"-NoProfile","-NonInteractive","-File",str(script),
-                                 "-Path",str(path.resolve()),"-Lang","en-US","-Region",",".join(f"{n:.6f}" for n in (x0,y0,x1,y1))],
-                                capture_output=True,timeout=12,creationflags=subprocess.CREATE_NO_WINDOW)
-            if cp.returncode:
-                return []
-            words = json.loads(cp.stdout.decode("utf-8-sig"))
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            return []
+    crop = ",".join(f"{v:.6f}" for v in (x0,y0,x1,y1))
+    doc = win_ocr.recognize(path, "en-US", region=crop, scale=scale, timeout=12)
+    words = doc["words"] if doc else []
     return [dict(s=w["s"], **{k:w[k]/scale + {"x":x0*width, "y":y0*height}.get(k,0) for k in ("x","y","w","h")}) for w in words]
 
 

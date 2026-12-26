@@ -159,6 +159,10 @@ def _error(exc):
         out["request_id"] = str(exc.request_id)
     if getattr(exc, "outcome", None) == "unknown" or isinstance(exc, MemoryError):
         out.update(status="unknown", result_unknown=True, outcome="unknown")
+    elif isinstance(exc, BridgeError) and exc.outcome == "not_submitted":
+        # This names a single exchange, which may be a later check of a WAV.
+        # Do not replay the item unless pre-render non-submission was proven.
+        out.update(outcome=exc.outcome)
     if getattr(exc, "pending_batch", None) is not None:
         out["pending_batch"] = exc.pending_batch
     if isinstance(exc, ModalDialogUp):
@@ -208,7 +212,11 @@ def run(targets, notes, render, end, args):
     results = []
     out = dict(project_id=args["project_id"], channel_count=len(targets), results=results,
                mode="native_channel_per_file", **notes)
-    for i, (ch, names) in enumerate(targets):
+    # A caller-selected page ends between native jobs, never within one.
+    # The final item in each page owns the same playback checks as the end
+    # of an unpaged export. Resolve the next page afresh from its channel IDs.
+    page = targets[:args.get("channel_limit")]
+    for i, (ch, names) in enumerate(page):
         turn = cooperation.current()
         if out_of_time(end):
             out.update(reason="reply_budget", next="Stopped between channels before the tool timeout.")
@@ -217,9 +225,15 @@ def run(targets, notes, render, end, args):
             _pause(out, cooperation.capture_reason(active))
             break
         try:
-            item = render(ch, _stem(args.get("file_stem"), ch), i + 1 == len(targets))
+            item = render(ch, _stem(args.get("file_stem"), ch), i + 1 == len(page))
         except (BridgeError, ValueError, OSError, ModalDialogUp, MemoryError) as exc:
             item = _error(exc)
+        if not results and (item.get("export_submitted") is False or
+                (item.get("status") == "not_run" and item.get("deferred_by_user_activity"))):
+            ids = [row["id"] for row, _ in targets]
+            return {**out, **item, "completed_count": 0, "verified_count": 0, "target_paths": [],
+                    "not_attempted": ids, "remaining_args": {k: v for k, v in args.items() if v is not None}
+                    | {"channels": ids}, "next": "No files submitted. Check transport before using remaining_args."}
         item.update(channel_id=ch["id"], channel_name=ch.get("name"), requested=names)
         results.append(item)
         if not can_continue(item):
@@ -236,14 +250,29 @@ def run(targets, notes, render, end, args):
         out["last_job_id"] = last["job_id"]
     out.update({k: last[k] for k in ("collaboration", "result_unknown", "pending_batch", "busy", "reason", "dialogs",
                                       "error", "failure", "next", "outcome") if k in last and last[k] is not None})
+    if last.get("outcome") == "not_submitted":
+        out["failed_channel_id"] = last.get("channel_id")
+        out["next"] = "Inspect the failed channel separately. It is excluded from remaining_args."
+        if completed:
+            out.update(outcome="partial", failed_batch_outcome="not_submitted")
     if last.get("status") == "running":
         out.update(status="running", ok=None, terminal=False)
         out.update({k: last[k] for k in ("job_id", "request_id", "observation_args", "target_path", "execution")
                     if k in last})
     elif len(confirmed) == len(targets):
         out.update(status="completed", ok=True, terminal=True)
+    elif len(confirmed) == len(page) and can_continue(last):
+        out.update(status="page_completed", ok=True, terminal=True, has_more=True)
     else:
         out.update(status="unknown" if last.get("result_unknown") else "incomplete", ok=False)
+        if (remaining and confirmed and len(confirmed) == len(results)
+                and not out.get("result_unknown") and not out.get("error")):
+            pause = out.get("collaboration") or {}
+            reasons = pause.get("reasons") or [out.get("reason") or "handoff"]
+            out.update(outcome="partial", automatic_retry_allowed=False,
+                       error=(f"Printed {len(confirmed)} of {len(targets)} channels. "
+                              f"Stopped between files ({', '.join(map(str, reasons))}). "
+                              "Keep the completed files."))
         if "verification_issues" in last:
             out["verification_issues"] = last["verification_issues"]
         if "request_id" in last:
@@ -252,4 +281,6 @@ def run(targets, notes, render, end, args):
         out["remaining_args"] = {k: v for k, v in args.items() if v is not None} | {"channels": remaining}
         out["next"] = (out.get("next", "") + " After resolving the current job or handoff, use remaining_args "
                        "for untouched channels only. Do not replay completed or uncertain exports.").strip()
+        if out["status"] == "page_completed":
+            out["next"] = "Page complete. Pass remaining_args to print the next channels when ready."
     return out

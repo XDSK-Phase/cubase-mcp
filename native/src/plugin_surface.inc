@@ -299,12 +299,16 @@ static void setPluginParameter(FILE* f,void* channels,unsigned long long request
     // (2) The parameter must exist in the controller's OWN table. An id that is not there is
     //     never handed to the host: the host lookup would silently fail and we would learn
     //     nothing while still having called a real edit function.
-    bool found=false;
+    unsigned matches=0,skipped=0;
     for(int32_t i=0;i<o.parameterCount;++i){ControllerParameterInfo pi={};
-        if(slot<Info>(ctrl,9)(ctrl,i,&pi)!=OK)continue;
-        if(pi.id==(uint32_t)paramId){found=true;o.stepCount=pi.stepCount;o.flags=pi.flags;
-            if(st){st->published=pi;st->hasInfo=true;}break;}}
-    if(!found){ctrl->release();project->release();pluginSetNote(st,"unknown_parameter_id");controlError(f,"unknown_parameter_id");return;}
+        if(slot<Info>(ctrl,9)(ctrl,i,&pi)!=OK){++skipped;continue;}
+        if(pi.id==(uint32_t)paramId){++matches;o.stepCount=pi.stepCount;o.flags=pi.flags;
+            if(st){st->published=pi;st->hasInfo=true;}}}
+    if(skipped)fprintf(f,"\"skipped_rows\":%u,",skipped);
+    if(matches!=1){
+        const char* why=matches?"duplicate_parameter_id_in_controller":skipped?"parameter_not_identifiable_in_partial_controller_table":"unknown_parameter_id";
+        ctrl->release();project->release();pluginSetNote(st,why);controlError(f,why);return;
+    }
     if(o.flags&0x2){ctrl->release();project->release();pluginSetNote(st,"parameter_read_only");controlError(f,"parameter_read_only");return;}
     if(o.flags&0x10){ctrl->release();project->release();pluginSetNote(st,"parameter_hidden");controlError(f,"parameter_hidden");return;}
     // (3) Reject a no-op write: dispatching an edit that changes nothing teaches nobody anything,
@@ -344,9 +348,10 @@ static void setPluginParameter(FILE* f,void* channels,unsigned long long request
     //     `controller_table_identity_only` and never as "the parameter you meant".
     bool tableStable=false;
     {int32_t second=slot<Count>(ctrl,8)(ctrl);int32_t seenCount=0;int32_t step2=-1,flags2=0;
-     for(int32_t i=0;i<second;++i){ControllerParameterInfo pi={};
+     for(int32_t i=0;second==o.parameterCount&&i<second;++i){ControllerParameterInfo pi={};
         if(slot<Info>(ctrl,9)(ctrl,i,&pi)!=OK)continue;
         if(pi.id==(uint32_t)paramId){++seenCount;step2=pi.stepCount;flags2=pi.flags;}}
+     if(seenCount>1){ctrl->release();project->release();pluginSetNote(st,"duplicate_parameter_id_in_controller");controlError(f,"duplicate_parameter_id_in_controller");return;}
      tableStable=(second==o.parameterCount&&seenCount==1&&step2==o.stepCount&&flags2==o.flags);}
     if(!tableStable){ctrl->release();project->release();pluginSetNote(st,"parameter_table_changed");controlError(f,"parameter_table_changed");return;}
 

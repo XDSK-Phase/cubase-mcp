@@ -285,18 +285,20 @@ static void setInstrumentParametersBatch(FILE* f, void* channels, unsigned long 
         const int pCount = slot<int32_t(*)(void*)>(target.controller, 8)(target.controller);
         if (pCount >= 1 && pCount <= 65536) {
             metaReady = true;
+            unsigned skipped=0;
             try {
                 metaMap.reserve((size_t)pCount);
                 for (int idx = 0; idx < pCount; ++idx) {
                     ControllerParameterInfo info{};
                     if (slot<Result(*)(void*, int32_t, ControllerParameterInfo*)>(target.controller, 9)(target.controller, idx, &info) != OK) {
-                        metaReady = false; break;
+                        ++skipped; continue;
                     }
                     auto& m = metaMap[info.id];
                     m.info = info;
                     m.position = {pCount, idx};
                     ++m.matches;
                 }
+                if(skipped)for(auto& entry:metaMap)entry.second.position.skipped=skipped;
             } catch (...) { metaMap.clear(); metaReady = false; }
         }
     }

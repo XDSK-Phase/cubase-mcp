@@ -11,6 +11,29 @@ static BridgePendingReply pendingReply;
 //   handler_us   = QueryPerformanceCounter time spent inside the handler (writeSnapshot);
 //   pumped_ticks = bridge timer ticks that fired during the handler (only when it pumps messages);
 //   max_stall_us = longest stretch during the handler in which the UI thread processed no timer tick.
+#include <exception>
+// Never publish the prefix of a failed handler as if it were a complete reply.
+// The in-flight slot and its optional journal keep their original lifetime.
+// This path needs no project read, host invocation, or dynamic formatting buffer.
+static bool bridgeExceptionReply(FILE* out,unsigned long long id,const char* name,bool ro,const char* message) noexcept {
+    if(!out||fflush(out)!=0||_chsize_s(_fileno(out),0)!=0||fseek(out,0,SEEK_SET)!=0)return false;
+    fprintf(out,"{\"id\":%llu,\"pid\":%lu,\"thread\":%lu,\"protocol\":1,\"ok\":false,"
+                "\"error\":\"bridge_handler_exception\",\"operation_name\":\"%s\","
+                "\"read_only\":%s,\"executed\":%s,\"result_unknown\":%s,\"automatic_retry_allowed\":false,"
+                "\"undo_top_after\":null,\"exception\":",
+                id,GetCurrentProcessId(),GetCurrentThreadId(),name,ro?"true":"false",ro?"false":"\"unknown\"",ro?"false":"true");
+    if(!message)fputs("null",out);
+    else{
+        fputc('"',out);
+        for(unsigned i=0;i<240&&message[i];++i){
+            unsigned char c=(unsigned char)message[i];
+            fputc(c<32||c>=127||c=='\\'||c=='"'?'?':c,out);
+        }
+        fputc('"',out);
+    }
+    fputc('}',out);
+    return !ferror(out);
+}
 static char bridgeTimedOp[64]="";
 static unsigned long long bridgeHandlerUs=0,bridgeMaxStallUs=0;
 static unsigned bridgePumpedTicks=0;
@@ -212,8 +235,8 @@ static void emitTree(FILE* f,void* obj,int depth){
 static void writeSnapshot(FILE* f,unsigned long long id,const char* op){
     fprintf(f,"{\"id\":%llu,\"pid\":%lu,\"thread\":%lu,\"protocol\":1,",id,GetCurrentProcessId(),GetCurrentThreadId());
     if(!strncmp(op,"inspect_midi_part_lock_state:",29)){inspectMidiPartLockState(f,op+29);return;}
-    if(midiPartDeletePending()&&!midi_part_create_core::pendingAllows(op)&&!midi_part_delete_core::ownControl(op)){fputs("\"write_attempted\":false,\"mutation_submitted\":false,\"refusal_stage\":\"not_submitted\",",f);controlError(f,"owned_or_unknown_Part_delete_blocks_other_writes_use_owned_control");return;}
-    if(midiPartCreatePending()&&!midi_part_create_core::pendingAllows(op)){fputs("\"write_attempted\":false,\"mutation_submitted\":false,\"refusal_stage\":\"not_submitted\",",f);controlError(f,"owned_or_unknown_empty_Part_receipt_blocks_other_mutations_use_receipt_control");return;}
+    if(midiPartDeletePending()&&!bridge_history_detail::unrelatedPart(op,true)&&!midi_part_create_core::pendingAllows(op)&&!midi_part_delete_core::ownControl(op)){fputs("\"write_attempted\":false,\"mutation_submitted\":false,\"refusal_stage\":\"not_submitted\",",f);controlError(f,"owned_or_unknown_Part_delete_blocks_other_writes_use_owned_control");return;}
+    if(midiPartCreatePending()&&!bridge_history_detail::unrelatedPart(op,false)&&!midi_part_create_core::pendingAllows(op)){fputs("\"write_attempted\":false,\"mutation_submitted\":false,\"refusal_stage\":\"not_submitted\",",f);controlError(f,"owned_or_unknown_empty_Part_receipt_blocks_other_mutations_use_receipt_control");return;}
     if(!strcmp(op,"status")){fputs("\"ok\":true,\"bridge_variant\":\"crud_candidate_v1\",\"diagnostic_operations\":[\"inspect_insert_parameters\",\"test_track_create_undo\",\"inspect_nested_project\",\"test_project_rename_undo\",\"inspect_project_history\",\"inspect_command_states\",\"inspect_mapped_parameters\",\"inspect_project\",\"inspect_project_objects\",\"list_native_commands\",\"inspect_mixer\",\"inspect_plugins\",\"probe_note_factory\"],\"broker_available\":true,\"read_only\":false,\"mutation_scope\":\"audio_track_volume_and_test_project_native_transactions\"}",f);return;}
     if(!strcmp(op,"test_track_create_undo")){testTrackCreateUndo(f,id);return;}
     if(!strcmp(op,"inspect_nested_project")){inspectNestedProjectObjects(f);return;}
@@ -295,6 +318,11 @@ static void CALLBACK bridgeTick(HWND,UINT,UINT_PTR,DWORD){
         }
         return;
     }
+#ifdef CODEX_BRIDGE_WHOLE
+    // Observe the physical SetFx edge on the first ordinary outer poll,
+    // plus one if the same action is still pending. No pumping or redispatch.
+    if(callbackTiming.outer && !bridge_timing::pickupByEvent)mixconsole_history::captureInsertOnPoll();
+#endif
     wchar_t input[1024],output[1024],temp[1024];
     swprintf_s(input,L"%lsbridge-request.txt",bridgeDir);swprintf_s(output,L"%lsbridge-response.json",bridgeDir);swprintf_s(temp,L"%lsbridge-response.tmp",bridgeDir);
     // Preserve original bytes across UI ticks. This path never calls a handler.
@@ -327,9 +355,21 @@ static void CALLBACK bridgeTick(HWND,UINT,UINT_PTR,DWORD){
     LARGE_INTEGER handlerStart{};QueryPerformanceCounter(&handlerStart);bridgeLastTickQpc=handlerStart;native_phases::active.start(id,handlerStart);
     struct RequestGuard{~RequestGuard(){bridgeBusy=false;if(bridgeStopping)stopBridge();}} requestGuard;
     {try{if(operationReadError)fprintf(out,"{\"id\":%llu,\"pid\":%lu,\"thread\":%lu,\"protocol\":1,\"ok\":false,\"error\":\"%s\",\"executed\":false}",id,GetCurrentProcessId(),GetCurrentThreadId(),operationReadError);else if(operationOverflow)fprintf(out,"{\"id\":%llu,\"pid\":%lu,\"thread\":%lu,\"protocol\":1,\"ok\":false,\"error\":\"operation_too_long_or_extra_token\",\"executed\":false}",id,GetCurrentProcessId(),GetCurrentThreadId());else writeSnapshot(out,id,op);}catch(...){
-            fclose(out);pendingReply.discard();
             logEvent("bridge.reply_handler_exception");
-            bridgePublicationLog("handler_exception_unknown_result",id,0,0);return;
+            // Known read-only operations cannot commit a project edit. Unknown
+            // writers must not be replayed even if no history step was seen.
+            bool ro=false,answered=false;
+#ifdef CUBASE_MULTI_BRIDGE_EXACT_READS
+            try{ro=bridge_transaction::registryReadOnlyOp(op);}catch(...){}
+#endif
+            try{throw;}
+            catch(const std::exception& e){answered=bridgeExceptionReply(out,id,bridgeTimedOp,ro,e.what());}
+            catch(...){answered=bridgeExceptionReply(out,id,bridgeTimedOp,ro,nullptr);}
+            if(!answered){
+                fclose(out);pendingReply.discard();
+                bridgePublicationLog("handler_exception_reply_io_error",id,0,0);return;
+            }
+            bridgePublicationLog(ro?"handler_exception_read":"handler_exception_unknown_result",id,0,0);
         }
         {LARGE_INTEGER handlerEnd{};QueryPerformanceCounter(&handlerEnd);bridgeHandlerUs=bridgeQpcMicros(handlerStart,handlerEnd);native_phases::active.finish(handlerEnd);
          const auto tail=bridgeQpcMicros(bridgeLastTickQpc,handlerEnd);if(tail>bridgeMaxStallUs)bridgeMaxStallUs=tail;
@@ -362,6 +402,9 @@ static void startBridge(BridgeUnknown* broker){
             reinterpret_cast<LPCWSTR>(&startBridge),&pinned)){
         logEvent("bridge.module_pin_failed",(int)GetLastError());return;
     }
+#ifdef BRIDGE_HAS_LEDGER_BOOTSTRAP
+    bridgeInstallLedgerHooks();
+#endif
     // Initialize a delivery session; do not reset lastRequest's execution deduplication.
     if(pendingReply.pending()){
         logEvent("bridge.reply_pending_discarded_start",(int)pendingReply.error());

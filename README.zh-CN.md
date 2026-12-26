@@ -6,25 +6,29 @@
 
 **实机要求**为 Windows 10/11 x64、指纹匹配的 `Cubase15.exe` **15.0.30.287** 和自行编译的原生桥。[检查兼容性](#连接-cubase) · [使用声明](NOTICE.md)
 
+**[2.0.0 升级说明](docs/UPGRADE-2.0.md)** · [实机结果](docs/VALIDATION.md) · [排查回执](docs/RECEIPTS.md)
+
+助手批量编辑时，你可以随手按播放。音符和推子编辑可以继续，工具发现你已接手播放后，会放弃批次里过期的停播命令。分轨导出在文件之间停下时，可用 `remaining_args` 接着导出剩下的通道。
+
 ## Cubase 功能覆盖
 
 | Cubase 对象 | 支持的操作 |
 | --- | --- |
-| [工程与历史](docs/TOOLS.md#project--session-11) | 启动或连接宿主，新建、打开、切换、保存、另存及关闭工程，原生撤销与重做。 |
-| [工程窗口与选区](docs/TOOLS.md#project--session-11) | 读取轨道、Part 和事件，混选多类轨道，选中 Part，缩放到指定小节，收起下方区。 |
+| [工程与历史](docs/TOOLS.md#project--session-11) | 启动或连接宿主，新建、打开、切换、保存、另存及关闭工程，查看未保存状态，分别查询和撤销、重做工程与 MixConsole 的操作。 |
+| [工程窗口与选区](docs/TOOLS.md#project--session-11) | 读取轨道、Part 和事件，混选多类轨道，选中 MIDI Part、音频事件或音频 Part，缩放到指定小节，收起下方区。 |
 | [走带控制](docs/TOOLS.md#transport-tempo--markers-5) | 播放、停止、按小节或秒定位、设置左右定位器、开关循环与节拍器、跳转标记。 |
 | [速度/拍号/标记](docs/TOOLS.md#transport-tempo--markers-5) | 设置固定速度，编辑跳变或渐变速度节点、拍号变化、位置标记和循环标记。 |
 | [轨道与文件夹](docs/TOOLS.md#tracks-folders-parts--audio-events-16) | 批量创建 MIDI、乐器、音频、编组、FX 和文件夹轨。改名、排序、着色、归入文件夹、展开、折叠、删除。为支持的轨道切换单声道或立体声，加载多轨预设。 |
 | [MIDI Part](docs/TOOLS.md#tracks-folders-parts--audio-events-16) | 新建、移动、修剪、滑移、拉伸、切分、粘合和删除。可连同 CC 跨轨或多次复制。 |
-| [音频事件](docs/TOOLS.md#tracks-folders-parts--audio-events-16) | 导入 WAV，移动、裁剪、切分、成组复制、删除。设置事件增益、静音、淡入淡出和交叉淡化。 |
-| [键盘编辑器](docs/TOOLS.md#midi-notes-expression--controllers-18) | 读取选中音符，逐音或批量改音高、力度、落点、时值和静音。支持三连音量化、摇摆、移调、连奏、力度渐变及写入和弦。 |
+| [音频事件](docs/TOOLS.md#tracks-folders-parts--audio-events-16) | 导入 WAV，移动、裁剪、切分、成组复制、删除。设置事件增益、静音、淡入淡出和交叉淡化。可单独改受支持的音频 Part 子事件的增益与静音。 |
+| [键盘编辑器](docs/TOOLS.md#midi-notes-expression--controllers-18) | 读取选中音符，逐音或批量改音高、力度、释放力度、落点、时值和静音。支持三连音量化、摇摆、移调、连奏、力度渐变及写入和弦。 |
 | [MIDI 控制器](docs/TOOLS.md#midi-notes-expression--controllers-18) | 读写 CC、弯音、通道触后、复音触后、Program Change 和 SysEx。绘制 CC 渐变，改音符或 CC 的 MIDI 通道。 |
 | [Note Expression](docs/TOOLS.md#midi-notes-expression--controllers-18) | 为支持的 VST3 乐器读取、添加、修改和删除单个音符的表情曲线点。 |
 | [MixConsole](docs/TOOLS.md#mixer-routing--automation-14) | 读写推子、声相、静音和独奏。临时调整后按需恢复。读取通道峰值、削波、主输出 LUFS、LRA 和真峰值。 |
 | [输入输出与发送](docs/TOOLS.md#mixer-routing--automation-14) | 查询可选目标，设置音频输入输出、MIDI 端口和通道。调整发送 1–8 的目标、电平、声相及推子前后位置，连接侧链。 |
-| [自动化](docs/TOOLS.md#mixer-routing--automation-14) | 读写音量、声相、静音、发送电平和插件参数曲线。按点 ID 一次修改多个值，保留各点时间和曲线形状。显示或收起已用自动化。 |
+| [自动化](docs/TOOLS.md#mixer-routing--automation-14) | 读写音量、声相、静音、发送电平和插件参数曲线。按点 ID 批改数值、时间和形状，平移或替换一段自动化。显示或收起已用自动化。 |
 | [通道条](docs/TOOLS.md#mixer-routing--automation-14) | 查看 6 个槽位，加载或移除内置模块，批量调整模块参数。 |
-| [VST 乐器与插入](docs/TOOLS.md#plugins-synth-patching--kontakt-8-10) | 搜索、加载和移除插件。查看实例，移动、重排或旁通插入效果。按插件提供的显示单位或归一化值调参，读回实际值。 |
+| [VST 乐器与插入](docs/TOOLS.md#plugins-synth-patching--kontakt-8-10) | 搜索、加载和移除插件。查看实例，移动、重排或旁通插入效果。插槽状态仍匹配时可恢复原顺序。按插件提供的显示单位或归一化值调参，读回实际值。 |
 | [音色与 Kontakt 8](docs/TOOLS.md#plugins-synth-patching--kontakt-8-10) | 加载预设，为支持的合成器保存和恢复轨上快照。管理 Kontakt 8 机架、音色槽、快照、控制映射及各槽的 MIDI 和音频输出路由。 |
 | [素材与 MediaBay](docs/TOOLS.md#media-export--batch-execution-7) | 查询 MediaBay 本地缓存，按名称、插件、调性或 BPM 搜索素材，预听 WAV。 |
 | [文件与渲染](docs/TOOLS.md#media-export--batch-execution-7) | 在 MIDI Part 与 MIDI 文件间导入导出。混缩总线，按名称、选区或全部通道分轨导出 WAV，无需改静音或独奏。支持就地渲染和 WAV 文件校验。 |
@@ -132,7 +136,7 @@ New-Item -ItemType Directory -Path "$env:LOCALAPPDATA\Cubase MCP\cubase-internal
 & $python scripts/config.py --format toml
 ```
 
-Claude Desktop 和 Cursor 等支持 `mcpServers` 的客户端使用 JSON。Codex 用户可把 TOML 配置合并到 `~/.codex/config.toml`。同一时间，请只用一个 MCP 服务实例控制同一个 Cubase 会话。
+Claude Desktop 和 Cursor 等支持 `mcpServers` 的客户端使用 JSON。Codex 用户可把 TOML 配置合并到 `~/.codex/config.toml`。多个客户端连接同一工程时，请协调写入。请求号能跨连接查询，单靠它无法判断是谁在键盘前操作。
 
 **第一次可以先试只读操作。** 打开一个测试工程，选中一段 MIDI，然后问助手。
 

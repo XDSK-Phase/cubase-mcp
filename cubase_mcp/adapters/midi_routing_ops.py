@@ -44,6 +44,10 @@ class MidiRoutingSetResult(TypedDict):
     status: Literal["applied", "no_change", "incomplete"]
     request_id: NotRequired[str | None]
     after_destinations: NotRequired[list[dict]]
+    restore_attempted: NotRequired[bool | None]
+    restored: NotRequired[bool | None]
+    outcome: NotRequired[str]
+    automatic_retry_allowed: NotRequired[bool]
     error: NotRequired[str]
     result_unknown: NotRequired[bool]
     pending_batch: NotRequired[dict]
@@ -212,6 +216,16 @@ def set_midi_output_routing(
         return result
     if reply.get("ok") is not True or reply.get("effect_verified") is not True:
         result["error"] = reply.get("error") or "Cubase did not verify the MIDI output routing change."
+        if reply.get("attempted") is True:
+            result.update(restore_attempted=reply.get("restore_attempted"), restored=reply.get("restored"),
+                          automatic_retry_allowed=False)
+            after = _routing_connections(reply.get("after_snapshot"))
+            if after is not None:
+                result["after_destinations"] = after
+            else:
+                result["result_unknown"] = True
+            if reply.get("restored") is True:
+                result["outcome"] = "original_route_intact"
         return result
     after_dests = _routing_connections(reply.get("after_snapshot"))
     if after_dests is None:
@@ -324,6 +338,11 @@ def load_instrument_preset(
     }
 
     kontakt_edit = bool(expected_state and expected_state.get("kontakt_plugin_id"))
+    returning = (expected_state or {}).get("return_plugin_id")
+    if returning and (from_capture is not None or file_digest != expected_state.get("return_sha256")):
+        result.update(error="The saved snapshot changed before preset application.", outcome="not_submitted",
+                      written=False, automatic_retry_allowed=False, failed_stage="file")
+        return result
 
     def blocked(stage, exc):
         # A modal refused this request only. Retain prior work and its receipt.
@@ -392,11 +411,15 @@ def load_instrument_preset(
             _release_unsubmitted_capture(session, project, track_ref, cap, result)
             return result
 
-    if kontakt_edit:
+    if kontakt_edit or returning:
         # Verify the exact node/controller once, inside the existing capture.
-        from ..kontakt_routes import require_instance
         try:
-            require_instance(session, project, expected_state["kontakt_plugin_id"])
+            if returning:
+                from .synth_restore import verify_instance
+                verify_instance(session, project, returning)
+            else:
+                from ..kontakt_routes import require_instance
+                require_instance(session, project, expected_state["kontakt_plugin_id"])
         except (OSError, RuntimeError, ValueError) as exc:
             result.update(request_id=str(cap.get("id")), outcome="not_submitted", written=False,
                           error=str(exc), verification={"state_setter_called": False})
@@ -512,8 +535,12 @@ def load_instrument_preset(
                      and applied.get("preset_controller_chunk_ignored") is False
                      and applied.get("state_unstable") is False)
     fields_match = bool(comparison and comparison.get("difference")=="serum_processor_and_controller_fields_match")
-    verify = sdk_ok and (state_changed or byte_identical or date_only or fields_match or needs_reinspect
-                         or kontakt_edit and from_capture is not None)
+    unchanged = applied.get("preset_accepted_but_serialized_state_unchanged") is True
+    if unchanged:
+        result["setter_accepted_without_state_change"] = True
+    verify = sdk_ok and (date_only or fields_match or
+                         (not unchanged and (state_changed or byte_identical or needs_reinspect
+                                             or kontakt_edit and from_capture is not None)))
     seen = {}
     if verify:
         try:
@@ -549,7 +576,7 @@ def load_instrument_preset(
                 and seen.get("current_state_matches_owned_expected") is True
                 and (unstable or zip_clock or not isinstance(after_sha, str) or not isinstance(fresh, str) or fresh == after_sha)
             )
-            if kontakt_edit:
+            if kontakt_edit or returning:
                 readback_ok = (readback_ok and seen.get("receipt_id") == receipt_id
                                and seen.get("phase") == 2 and seen.get("receipt_pending") is True
                                and seen.get("processor_FUID_ASCII") == cap.get("processor_FUID_ASCII"))
@@ -587,8 +614,10 @@ def load_instrument_preset(
         "audible_equivalence_verified": False,
     }
     verification = result["verification"]
-    if from_capture is not None and readback_ok:
+    if (from_capture is not None or returning) and readback_ok:
         verification["observed_component_sha256"] = seen.get("fresh_component_sha256")
+        if returning:
+            verification["observed_controller_sha256"] = seen.get("fresh_controller_sha256")
     if comparison is not None:
         verification["component_comparison"] = comparison
     if applied.get("result_unknown") is True:
@@ -646,6 +675,11 @@ def load_instrument_preset(
         else:
             result["settlement_error"] = kept.get("error") or "Current state changed again; receipt remains open."
         return result
+    if returning and not (verify and readback_ok):
+        result.update(status="incomplete", outcome="unconfirmed_after_apply", written=None,
+                      failed_stage="inspect" if verify else "apply_dirty", automatic_retry_allowed=False,
+                      error=inspect_error or applied.get("error") or "Unconfirmed return. Do not replay or restore.")
+        return result
     if kontakt_edit and not (verify and readback_ok):
         # A routing setter may have been accepted even when the next read
         # timed out. Kontakt can reserialize on each read. Restoring a prior
@@ -671,7 +705,18 @@ def load_instrument_preset(
             )
             recovery.update(restore_ok=rest.get("ok") is True, restore_verdict=rest.get("restore_verdict"),
                             original_bytes_restored=rest.get("full_original_state_bytes_restored"))
+            if rest.get("error") == "restore_accepted_but_state_unchanged":
+                recovery.update(error=rest["error"], receipt_settled=False)
+                result.update(outcome="restore_ignored", receipt_pending=True, instrument_left_changed=True,
+                              automatic_retry_allowed=False,
+                              error="The plug-in accepted Restore but kept its changed state. The original sound "
+                                    "was not restored. The receipt remains pending.")
+                return result
             if rest.get("ok") is True:
+                if rest.get("restore_byte_verified") is False or rest.get("restore_verdict") in (
+                        "restored_reencoded_same_length", "restored_identity_only_unstable_state"):
+                    recovery.update(original_bytes_restored=False, byte_verification=False,
+                                    note="The plug-in accepted Restore. The original bytes could not be verified.")
                 restored = True
                 released = session.call(
                     f"instrument_preset_state:action=settle:{project.wire}:track_ref={track_ref}"
@@ -728,6 +773,8 @@ def load_instrument_preset(
         if result.get("instrument_left_changed"):
             reason += (" The instrument's sound engine was partly changed and could not be put back; its parameters "
                        "may not show the change. Reload the plug-in or load a preset to get a known state.")
+        if recovery.get("note"):
+            reason += " " + recovery["note"]
         if restored and recovery.get("receipt_settled") is not True:
             reason += " Restore returned success. Receipt release is unconfirmed."
         result["receipt_pending"] = recovery.get("receipt_settled") is not True

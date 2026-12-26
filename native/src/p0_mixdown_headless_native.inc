@@ -245,10 +245,14 @@ static void emitJob(FILE* f, const Job& j, const Product& now, bool includeNow) 
                "\"destination_calls\":{\"file_name\":%u,\"directory\":%u,\"format\":%u},"
                "\"sample_rate\":%u,\"bits\":%u,\"float\":%s,\"start_seconds\":%.9g,\"length_seconds\":%.9g,"
                "\"expected_frames\":%lld,\"elapsed_ms\":%llu",
-            (unsigned long long)exportRva, (long)j.nativeResult, j.nativeResult == 0 ? "true" : "false",
+            (unsigned long long)exportRva, (long)j.nativeResult, j.nativeResult == 0 && j.state != State::Completed ? "true" : "false",
             j.statusObservable ? "true" : "false", j.nameCalls,
             j.directoryCalls, j.formatCalls, j.rate, j.bits, j.floatFormat ? "true" : "false", j.start, j.length, expected,
             (unsigned long long)(j.finishedMs - j.startedMs));
+    fprintf(f,",\"stock_cancel_flag_with_complete_file\":%s,\"frame_delta_at_finish\":",
+            j.nativeResult == 0 && j.state == State::Completed ? "true" : "false");
+    if (j.atFinish.wave.wholeFrames) fprintf(f,"%lld",(long long)j.atFinish.wave.frames-expected);
+    else fputs("null",f);
     emitProduct(f, "product_at_finish", j.atFinish);
     if (includeNow) {
         emitProduct(f, "product_now", now);
@@ -371,7 +375,9 @@ static void start(FILE* f, void* channels, const char* arg) {
     job.wantPath = dest.wantPath; job.pathBefore = dest.pathBefore; job.pathAfter = dest.pathAfter;
     job.pathApplied = dest.pathApplied; job.pathError = dest.pathError;
     job.atFinish = readProduct(target);
-    const auto result = mw::classifyTerminal(job.nativeResult, job.atFinish.exists, productMatches(job, job.atFinish));
+    // Existing output and any error other than FILE_NOT_FOUND were refused before start.
+    const auto result = mw::classifyTerminal(job.nativeResult, job.atFinish.exists, productMatches(job, job.atFinish),
+                                               true, job.atFinish.wave.frames, (uint64_t)(job.length * job.rate + 0.5));
     job.state = result.state;
     job.failure = result.failure;
     project_activation_candidate::Snapshot after;
@@ -415,7 +421,9 @@ static void poll(FILE* f, const char* arg) {
     Job* j = findJob(req.job);
     if (!j) { controlError(f, "unknown_audio_export_job"); return; }
     const Product now = readProduct(j->target);
-    const bool stillValid = j->state != State::Completed || productMatches(*j, now);
+    const bool stillValid = j->state != State::Completed || (productMatches(*j, now) &&
+        (j->nativeResult != 0 || (mw::renderLengthMatches(now.wave.frames, (uint64_t)(j->length * j->rate + 0.5)) &&
+         !strcmp(j->atFinish.sha256, now.sha256))));
     fprintf(f, "\"ok\":%s,\"terminal\":true", stillValid ? "true" : "false");
     emitJob(f, *j, now, true);
     fputs(",\"verification\":\"independent_RIFF_WAVE_parse_and_SHA256\"}", f);

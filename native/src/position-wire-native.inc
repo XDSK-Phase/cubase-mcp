@@ -347,6 +347,7 @@ static const char* positionReadbackFamily(const char* op) {
   return nullptr;
 }
 static bool positionPartTimeBase(uintptr_t partId, int& type, const char** why);   // build 55: midi-part-tick.inc
+static void positionPartTimeBases(std::map<std::string, std::string>&);
 static const char* track_time_base_name(int type) { return type == 0 ? "musical" : type == 1 ? "linear" : ""; }
 static void positionReplyTickReadback(FILE* f, const char* op) {
   const char* family = positionReadbackFamily(op); if (!family || !f) return;
@@ -364,9 +365,22 @@ static void positionReplyTickReadback(FILE* f, const char* op) {
   auto work = [&] {   // host calls (tempo mapper, pinned image reads) under the build-54 SEH guard
    try {
     char b0[160];
+    const auto start = std::chrono::steady_clock::now();
+    if (!strcmp(family, "parts")) {
+      for (const auto& field : fields) if (!field.ref.empty())
+        timeBases.emplace(field.ref,"!part_not_resolved");
+      positionPartTimeBases(timeBases);
+    }
+    const auto baseUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now()-start).count();
     const auto t = positionTimelineRead(); const auto d = positionDisplayResolutionRead(); const auto barUse = positionBarOffsetUse(false, 0);
     m = ",\"tick_readback\":{\"family\":\""; m += family; m += "\",\"tempo_map\":"; m += t.ok ? "true" : "false";
     m += ",\"display_ppq\":"; { char b[48]; snprintf(b, sizeof b, d.ok ? "%.17g" : "null", d.displayPpq); m += b; }
+    if (!timeBases.empty()) {
+      snprintf(b0,sizeof b0,",\"time_base_us\":%lld,\"part_ref_count\":%zu",
+               (long long)baseUs,timeBases.size());
+      m += b0;
+    }
     m += ",\"fields\":[";
     for (size_t i = 0; i < fields.size(); ++i) {
       const auto& x = fields[i]; if (i) m += ',';
@@ -381,11 +395,6 @@ static void positionReplyTickReadback(FILE* f, const char* op) {
       const double tick = x.tick ? x.value : t.ok ? t.toTick(x.value) : NAN;
       if (!x.ref.empty() && !strcmp(family, "parts")) {   // build 55: the Part's track time base (owner container Domain.Type)
         auto at = timeBases.find(x.ref);
-        if (at == timeBases.end() && timeBases.size() < 64) {
-          unsigned long long id = 0; const char* why = "part_reference_not_hex"; int type = -1; bool ok = false;
-          if (x.ref.size() <= 16 && std::all_of(x.ref.begin(), x.ref.end(), [](char c) { return isxdigit((unsigned char)c) != 0; })) { id = strtoull(x.ref.c_str(), nullptr, 16); ok = positionPartTimeBase((uintptr_t)id, type, &why); }
-          at = timeBases.emplace(x.ref, ok ? std::string(track_time_base_name(type)) : std::string("!") + why).first;
-        }
         if (at != timeBases.end()) {
           if (at->second.empty() || at->second[0] != '!') { m += ",\"time_base\":"; m += at->second.empty() ? std::string("null") : "\"" + at->second + "\""; }
           else { m += ",\"time_base\":null,\"time_base_error\":\""; m += at->second.substr(1); m += "\""; }

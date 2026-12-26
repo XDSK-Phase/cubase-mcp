@@ -148,4 +148,6 @@ def retain_midi_batch(session: MailboxSession, request_id: int, changes: list[di
     if not retention_verified(operation, reply):
         pending["retain_request_id"] = str(reply["id"])
         raise BridgeError(message, outcome="applied_pending", request_id=reply["id"], pending_batch=pending)
+    if getattr(session, "history_index", None):
+        session.history_index.retain(str(request_id), reply, _txn.current())
     return str(reply["id"])

@@ -5,14 +5,14 @@
 audio-context-probe.inc|head,path|default note
 audio-event-geometry-frame.inc|audioPhaseMs,fresh,name,phaseMs|default note
 audio-event-geometry-operation.inc|buf,id,label,path,utf8|default note
-audio-track-mixer-identity.inc|canonical|default note
+audio-track-mixer-identity.inc|canonical,role|role[64] copies only a compile-time GroupChannel/FxChannel literal length plus NUL after n <= sizeof(role), independent of row count
 automation-gain-conversion-operation.inc|-|default note
 automation-native-owner-existing-v3.inc|identifier,path,relative,targetIdentifier,targetPath|default note
 automation_point_batch_read.inc|handle|default note
 automation_point_channel_dispatch.inc|-|default note
 automation_point_transaction_core.hpp|xyw|apxValidate: request ceiling, hashed duplicate check
 automation_point_wire.hpp|-|gain point writer lifted from 32 to kRequestItems/kWireBytes; edits are std::vector; no fixed arrays in this file (writer slots: see automation_exact_point_writer.inc)
-bridge-transaction.inc|b,defaultLabel,items,kind,members,name,path,raw,step,t|default note
+bridge-transaction.inc|b,defaultLabel,id,items,kind,members,name,path,raw,step,t,witnessedLabel|default note
 channel-owned-automation-operation.inc|-|default note
 channel-volume-lane-operation.inc|before,journalPath|default note
 channel_automation_keys_readonly_v8.inc|copy,identifier,match,name,rows|default note
@@ -43,13 +43,14 @@ mapped_parameters.inc|display,label,utf8|default note
 midi-content-operation.inc|-|default note
 midi-family-existing-insert.inc|iid|default note
 midi-family-fields-operation.inc|action,label|default note
+midi-part-delete-operation.inc|body,canonical,label,policy,prefix|default note
 midi_cc_insert.inc|childControllerHits,childControllerOffsets,childPointer,childValueHits,childValueOffsets,childViewSlot,childVtable,childWindow,childWindowOk,controllerViewUID,counts,name,names,observed,path,regions,slotIsCode,slotName,slotRva,spans|default note
 midi_note_batch_request.inc|item,selectors|default note
 midi_note_batch_stage.inc|-|default note
 midi_note_insert.inc|buffer,encoded,name,observed,path|default note
 midi_notes_read.inc|name,part,partPath,text,utf8,wide|default note
 midi_part_resolver.inc|ancestors,candidates,path,selectedPath|default note
-mixconsole-history-operation.inc|track,wire|default note
+mixconsole-history-operation.inc|cid,request,track,wire|cid[34] is the bounded hex encoding of a single plugin UID. request[99] holds a bounded snprintf: 10 digit PID, 16 digit root and fixed labels. No count index.
 mixer-channel-state.inc|afterText,beforeText,code,display,field,journalPath,name,observedText,parameterKey,rendered,scope,text|default note
 mixer-field-cas.inc|display,parameterKey,path|Only the streaming Solo context digest visits all channels. No fixed array is indexed by the channel count.
 mixer_scope_tree.inc|candidates,display,label,skips,utf8|default note
@@ -65,7 +66,7 @@ note-expression-time-qualification-operation.inc|iid,path,prefix,row,selector|de
 note-expression-values-operation.inc|canonical,head,iid,path,primary,row,selector|default note
 p0_channel_automation_points_wire.hpp|canonical,units|channel point writer lifted from 32 to kRequestItems/kWireBytes; rows are std::vector; canonical/units are fixed text buffers bounded by R1/A5
 p0_mixdown_headless_wire.hpp|f,h,id|default note
-part-geometry-batch-operation.inc|canonical,kind,label,ownerClass,prefix,scalar|default note
+part-geometry-batch-operation.inc|canonical,kind,label,ownerClass,prefix,raw,scalar|raw[3] is a single 24-byte geometry read per row, independent of target count
 part-glue-frame.inc|-|default note
 piano-note-trim-operation.inc|prefix,side|default note
 plugin-parameter-values-core.hpp|ascii,b,buf,current,lab,labels,low,lowText,name,probeText,s,s16,shown,t,t0,tests|default note; build 54: lowText/highText/midText, s16, shown, t, t0/t1 are single plug-in display strings (129 UTF-16 units, every loop bounded at 128); ascii is one display string narrowed (130, bounded at 129); build 54.1: current/probeText are one display string (129, copy bounded at 129), low is one narrowed string (130, bounded at 129), tests are the 3 fixed test values; D72 labels stores 3 String128 buffers with a guard unit, both loops have a fixed bound of 3
@@ -77,10 +78,11 @@ position-wire-native.inc|b,b0,buf,path|build 54: b = snprintf scratch (sizeof-bo
 project-native-coordinate-core.hpp|part,prefix|default note
 project-part-repeat.inc|bytes,iid,path,selector|default note
 project-part-selection-write.inc|bytes,iid|D75 identity and profile pins fixed. Payload, per-item paths and selection sets are dynamic.
-project-selection-set-reader.inc|iid|default note
+project-selection-set-reader.inc|expected,iid|expected is a single sizeof bounded pid/root string, independent of the selected count.
 project-selection-set.hpp|bytes|D75 constant 16-byte count role pin. Rows stored in a vector bounded by kRequestItems.
 project-track-tree.inc|block,bytes,name,wire|D101 stream flush before each byte or bounded literal, wire via sizeof, event name unchanged
 selected_list_read.inc|-|default note
+stretch-command-plan.hpp|bytes|default note
 stretch-frame.inc|-|default note
 tempo-owner-context-binding-candidate.hpp|-|default note
 tempo_map.inc|baseNames,baseValid,baseValues,bases,counts,distinct,expected,fields,iid,names,observed,offsets,path,payload,records,routeNames,sections,seen,timeSignatureListPinHexBuffer|default note
@@ -89,7 +91,7 @@ track-selection-operation.inc|prefix,token|D75: current and target rows are dyna
 track-removal-closure.hpp|-|default note
 track_factory_create.inc|name,observed,text,type|default note
 unified-track-create-observer.hpp|-|default note
-unified-track-create-operation.inc|argument,canonical,configJournalPath,expected,head,header,kind,label,labelhex,model,name,paletteHex,parameterRef,role,suffix,token,utf8|D74 journal and batch header sized CRT, expected bounded 6 plus terminator, parameterRef[2] only indices 0 and 1, role sized copy. None scale with batch.
+unified-track-create-operation.inc|argument,canonical,configJournalPath,expected,head,header,identityAvailable,kind,label,labelhex,model,name,observed,paletteHex,parameterRef,role,suffix,token,utf8|observed/identityAvailable[2] have the same two indices as parameterRef. D74 journal and batch header sized CRT, expected bounded 6 plus terminator, parameterRef[2] only indices 0 and 1, role sized copy. None scale with batch.
 # Writers behind the lifted point limits (no ceiling use of their own; listed so their fixed arrays are named and checked):
 automation_exact_point_writer.inc|id,label,ownerLane|R91: detached/detachedViews/canonical are std::vector sized from the request in open() (sizeFor); slot writes guarded by slotOk(); id/label/ownerLane are fixed text buffers (snprintf/sizeof), not indexed by point count
 plugin-point-write-backend.hpp|text|PluginPointBackend: open() uses sizeFor(edits.size()); stage() guarded by slotOk(); build 53: text = one plug-in display string (129 UTF-16 units, read bounded at 128); option names are a std::vector sized from the step count (<= 4096)
@@ -103,3 +105,8 @@ strip_cached_menu_reader.hpp|b,bytes|Routing items and paths are vectors. The in
 p0_audio_event_duplicate_core.hpp|-|D92 duplicate positions are a std::vector; common wire and request ceilings. No fixed arrays indexed by number of positions.
 
 audio-bound-page.hpp|-|Bounded paths and selectors use vectors, spans only index explicit ranges.
+mixer-solo-frame.hpp|name,scope,text|One guarded per-channel name and two bounded readCell strings, never indexed by channel count.
+mixer-routing-provider.inc|canonical,displayAfter,got,journalPath,route,scoped,text|kMixerChannels bounds iteration of host slots only. Per-row display, wire, scoped key and journal use independent bounded sizes, never indexed by channel.
+part-split-frame.inc|-|Only checks depth. Rows and paths in vectors and identity lookups in dynamic maps. Resolver path length checked before comparison.
+p0_audio_event_properties_core.hpp|-|Direct peers use a vector of requests and an identity index. No fixed peer buffers.
+p0_audio_event_volume_model.hpp|-|The read-only volume model uses std::vector<Point> and a checked list length, no fixed arrays.

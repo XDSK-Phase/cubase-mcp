@@ -1,7 +1,7 @@
 [
   {
     "name": "cubase_status",
-    "description": "Check Cubase bridge connection, PID, loaded build ID, capabilities, and whether a project is active. Safe to call even at the Cubase Hub.",
+    "description": "Check Cubase bridge connection, PID, loaded build ID, capabilities, and whether a project is active. Safe at the Hub. During a long open, project_open reports the request, elapsed seconds and available evidence. Never resend an unresolved open.",
     "inputSchema": {
       "properties": {},
       "type": "object",
@@ -130,10 +130,14 @@
   },
   {
     "name": "project_overview",
-    "description": "Get a one-shot studio snapshot: project ID/name/path, tempo map, meter, PPQ, transport (bar:beat + sec), tracks joined with mixer channels & inserts, MIDI parts, audio items, and selection.",
+    "description": "Get a one-shot studio snapshot: project ID/name/path, tempo map, meter, PPQ, transport (bar:beat + sec), tracks joined with mixer channels & inserts, MIDI parts, audio items, and selection. Tracks keep their native family. Other kinds include fx, group, marker and channel (role unavailable). brief=true returns counts, populated or selected tracks with time ranges, markers, transport and selected track/Part/audio IDs without mixer and insert inventory. document.status is path state. modified reports unsaved edits. identity_only reads ID/build only. Null selection means unreadable.",
     "inputSchema": {
       "properties": {
         "identity_only": {
+          "default": false,
+          "type": "boolean"
+        },
+        "brief": {
           "default": false,
           "type": "boolean"
         },
@@ -159,7 +163,7 @@
   },
   {
     "name": "arrangement_read",
-    "description": "List clips with bar.beat.16th.tick, ticks and seconds. Audio events include their own muted flag (null if unknown). Filter by track IDs or names.",
+    "description": "List clips with bar.beat.16th.tick, ticks and seconds. Audio events include their own muted flag (null if unknown). Audio Parts list audio_part_events with child IDs, Part-context timing, gain/mute and editable_properties when verified. Filter by track IDs or names.",
     "inputSchema": {
       "properties": {
         "tracks": {
@@ -192,7 +196,7 @@
   },
   {
     "name": "project_history",
-    "description": "Check native Cubase undo/redo availability, or pass a decimal request_id to inspect the durable journaled outcome of a prior MIDI write without contacting Cubase.",
+    "description": "Project Undo/Redo, unsaved flag and separate mixconsole_history. null = unknown. With request_id, read the recorded result and, if registered, current Undo/Redo position. history_recorded alone leaves item outcomes open.",
     "inputSchema": {
       "properties": {
         "request_id": {
@@ -249,7 +253,7 @@
   },
   {
     "name": "project_switch",
-    "description": "Switch to an already-open project (target_root from cubase_status.open_projects) OR open and activate a .cpr file directly without the activation prompt (open_path).",
+    "description": "Switch to an already-open project (target_root from cubase_status.open_projects) OR open and activate a .cpr file directly without the activation prompt (open_path). Check cubase_status after a timeout instead of opening again.",
     "inputSchema": {
       "properties": {
         "target_root": {
@@ -599,7 +603,7 @@
   },
   {
     "name": "project_select",
-    "description": "Select mixed Project tracks (including Group/FX) or MIDI Parts by ID or unique name. Returns requested and actual selections.",
+    "description": "Select tracks (including Group/FX) or MIDI parts by ID/name. audio_events and audio_parts take track-level IDs from project_overview.audio_items and replace the combined audio selection. [] clears audio, add=True extends. Omit parts to keep MIDI, parts=[] for audio only. Nonempty parts replace clips on combined-selection bridges. Returns actual IDs including grouped selections.",
     "inputSchema": {
       "properties": {
         "tracks": {
@@ -609,6 +613,22 @@
           "type": "array"
         },
         "parts": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "audio_events": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "add": {
+          "default": false,
+          "type": "boolean"
+        },
+        "audio_parts": {
           "items": {
             "type": "string"
           },
@@ -685,7 +705,7 @@
   },
   {
     "name": "track_organize",
-    "description": "set_color(track,palette_index) incl. FX and folders. read_color(track or tracks) reads assigned indices. Move (no target_folder for root), reorder. Automation/folder display and Audio/Group/FX channel_configuration use track, tracks, selection (default) or all. Uses native control or visible lower MixConsole icon.",
+    "description": "set_color(track,palette_index) incl. FX and folders. read_color(track or tracks) reads assigned indices. move_to_folder (omit target_folder for root) and reorder accept track or tracks. Automation/folder display and Audio/Group/FX channel_configuration use track, tracks, selection (default) or all. Uses native control or visible lower MixConsole icon.",
     "inputSchema": {
       "properties": {
         "action": {
@@ -755,7 +775,7 @@
   },
   {
     "name": "part_create",
-    "description": "Create an empty MIDI Part on a MIDI or Instrument track (by ID, unique name, or current selection). Example: name='Chorus Chords', start='5:1', end='9:1'.",
+    "description": "Create an empty MIDI Part on a MIDI or Instrument track (by ID, unique name, or current selection). Overlaps are allowed by default. Pass allow_overlap=false only to require a clear interval.",
     "inputSchema": {
       "properties": {
         "name": {
@@ -793,7 +813,7 @@
   },
   {
     "name": "part_edit",
-    "description": "Edit an existing MIDI Part's timeline geometry: move, resize_left, resize_right, slip, stretch_left, stretch_right, or split (cut at position; optional crossing_note_policy='split'|'keep_left'). Omit part to use selected MIDI part.\nposition is absolute: resize_right = new END (start and notes stay); resize_left = new start; move = new start.",
+    "description": "Edit an existing MIDI Part's timeline geometry: move, resize_left, resize_right, slip, stretch_left, stretch_right, or split (cut at position; optional crossing_note_policy='split'|'keep_left'). Omit part to use selected MIDI part.\nposition is absolute: resize_right = new END (start and notes stay); resize_left = new start; move = new start. slip sets the absolute content origin (negative seconds allowed, e.g. -0.25s).",
     "inputSchema": {
       "properties": {
         "action": {
@@ -809,8 +829,69 @@
           "type": "string"
         },
         "position": {
-          "type": "string",
-          "description": "bar.beat.16th.tick '5.2.3.0' / '12.5s'."
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "properties": {
+                "bar": {
+                  "description": "Bar, from 1.",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "beat": {
+                  "default": 1,
+                  "description": "Beat (the signature's denominator note), from 1.",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "sixteenth": {
+                  "minimum": 1,
+                  "type": "integer",
+                  "description": "16th in the beat, from 1."
+                },
+                "tick": {
+                  "default": 0,
+                  "description": "From the beat (480/quarter); with sixteenth, 0..119.",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "bar"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "project_tick": {
+                  "type": "number",
+                  "description": "Absolute project tick, 480/quarter."
+                }
+              },
+              "required": [
+                "project_tick"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "project_seconds": {
+                  "description": "Seconds from the project start.",
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "project_seconds"
+              ],
+              "type": "object"
+            },
+            {
+              "type": "number"
+            }
+          ]
         },
         "part": {
           "type": "string"
@@ -877,7 +958,7 @@
   },
   {
     "name": "part_duplicate",
-    "description": "Duplicate a MIDI Part (notes, optional CCs) to start ('5:1'; a list or repeat makes many copies), optionally on target_track.",
+    "description": "Copy MIDI notes, optional CCs and supported lane events. Check events_not_copied and events_unverified. Place at start ('5:1', a list or repeat makes many copies), optionally on target_track. Offsets on linear tracks follow project seconds from the visible Part start. Overlap is allowed by default.",
     "inputSchema": {
       "properties": {
         "start": {
@@ -1048,7 +1129,7 @@
   },
   {
     "name": "audio_event_read",
-    "description": "Inspect an Audio event's exact timeline geometry (musical start/end + seconds), source WAV path, sample rate, clip gain/mute properties & linear fades. Pass event ID or unique name.",
+    "description": "Inspect an Audio event's exact timeline geometry (musical start/end + seconds), source WAV path, sample rate, clip gain/mute, properties.volume_curve (read only, verified Audio points use clip sample positions and linear amplitudes, with clip_seconds and gain_db) and fades with verified crossfade peer IDs when available. Pass an event ID or unique name. An audio_part_events child ID reads Part-context timing, properties and available edits.",
     "inputSchema": {
       "properties": {
         "event": {
@@ -1068,7 +1149,7 @@
   },
   {
     "name": "audio_event_edit",
-    "description": "Audio event: move/trim_left: new start, trim_right: new end (lists pair up), set_properties/set_fades (event list ok; gain_db -60..+24, muted; fades s, 0 clears), split (position list ok), crossfade (right_event). duplicate: a copy per position; repeat = a series from each position (else after the event); an event list copies as a group.",
+    "description": "For Audio Part children, use full audio_part_events IDs with set_properties only (gain_db and/or muted) when editable_properties is present. Audio event: move/trim_left: new start, trim_right: new end (lists pair up), set_properties/set_fades (event list ok; gain_db -60..+24, muted; fades s, 0 clears), split (position list cuts in time order, returns piece_ids, stops at first unverified cut), crossfade (right_event). remove_crossfade uses Audio > Remove Fades only for an isolated pair with no outer fades. Select exactly those track-level events first via project_select(audio_events=[left_id,right_id], parts=[]), then event=left_id and right_event=right_id. duplicate: a copy per position; repeat = a series from each position (else after the event); an event list copies as a group. For supported event volume curves, carried reports the original point count preserved by Cubase.",
     "inputSchema": {
       "properties": {
         "event": {
@@ -1093,7 +1174,8 @@
             "set_fades",
             "duplicate",
             "split",
-            "crossfade"
+            "crossfade",
+            "remove_crossfade"
           ],
           "type": "string"
         },
@@ -1253,7 +1335,7 @@
   },
   {
     "name": "midi_read_notes",
-    "description": "Read notes in a MIDI Part (or Key Editor selection). Returns ID, pitch, note_name (C3=60), velocity, channel, position ('bar.beat.16th.tick'), duration_beats, project ticks. Filter by start/end; paginate with offset/limit.",
+    "description": "Read notes in a MIDI Part (or Key Editor selection). Returns ID, pitch, note_name (C3=60), velocity, channel, position ('bar.beat.16th.tick'), duration_beats, project ticks. Filter by start/end; paginate with offset/limit. track and part_at (position inside the Part) disambiguate names.",
     "inputSchema": {
       "properties": {
         "part": {
@@ -1289,6 +1371,21 @@
           "maximum": 500,
           "minimum": 1,
           "type": "integer"
+        },
+        "track": {
+          "type": "string"
+        },
+        "part_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
         }
       },
       "type": "object",
@@ -1301,7 +1398,7 @@
   },
   {
     "name": "midi_add_notes",
-    "description": "Add to a part (ID/name/selected) or track= (find/create part). C3 = sci:C4 = 60. Example {'pitch':'sci:D4','start':'2:1','duration':'1/8'}. Numeric duration and repeat.every count quarters. repeat includes group 1. receipt=ids/summary keeps counts, optional IDs and anomalies.",
+    "description": "Add to a part (ID/name/selected) or track= (find/create part). C3 = sci:C4 = 60. Example {'pitch':'sci:D4','start':'2:1','duration':'1/8'}. Numeric duration and repeat.every count quarters. repeat includes group 1. receipt=ids/summary keeps counts, optional IDs and anomalies. track and part_at (position inside the Part) disambiguate names. release_velocity sets the note-off velocity (0..127).",
     "inputSchema": {
       "properties": {
         "notes": {
@@ -1350,6 +1447,12 @@
               "end": {
                 "type": "string",
                 "description": "Exclusive musical end position (alternative to duration_beats/duration_ticks): bar.beat.16th.tick '5.2.3.0' / '5:1'."
+              },
+              "release_velocity": {
+                "maximum": 127,
+                "minimum": 0,
+                "type": "integer",
+                "description": "Note-off velocity 0..127."
               },
               "velocity": {
                 "maximum": 127,
@@ -1427,6 +1530,18 @@
             "summary"
           ],
           "type": "string"
+        },
+        "part_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
         }
       },
       "required": [
@@ -1446,7 +1561,7 @@
   },
   {
     "name": "midi_compose",
-    "description": "Compose voice-led chords ('Cmaj7','Dm7:2','NC:2' or Roman 'I','vi','ii7','V7'), piano ballad, melody motif, arps, basslines, or GM drums (incl. trap/pop_rock). Pass track + create_track_if_missing=true (+ optional color_index) to create track, color, part and notes in one call.",
+    "description": "For exact notes use part_create + midi_add_notes. Compose voice-led chords ('Cmaj7','Dm7:2','NC:2' or Roman 'I','vi','ii7','V7'), piano ballad, melody motif, arps, basslines, or GM drums (incl. trap/pop_rock). Pass track + create_track_if_missing=true (+ optional color_index) to create track, color, part and notes in one call.",
     "inputSchema": {
       "properties": {
         "chords": {
@@ -1608,7 +1723,7 @@
   },
   {
     "name": "midi_edit_notes",
-    "description": "Edit notes by ID. Pitch (C3 = sci:C4 = 60), velocity, start, duration ('1/8T', '1 bar', '240 ticks' or quarter count), duration_beats/duration_ticks/end or muted.",
+    "description": "Edit notes by ID. Pitch (C3 = sci:C4 = 60), velocity, start, duration ('1/8T', '1 bar', '240 ticks' or quarter count), duration_beats/duration_ticks/end or muted. track and part_at (position inside the Part) disambiguate names. release_velocity sets the note-off velocity (0..127).",
     "inputSchema": {
       "properties": {
         "edits": {
@@ -1629,6 +1744,12 @@
                     "type": "string"
                   }
                 ]
+              },
+              "release_velocity": {
+                "maximum": 127,
+                "minimum": 0,
+                "type": "integer",
+                "description": "Note-off velocity 0..127."
               },
               "velocity": {
                 "maximum": 127,
@@ -1695,6 +1816,21 @@
         },
         "part": {
           "type": "string"
+        },
+        "track": {
+          "type": "string"
+        },
+        "part_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
         }
       },
       "required": [
@@ -1831,7 +1967,7 @@
   },
   {
     "name": "note_expression_read",
-    "description": "Read per-note Note Expression streams/points in a MIDI Part (with musical positions) and/or query VST3 Note Expression types supported by an Instrument channel (set include_catalog=true and channel).",
+    "description": "Read per-note expression streams and points with musical positions. point_count includes containers, value_point_count counts measured values. Query VST3 types with include_catalog=true and channel.",
     "inputSchema": {
       "properties": {
         "part": {
@@ -1977,7 +2113,7 @@
   },
   {
     "name": "midi_delete_events",
-    "description": "Delete existing MIDI events (notes, CC, pitch bend, program, pressure, SysEx) by exact event IDs from midi_read_*. Auto-batched up to 128 events per transaction.",
+    "description": "Delete existing MIDI events (notes, CC, pitch bend, program, pressure, SysEx) by exact event IDs from midi_read_*. Auto-batched up to 128 events per transaction. track and part_at (position inside the Part) disambiguate names. [start,end) accepts musical positions, project_tick or seconds (numeric or 2.5s). Omit IDs to target CC only by controller, channel and/or time range.",
     "inputSchema": {
       "properties": {
         "event_ids": {
@@ -1989,11 +2125,57 @@
         },
         "part": {
           "type": "string"
+        },
+        "track": {
+          "type": "string"
+        },
+        "part_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+        },
+        "start": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+        },
+        "end": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+        },
+        "channel": {
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "controller": {
+          "maximum": 127,
+          "minimum": 0,
+          "type": "integer"
         }
       },
-      "required": [
-        "event_ids"
-      ],
       "type": "object",
       "additionalProperties": false
     },
@@ -2005,7 +2187,7 @@
   },
   {
     "name": "midi_set_event_channels",
-    "description": "Change the stored MIDI channel (1–16) of existing Notes or CC points in an unshared part. Use their IDs and current channels from a MIDI read. Omit part to use the selected part. Returns retain_request_id per native Undo batch. Requires the native event channel capability.",
+    "description": "Change the stored MIDI channel (1–16) of existing Notes or CC points. Shared Copies change together, with affected Part IDs on the mixed MIDI path. Use their IDs and current channels from a MIDI read. Omit part to use the selected part. Returns retain_request_id per native Undo batch. Requires the native event channel capability.",
     "inputSchema": {
       "properties": {
         "edits": {
@@ -2050,35 +2232,6 @@
       "additionalProperties": false
     },
     "outputSchema": {
-      "$defs": {
-        "ChangedMidiEventChannel": {
-          "properties": {
-            "id": {
-              "type": "string"
-            },
-            "kind": {
-              "enum": [
-                "note",
-                "cc"
-              ],
-              "type": "string"
-            },
-            "before_channel": {
-              "type": "integer"
-            },
-            "channel": {
-              "type": "integer"
-            }
-          },
-          "required": [
-            "id",
-            "kind",
-            "before_channel",
-            "channel"
-          ],
-          "type": "object"
-        }
-      },
       "properties": {
         "part_id": {
           "type": "string"
@@ -2134,6 +2287,25 @@
         "pending_batch": {
           "additionalProperties": true,
           "type": "object"
+        },
+        "shared_copy": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "affected_part_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "recording_note": {
+          "type": "string"
+        },
+        "undo_steps": {
+          "type": "integer"
+        },
+        "result_unknown": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -2144,7 +2316,36 @@
         "batches",
         "status"
       ],
-      "type": "object"
+      "type": "object",
+      "$defs": {
+        "ChangedMidiEventChannel": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "note",
+                "cc"
+              ],
+              "type": "string"
+            },
+            "before_channel": {
+              "type": "integer"
+            },
+            "channel": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "before_channel",
+            "channel"
+          ],
+          "type": "object"
+        }
+      }
     },
     "annotations": {
       "destructiveHint": false,
@@ -2154,7 +2355,7 @@
   },
   {
     "name": "midi_read_controls",
-    "description": "Read MIDI Control Change (CC) points with IDs, controller number/name, value, channel, curve shape, musical position, and project_tick.",
+    "description": "Read MIDI Control Change (CC) points with IDs, controller number/name, value, channel, curve shape, musical position, and project_tick. track and part_at (position inside the Part) disambiguate names. [start,end) accepts musical positions, project_tick or seconds (numeric or 2.5s). Use offset, limit, next_offset to page.",
     "inputSchema": {
       "properties": {
         "part": {
@@ -2173,6 +2374,59 @@
             "editor_selection"
           ],
           "type": "string"
+        },
+        "track": {
+          "type": "string"
+        },
+        "part_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+        },
+        "start": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+        },
+        "end": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+        },
+        "channel": {
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "default": 0,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "minimum": 1,
+          "type": "integer"
         }
       },
       "type": "object",
@@ -2185,13 +2439,48 @@
   },
   {
     "name": "midi_add_controls",
-    "description": "Add MIDI Control Change points at musical positions (e.g. {'controller': 1, 'value': 80, 'position': '2:1'}). Omit part to use selected MIDI part. receipt=ids/summary keeps counts, optional IDs and anomalies.",
+    "description": "Add MIDI Control Change points at musical positions (e.g. {'controller': 1, 'value': 80, 'position': '2:1'}). Omit part to use selected MIDI part. receipt=ids/summary keeps counts, optional IDs and anomalies. track and part_at (position inside the Part) disambiguate names. Native curve/curve_shape per point: linear, hold, bezier (default xyw .25,.75,1). repeat.every accepts bars/beats/ticks/seconds. replace={start,end} replaces only incoming lanes and channels in [start,end). New curves use a second verified edit on inserted IDs. track alone targets the existing Part at the first point.",
     "inputSchema": {
       "properties": {
         "controls": {
           "items": {
             "description": "One MIDI Control Change point to insert.",
             "properties": {
+              "curve": {
+                "enum": [
+                  "linear",
+                  "hold",
+                  "bezier"
+                ],
+                "type": "string",
+                "description": "Native linear, hold or bezier. Omit for Cubase's default."
+              },
+              "curve_shape": {
+                "enum": [
+                  "linear",
+                  "hold",
+                  "bezier"
+                ],
+                "type": "string",
+                "description": "Alias for curve."
+              },
+              "bezier_xyw": {
+                "maxItems": 3,
+                "minItems": 3,
+                "prefixItems": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ],
+                "type": "array",
+                "description": "Bezier (x,y,w), default [0.25,0.75,1]."
+              },
               "controller": {
                 "description": "MIDI CC number (e.g. 1=Mod, 11=Expression, 64=Sustain, 74=Cutoff).",
                 "maximum": 127,
@@ -2205,8 +2494,16 @@
                 "type": "integer"
               },
               "position": {
-                "type": "string",
-                "description": "Musical position bar.beat.16th.tick ('3.2.3.0')."
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number",
+                    "minimum": 0
+                  }
+                ],
+                "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
               },
               "channel": {
                 "maximum": 16,
@@ -2242,6 +2539,91 @@
             "summary"
           ],
           "type": "string"
+        },
+        "track": {
+          "type": "string"
+        },
+        "part_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+        },
+        "replace": {
+          "description": "Delete existing events on just the incoming controller/channel pairs in [start,end).",
+          "properties": {
+            "start": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "number",
+                  "minimum": 0
+                }
+              ],
+              "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+            },
+            "end": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "number",
+                  "minimum": 0
+                }
+              ],
+              "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+            }
+          },
+          "required": [
+            "start",
+            "end"
+          ],
+          "type": "object"
+        },
+        "repeat": {
+          "properties": {
+            "every": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "description": "Beats, '1 bar', '240 ticks', '0.5s', '1/16', '1/8T', '1/8D' or '0.1.2.0'."
+            },
+            "count": {
+              "maximum": 4096,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "until": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "number",
+                  "minimum": 0
+                }
+              ],
+              "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+            }
+          },
+          "required": [
+            "every"
+          ],
+          "type": "object"
         }
       },
       "required": [
@@ -2258,27 +2640,13 @@
   },
   {
     "name": "midi_edit_controls",
-    "description": "Edit existing MIDI CC points by ID: change value (0..127), move to a new musical position, and/or change curve shape ('linear', 'hold', 'bezier').",
+    "description": "Edit existing MIDI CC points by ID: change value (0..127), move to a new musical position, and/or change curve shape ('linear', 'hold', 'bezier'). track and part_at (position inside the Part) disambiguate names. [start,end) accepts musical positions, project_tick or seconds (numeric or 2.5s). Without edits, transform CC by controller, channel or time range. An explicit part alone covers all its CC. Apply scale*value+delta (round half up, clamp 0..127) and/or thin=max CC error. Native curve_shape aliases curve.",
     "inputSchema": {
       "properties": {
         "edits": {
           "items": {
             "description": "Edit an existing MIDI CC point's value, position, and/or curve shape.",
             "properties": {
-              "id": {
-                "description": "Existing CC point ID from midi_read_controls.",
-                "type": "string"
-              },
-              "value": {
-                "maximum": 127,
-                "minimum": 0,
-                "type": "integer",
-                "description": "New 7-bit CC value 0..127."
-              },
-              "position": {
-                "type": "string",
-                "description": "New musical position to move this CC point to: bar.beat.16th.tick '5.2.3.0' / '5:1'."
-              },
               "curve": {
                 "enum": [
                   "linear",
@@ -2286,7 +2654,16 @@
                   "bezier"
                 ],
                 "type": "string",
-                "description": "New curve shape: 'linear', 'hold', or 'bezier'."
+                "description": "Native linear, hold or bezier. Omit for Cubase's default."
+              },
+              "curve_shape": {
+                "enum": [
+                  "linear",
+                  "hold",
+                  "bezier"
+                ],
+                "type": "string",
+                "description": "Alias for curve."
               },
               "bezier_xyw": {
                 "maxItems": 3,
@@ -2303,7 +2680,29 @@
                   }
                 ],
                 "type": "array",
-                "description": "Required (x, y, w) when curve='bezier'."
+                "description": "Bezier (x,y,w), default [0.25,0.75,1]."
+              },
+              "id": {
+                "description": "Existing CC point ID from midi_read_controls.",
+                "type": "string"
+              },
+              "value": {
+                "maximum": 127,
+                "minimum": 0,
+                "type": "integer",
+                "description": "New 7-bit CC value 0..127."
+              },
+              "position": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number",
+                    "minimum": 0
+                  }
+                ],
+                "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
               },
               "expected_value": {
                 "maximum": 127,
@@ -2326,11 +2725,66 @@
         },
         "part": {
           "type": "string"
+        },
+        "track": {
+          "type": "string"
+        },
+        "part_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+        },
+        "start": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+        },
+        "end": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+        },
+        "channel": {
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "controller": {
+          "maximum": 127,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scale": {
+          "type": "number"
+        },
+        "delta": {
+          "type": "number"
+        },
+        "thin": {
+          "type": "number"
         }
       },
-      "required": [
-        "edits"
-      ],
       "type": "object",
       "additionalProperties": false
     },
@@ -2342,7 +2796,7 @@
   },
   {
     "name": "midi_read_lanes",
-    "description": "Read non-CC MIDI lanes (pitch_bend, program_change, channel_pressure, poly_pressure, sysex) with decoded values and musical positions.",
+    "description": "Read non-CC MIDI lanes (pitch_bend, program_change, channel_pressure, poly_pressure, sysex) with decoded values and musical positions. track and part_at (position inside the Part) disambiguate names. [start,end) accepts musical positions, project_tick or seconds (numeric or 2.5s). Use offset, limit, next_offset to page.",
     "inputSchema": {
       "properties": {
         "part": {
@@ -2366,6 +2820,59 @@
             "editor_selection"
           ],
           "type": "string"
+        },
+        "track": {
+          "type": "string"
+        },
+        "part_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+        },
+        "start": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+        },
+        "end": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+        },
+        "channel": {
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "default": 0,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "minimum": 1,
+          "type": "integer"
         }
       },
       "type": "object",
@@ -2378,13 +2885,48 @@
   },
   {
     "name": "midi_add_lane_points",
-    "description": "Add Pitch Bend, Program Change, Channel Pressure, or Poly Pressure points at musical positions in an unshared MIDI Part. receipt=ids/summary keeps counts, optional IDs and anomalies.",
+    "description": "Add Pitch Bend, Program Change, Channel Pressure, or Poly Pressure points at musical positions in an unshared MIDI Part. receipt=ids/summary keeps counts, optional IDs and anomalies. track and part_at (position inside the Part) disambiguate names. Native curve/curve_shape per point: linear, hold, bezier (default xyw .25,.75,1). repeat.every accepts bars/beats/ticks/seconds. replace={start,end} replaces only incoming lanes and channels in [start,end). New curves use a second verified edit on inserted IDs. track alone targets the existing Part at the first point.",
     "inputSchema": {
       "properties": {
         "points": {
           "items": {
             "description": "One non-CC MIDI lane point to add (Pitch Bend, Program Change, Pressure).",
             "properties": {
+              "curve": {
+                "enum": [
+                  "linear",
+                  "hold",
+                  "bezier"
+                ],
+                "type": "string",
+                "description": "Native linear, hold or bezier. Omit for Cubase's default."
+              },
+              "curve_shape": {
+                "enum": [
+                  "linear",
+                  "hold",
+                  "bezier"
+                ],
+                "type": "string",
+                "description": "Alias for curve."
+              },
+              "bezier_xyw": {
+                "maxItems": 3,
+                "minItems": 3,
+                "prefixItems": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ],
+                "type": "array",
+                "description": "Bezier (x,y,w), default [0.25,0.75,1]."
+              },
               "kind": {
                 "enum": [
                   "pitch_bend",
@@ -2395,8 +2937,16 @@
                 "type": "string"
               },
               "position": {
-                "type": "string",
-                "description": "Musical position bar.beat.16th.tick ('3.2.3.0')."
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number",
+                    "minimum": 0
+                  }
+                ],
+                "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
               },
               "channel": {
                 "maximum": 16,
@@ -2466,6 +3016,91 @@
             "summary"
           ],
           "type": "string"
+        },
+        "track": {
+          "type": "string"
+        },
+        "part_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+        },
+        "replace": {
+          "description": "Delete existing events on just the incoming controller/channel pairs in [start,end).",
+          "properties": {
+            "start": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "number",
+                  "minimum": 0
+                }
+              ],
+              "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+            },
+            "end": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "number",
+                  "minimum": 0
+                }
+              ],
+              "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+            }
+          },
+          "required": [
+            "start",
+            "end"
+          ],
+          "type": "object"
+        },
+        "repeat": {
+          "properties": {
+            "every": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "description": "Beats, '1 bar', '240 ticks', '0.5s', '1/16', '1/8T', '1/8D' or '0.1.2.0'."
+            },
+            "count": {
+              "maximum": 4096,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "until": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "number",
+                  "minimum": 0
+                }
+              ],
+              "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+            }
+          },
+          "required": [
+            "every"
+          ],
+          "type": "object"
         }
       },
       "required": [
@@ -2485,13 +3120,48 @@
   },
   {
     "name": "midi_edit_lane_points",
-    "description": "Edit existing Pitch Bend, Program Change, Pressure, or SysEx events: update value/sysex_hex, move position, change channel/poly key, or set curve shape.",
+    "description": "Edit existing Pitch Bend, Program Change, Pressure, or SysEx events: update value/sysex_hex, move position, change channel/poly key, or set curve shape. track and part_at (position inside the Part) disambiguate names.",
     "inputSchema": {
       "properties": {
         "edits": {
           "items": {
             "description": "Edit an existing non-CC MIDI lane event (value, position, channel, poly key, or curve).",
             "properties": {
+              "curve": {
+                "enum": [
+                  "linear",
+                  "hold",
+                  "bezier"
+                ],
+                "type": "string",
+                "description": "Native linear, hold or bezier. Omit for Cubase's default."
+              },
+              "curve_shape": {
+                "enum": [
+                  "linear",
+                  "hold",
+                  "bezier"
+                ],
+                "type": "string",
+                "description": "Alias for curve."
+              },
+              "bezier_xyw": {
+                "maxItems": 3,
+                "minItems": 3,
+                "prefixItems": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ],
+                "type": "array",
+                "description": "Bezier (x,y,w), default [0.25,0.75,1]."
+              },
               "id": {
                 "description": "Existing lane event ID from midi_read_lanes.",
                 "type": "string"
@@ -2513,8 +3183,16 @@
                 "description": "For sysex: full hex message starting with f0 and ending with f7."
               },
               "position": {
-                "type": "string",
-                "description": "New musical position: bar.beat.16th.tick '5.2.3.0' / '5:1'."
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number",
+                    "minimum": 0
+                  }
+                ],
+                "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
               },
               "channel": {
                 "maximum": 16,
@@ -2532,32 +3210,6 @@
                     "type": "string"
                   }
                 ]
-              },
-              "curve": {
-                "enum": [
-                  "linear",
-                  "hold",
-                  "bezier"
-                ],
-                "type": "string",
-                "description": "New curve shape ('linear', 'hold', 'bezier') for PB/pressure."
-              },
-              "bezier_xyw": {
-                "maxItems": 3,
-                "minItems": 3,
-                "prefixItems": [
-                  {
-                    "type": "number"
-                  },
-                  {
-                    "type": "number"
-                  },
-                  {
-                    "type": "number"
-                  }
-                ],
-                "type": "array",
-                "description": "Required (x, y, w) when curve='bezier'."
               }
             },
             "required": [
@@ -2570,6 +3222,21 @@
         },
         "part": {
           "type": "string"
+        },
+        "track": {
+          "type": "string"
+        },
+        "part_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
         }
       },
       "required": [
@@ -2887,7 +3554,7 @@
   },
   {
     "name": "mixer_meters_read",
-    "description": "Channel Peak/Clip meters and/or Main LUFS (M/S/I), LRA, True Peak. target_profile = trim diagnosis (spotify -14 LUFS, apple_music -16, club -9, ebu_r128 -23, ...). Now: samples=1..3. Audition: play_from+play_seconds (0.5..600 s). scope='range_loudness'+play_from+play_seconds: exact LUFS + true peak (offline).",
+    "description": "Channel Peak/Clip meters and/or Main LUFS (M/S/I), LRA, True Peak. target_profile = trim diagnosis (spotify -14 LUFS, apple_music -16, club -9, ebu_r128 -23, ...). Channel pages include next_offset. Live samples=1..3. play_from+play_seconds auditions 0.5..600s. A named group/FX without a live meter adds an offline render unless offline_fallback=false. scope='range_loudness' renders directly for LUFS + true peak (0.4..3600s).",
     "inputSchema": {
       "properties": {
         "scope": {
@@ -2959,13 +3626,18 @@
           "exclusiveMinimum": 0,
           "maximum": 3600,
           "type": "number"
+        },
+        "offline_fallback": {
+          "default": true,
+          "type": "boolean"
         }
       },
       "type": "object",
       "additionalProperties": false
     },
     "annotations": {
-      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": false,
       "openWorldHint": false
     }
   },
@@ -2999,7 +3671,7 @@
               },
               "solo_linked_effects": {
                 "default": "mute_and_solo",
-                "description": "Allowed native Solo links.",
+                "description": "Native solo links. Legacy mute is an alias; all affected switches are reported.",
                 "enum": [
                   "mute",
                   "mute_and_solo"
@@ -3214,12 +3886,13 @@
   },
   {
     "name": "plugins_search",
-    "description": "Search installed VST3 effects or instruments in Cubase's local scan cache by name, vendor, or class_id.",
+    "description": "Search Cubase’s local plug-in list by name, vendor or class_id. Default searches instruments and effects on one page. Filter with kind.",
     "inputSchema": {
       "properties": {
         "kind": {
-          "default": "effect",
+          "default": "both",
           "enum": [
+            "both",
             "effect",
             "instrument"
           ],
@@ -3277,7 +3950,7 @@
   },
   {
     "name": "plugin_load",
-    "description": "Load a VST3 effect (insert slot 0..15; omit for the first empty one) or instrument by class_id or unique name, from plugins_search. An occupied slot is replaced. Check MixConsole history before undo. Strip EQ/Comp/Gate: channel_strip_edit.",
+    "description": "Load a VST3 effect (insert slot 0..15; omit for the first empty one) or instrument by class_id or unique name, from plugins_search. An occupied slot is replaced. For silent instrument replacement, keep_previous=true snapshots the VST3 sound and readable instrument automation. restore_previous is a separate edit. Check automation_captured for omissions. Strip EQ/Comp/Gate: channel_strip_edit.",
     "inputSchema": {
       "properties": {
         "kind": {
@@ -3300,6 +3973,10 @@
         },
         "suppress_editor_window": {
           "default": true,
+          "type": "boolean"
+        },
+        "keep_previous": {
+          "default": false,
           "type": "boolean"
         }
       },
@@ -3360,7 +4037,7 @@
   },
   {
     "name": "plugin_slot_control",
-    "description": "Bypass, processor power, presets: Inserts (0–15), qualified Strips (0–5; power needs a stock module) or Instrument (power only; off = silent). Inserts move/reorder (others between shift).",
+    "description": "Bypass, processor power, presets: Inserts (0–15), qualified Strips (0–5; power needs a stock module) or Instrument (power only; off = silent). Inserts move/reorder (others between shift). Pass the returned restore_order object to this tool to reverse that specific move if the rack still matches. Counts refer to MixConsole, not project Undo.",
     "inputSchema": {
       "properties": {
         "action": {
@@ -3373,7 +4050,8 @@
             "apply_preset",
             "move",
             "move_to_empty",
-            "reorder"
+            "reorder",
+            "restore_order"
           ],
           "type": "string"
         },
@@ -3398,6 +4076,18 @@
           "maximum": 15,
           "minimum": 0,
           "type": "integer"
+        },
+        "expected_instances": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "original_instances": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "bypassed": {
           "type": "boolean"
@@ -3580,7 +4270,7 @@
   },
   {
     "name": "sidechain_connect",
-    "description": "Connect a source channel's send (1..8) to an insert plugin's sidechain input and enable both ends. Optionally set send level_db.",
+    "description": "Connect an insert sidechain. Omit send_number for same input or first empty send, 1..8 replaces explicitly. enabled=false turns the receiver off, disable_send=true also switches off the matching send. Routing is retained.",
     "inputSchema": {
       "properties": {
         "plugin_id": {
@@ -3601,12 +4291,18 @@
         },
         "level_db": {
           "type": "number"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "disable_send": {
+          "default": false,
+          "type": "boolean"
         }
       },
       "required": [
-        "plugin_id",
-        "source_channel",
-        "send_number"
+        "plugin_id"
       ],
       "type": "object",
       "additionalProperties": false
@@ -3662,7 +4358,7 @@
   },
   {
     "name": "channel_strip_edit",
-    "description": "Load a built-in Channel Strip module into an EMPTY slot (0..5), batch-edit parameters, OR clear a strip slot (action='clear_module'; occupied slot requires allow_foreground_ui=true).",
+    "description": "Channel Strip (0..5). load_empty_module fills an empty slot. replace_module switches an occupied slot directly by module label or item ID from channel_strip_read(include_options=True), without clearing first. Read the new parameters before editing. set_parameters edits in batches. clear_module removes a module, allow_foreground_ui permits a dialog-capable route.",
     "inputSchema": {
       "properties": {
         "channel": {
@@ -3676,6 +4372,7 @@
         "action": {
           "enum": [
             "load_empty_module",
+            "replace_module",
             "set_parameters",
             "clear_module"
           ],
@@ -3693,7 +4390,7 @@
         },
         "parameters": {
           "items": {
-            "description": "One Channel Strip parameter change.",
+            "description": "Channel strip parameter. Accept normalized or plain aliases as well as value + mode.",
             "properties": {
               "parameter_id": {
                 "description": "Parameter ID from channel_strip_read(include_parameters=true).",
@@ -3878,7 +4575,7 @@
   },
   {
     "name": "instrument_preset_load",
-    "description": "Load a sound_id from media_search or track+preset_path (.vstpreset, .vital, .SerumPreset/.fxp, or Kontakt .nki/.nksn/.nkm) onto track (or a new track if omitted). track+name resolves exact Kontakt sounds (returning ambiguous candidates on duplicates) or searches the plug-in's preset browser. In cubase_batch, keep_browser_open=true reuses the parked browser for the next preset switch on the same track/plug-in. save_snapshot saves the track's full instrument state (.vstpreset). After needs_user, let the user handle dialogs and call finish_load on the same track, even after reconnect.",
+    "description": "Load a sound_id from media_search or track+preset_path (.vstpreset, .vital, .SerumPreset/.fxp, or Kontakt .nki/.nksn/.nkm) onto track (or a new track if omitted). track+name resolves exact Kontakt sounds (returning ambiguous candidates on duplicates) or searches the plug-in's preset browser. In cubase_batch, keep_browser_open=true reuses the parked browser for the next preset switch on the same track/plug-in. save_snapshot saves the track's full instrument state (.vstpreset). restore_snapshot takes track+preset_path from plugin_load.keep_previous and targets the same replacement instance. The .vstpreset remains reusable with load. External files and automation are separate. After needs_user, let the user handle dialogs and call finish_load on the same track, even after reconnect.",
     "inputSchema": {
       "properties": {
         "track": {
@@ -3895,6 +4592,7 @@
           "enum": [
             "load",
             "save_snapshot",
+            "restore_snapshot",
             "finish_load",
             "close_browser"
           ],
@@ -4109,7 +4807,7 @@
   },
   {
     "name": "automation_read",
-    "description": "For sends use channel + send_number (1..8). Reuse point_id, project_seconds and frame/revision. Omit parameter_id to list plugin lanes. detail=true for raw fields.",
+    "description": "For a VCA fader use its mixer channel ID and parameter_key='volume'. Ordinary MIDI track automation has a separate owner, not exposed here. For sends use channel + send_number (1..8). Reuse point_id, project_seconds and frame/revision. Use plugin_id=channel/plugin and parameter_id=exact title or ID. Omit parameter_id for inventory. Inclusive start/end, offset/limit with neighbors and whole-lane revision. detail=true for raw fields.",
     "inputSchema": {
       "properties": {
         "target": {
@@ -4145,10 +4843,50 @@
           "type": "string"
         },
         "parameter_id": {
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ]
         },
         "send_number": {
           "maximum": 8,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "start": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+        },
+        "end": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+        },
+        "offset": {
+          "default": 0,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
           "minimum": 1,
           "type": "integer"
         },
@@ -4167,7 +4905,7 @@
   },
   {
     "name": "automation_edit",
-    "description": "Sends: channel + send_number (1..8). edit_points keeps times/shapes via edits=[{point_id,db|linear_gain|normalized|option}]. Pan (.5 center)/plugins normalized, mute 0/1, volume/sends dB or gain. offset_points scales then adds to values. detail=true for raw fields.",
+    "description": "For VCA volume choose the VCA channel itself. MIDI Part CC7/CC10 are separate events, never channel dB or pan automation. Sends: channel + send_number (1..8). Plugin automation accepts channel/plugin + exact title or ID. receipt=changes returns affected rows, full keeps the lane, ids/summary reduce output. edit_points accepts per-ID values, position/project_tick/project_seconds and curve_shape with bezier_xyw. offset_points shift_seconds or shift_ticks moves a range. add_points replace=true or delete_points with position..end replace/clear an inclusive range. boundary=preserve keeps linear edges, points_only changes IDs without protecting across-edge interpolation. Shapes may add Undo steps. Pan (.5 center)/plugins normalized, mute 0/1, volume/sends dB or gain. offset_points scales then adds delta (dB for volume/sends). Continuous step/hold adds a support point up to 10 ticks before the next existing or new point. step_mode=native keeps the original shape command which can reopen as linear. detail=true for raw fields.",
     "inputSchema": {
       "properties": {
         "target": {
@@ -4214,7 +4952,14 @@
           "type": "string"
         },
         "parameter_id": {
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ]
         },
         "points": {
           "items": {
@@ -4349,6 +5094,55 @@
               },
               "option": {
                 "type": "string"
+              },
+              "position": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                ]
+              },
+              "project_tick": {
+                "type": "number"
+              },
+              "project_seconds": {
+                "type": "number"
+              },
+              "curve_shape": {
+                "enum": [
+                  "linear",
+                  "ramp",
+                  "step",
+                  "hold",
+                  "bezier"
+                ],
+                "type": "string"
+              },
+              "bezier_xyw": {
+                "maxItems": 3,
+                "minItems": 3,
+                "prefixItems": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ],
+                "type": "array"
               }
             },
             "type": "object"
@@ -4431,6 +5225,24 @@
         },
         "expected_revision": {
           "type": "string"
+        },
+        "replace": {
+          "default": false,
+          "type": "boolean"
+        },
+        "boundary": {
+          "default": "preserve",
+          "enum": [
+            "preserve",
+            "points_only"
+          ],
+          "type": "string"
+        },
+        "shift_seconds": {
+          "type": "number"
+        },
+        "shift_ticks": {
+          "type": "number"
         },
         "delta": {
           "type": "number"
@@ -4517,6 +5329,24 @@
           "maximum": 8,
           "minimum": 1,
           "type": "integer"
+        },
+        "receipt": {
+          "default": "changes",
+          "enum": [
+            "changes",
+            "full",
+            "ids",
+            "summary"
+          ],
+          "type": "string"
+        },
+        "step_mode": {
+          "default": "persistent",
+          "enum": [
+            "persistent",
+            "native"
+          ],
+          "type": "string"
         },
         "detail": {
           "default": false,
@@ -4849,7 +5679,7 @@
   },
   {
     "name": "audio_export_render",
-    "description": "Mixdown WAV. channel or channels=[IDs/names], 'selected' (Project tracks) or 'all' for separate stems without Mute/Solo edits. render_type selects processing. start/end (no start = bar 1), seconds, none = locators. Verified, no overwrite. Watch mixdown_status. running -> mixdown_poll(job_id). Resume with remaining_args. expect_sound flags silence. RIP uses the project rate, defaults dry. RIP of a non-Audio track prints its channel to a new Audio track.",
+    "description": "Mixdown WAV. bit_depth accepts 16/24/32 PCM or '32f'/'64f'. channel or channels=[IDs/names], 'selected' (Project tracks) or 'all' for separate stems without Mute/Solo edits. render_type selects processing. start/end (no start = bar 1), seconds, none = locators. Verified, no overwrite. Watch mixdown_status. running -> mixdown_poll(job_id). mixdown_cancel reports status only on the synchronous bridge. To stop a render use Cubase's Cancel button. Optional channel_limit ends a page between stems. Resume with remaining_args. expect_sound flags silence. signal includes tail RMS and short WAV sample peak. For live audio, use audio_listen only when the optional extension is enabled. RIP uses the project rate, defaults dry. RIP of a non-Audio track prints its channel to a new Audio track.",
     "inputSchema": {
       "properties": {
         "action": {
@@ -4876,15 +5706,27 @@
           "type": "integer"
         },
         "bit_depth": {
-          "default": "24",
-          "enum": [
-            "16",
-            "24",
-            "32",
-            "32f",
-            "64f"
+          "anyOf": [
+            {
+              "enum": [
+                "16",
+                "24",
+                "32",
+                "32f",
+                "64f"
+              ],
+              "type": "string"
+            },
+            {
+              "enum": [
+                16,
+                24,
+                32
+              ],
+              "type": "integer"
+            }
           ],
-          "type": "string"
+          "default": "24"
         },
         "channel": {
           "type": "string"
@@ -4901,6 +5743,10 @@
               "type": "string"
             }
           ]
+        },
+        "channel_limit": {
+          "minimum": 1,
+          "type": "integer"
         },
         "start": {
           "type": "string",
@@ -4977,7 +5823,7 @@
   },
   {
     "name": "undo_edit",
-    "description": "Undo an owned edit by request_id (midi_batch: retain_request_id; track_creation/track_removal: tracks_create/tracks_delete request_id), or dispatch Cubase Edit|Undo/Redo (project_undo/project_redo).",
+    "description": "midi_batch takes the edit or retain ID at the native top (entire group if folded). track_creation/removal take creation/deletion IDs. project_undo/redo and mixer_undo/redo step the named history regardless of owner. mixer_undo with a guarded replacement/removal ID requires that exact slot and step.",
     "inputSchema": {
       "properties": {
         "scope": {
@@ -4986,7 +5832,9 @@
             "track_creation",
             "track_removal",
             "project_undo",
-            "project_redo"
+            "project_redo",
+            "mixer_undo",
+            "mixer_redo"
           ],
           "type": "string"
         },

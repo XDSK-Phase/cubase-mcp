@@ -211,7 +211,7 @@ static void run(FILE* reply, uint64_t requestId, const char* argument) try {
     backend.currentCount = insert.count;
     const auto result = runExistingPartInsertPreparedCore(backend, insert);
     if (result.receipt) epiReceipt.smfRequest = requestId;
-    const bool verified = result.effect && result.owned && result.readback && !result.restored;
+    const bool verified = result.effect && (result.owned || result.take) && result.readback && !result.restored;
     fprintf(reply, "\"ok\":%s,\"mutation_request_id\":%llu,\"receipt_id\":%llu,"
         "\"submitted\":%s,\"effect_verified\":%s,\"independent_fresh_readback\":%s,"
         "\"history_ownership\":%s,\"restored_by_owned_undo\":%s,\"source_track\":%u,\"source_ppqn\":%u,"
@@ -226,6 +226,7 @@ static void run(FILE* reply, uint64_t requestId, const char* argument) try {
     }
     fputs("]},\"error\":", reply);
     jsonString(reply, result.error);
+    if (result.take) bridge_edit::takeReplyFields(reply, verified, result.takeUnchanged, false, result.receipt != 0);
     fputc('}', reply);
 } catch (const std::bad_alloc&) {
     controlError(reply, "midi_import_allocation_failed");

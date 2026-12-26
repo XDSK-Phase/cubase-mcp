@@ -24,6 +24,17 @@ inline bool editAdvisory(const Record&r,const Context&c,unsigned exactMatches,Ed
         r.epoch==c.epoch&&r.owner==c.canonicalOwner&&r.channelHeld&&
         r.verifiedAndCommitted&&(r.kind==Kind::Instrument||r.instanceHeld);
 }
+// A scoped SetFx load has its own one-element retention path. Only a
+// committed load on this exact project can coexist with project history.
+// It remains held, including for slot operations and project activation.
+inline bool settledPeerForHistory(const Context& current, const Context& saved,
+                                  uint64_t heldId, uint64_t id, unsigned matches,
+                                  bool committed, bool sameProcess) {
+    return sameProcess && committed && matches == 1 && heldId && id == heldId &&
+           current.epoch && current.epoch == saved.epoch &&
+           current.root && current.root == saved.root &&
+           current.canonicalOwner && current.canonicalOwner == saved.canonicalOwner;
+}
 inline bool ordinaryEditAdvisory(const Record&r,const Context&c,unsigned exactMatches){
  return editAdvisory(r,c,exactMatches,EditDomain::OrdinaryContent);
 }

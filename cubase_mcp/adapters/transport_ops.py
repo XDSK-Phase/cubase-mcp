@@ -10,7 +10,9 @@ from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 from urllib.parse import quote
 
 from ..core import transaction as txn
+from ..core.history_entries import describe_top, token
 from ..core.mailbox import BridgeError, MailboxSession
+from ..core.prewrite_refusals import PreWriteRefusal, is_prewrite_refusal
 from ..core.transport import TransportResult, _read as read_native_transport, transport as core_transport
 
 if TYPE_CHECKING:
@@ -68,6 +70,7 @@ class ExtendedTransportResult(TypedDict):
     tick: NotRequired[int | float | None]
     bpm: NotRequired[float | None]
     marker_slot: NotRequired[int]
+    target_seconds: NotRequired[float]
     position_before_seconds: NotRequired[float]
     position_before_request_id: NotRequired[str]
     position_readback_request_id: NotRequired[str]
@@ -82,21 +85,31 @@ class ExtendedTransportResult(TypedDict):
     metronome_before: NotRequired[bool]
     metronome_before_request_id: NotRequired[str]
     metronome_readback_request_id: NotRequired[str]
+    flag_observation: NotRequired[dict]
 
 
 class ProjectHistoryState(TypedDict):
     undo_available: bool
     redo_available: bool
     inhibited_or_active_group: bool
+    undo_top: NotRequired[dict]
+    redo_top: NotRequired[dict]
+    step_label: NotRequired[str | None]
+    step_was_ours: NotRequired[bool | None]
 
 
 class ProjectUndoRedoResult(TypedDict):
     action: Literal["undo", "redo"]
-    status: Literal["applied", "queued", "refused"]
+    status: Literal["applied", "queued", "refused", "unconfirmed"]
     before: ProjectHistoryState
     after: ProjectHistoryState
     request_id: NotRequired[str]
     error: NotRequired[str]
+    step_label: NotRequired[str | None]
+    step_was_ours: NotRequired[bool | None]
+    step_entry: NotRequired[str | None]
+    note: NotRequired[str]
+    automatic_retry_allowed: NotRequired[bool]
 
 
 def supports_marker_tracks_crud(project: Project) -> bool:
@@ -119,6 +132,66 @@ def _dispatch_command(
     return reply
 
 
+# Both public 1.3 releases read roll times into the punch fields. Match
+# exact build IDs only. New frames identify the actual reader themselves.
+_LEGACY_ROLL_READERS = ("186d9d44222d88f8", "580fc50bdfcf5aca")
+_PUNCH_NATIVE = "native_punch_in_out"
+_PUNCH_REFUSALS = {
+    "unlinked_punch_points_cannot_be_preserved":
+        "The bridge could not ensure independent Punch points would stay put. No locator edit was sent.",
+    "linked_punch_seconds_outside_native_bounds":
+        "The linked Punch points cannot take the requested locator times. No locator edit was sent.",
+}
+
+
+def _position_snapshot(row, project):
+    if not isinstance(row, dict):
+        return row
+    out = dict(row)
+    build = getattr(project, "build_id", None)
+    if build in _LEGACY_ROLL_READERS:
+        out.update(punch_reader="legacy_pre_post_roll",
+                   punch_warning="This older bridge reports pre/post-roll in the Punch fields. Check Punch in Cubase.")
+    elif "punch_reader" not in out and ("punch_in_seconds" in out or "punch_out_seconds" in out):
+        out["punch_warning"] = "Unidentified reader. Some older bridges report pre/post-roll here. Check Punch in Cubase."
+    return out
+
+
+def _locator_receipt(result):
+    """Compare only the native observations of this command. Never change links, Punch or rolls."""
+    before, after = result.get("before"), result.get("after")
+    result["punch_points"] = "unverified"
+    code = result.get("error")
+    if result.get("status") == "refused" and isinstance(code, str) and code in _PUNCH_REFUSALS:
+        result.update(punch_points="not_submitted", outcome="not_submitted", automatic_retry_allowed=False,
+                      hint=_PUNCH_REFUSALS[code] + " Check transport_read().locators_and_punch.")
+        return result
+    if not all(isinstance(s, dict) and s.get("punch_reader") == _PUNCH_NATIVE
+               and type(s.get("punch_linked_to_cycle")) is bool
+               and all(type(s.get(k)) in (int, float) and isfinite(s[k]) for k in (
+                   "punch_in_seconds", "punch_out_seconds", "left_seconds", "right_seconds"))
+               for s in (before, after)):
+        return result
+    linked = before["punch_linked_to_cycle"]
+    old = before["punch_in_seconds"], before["punch_out_seconds"]
+    observed = after["punch_in_seconds"], after["punch_out_seconds"]
+    follows = observed == (after["left_seconds"], after["right_seconds"])
+    if linked != after["punch_linked_to_cycle"]:
+        state = "link_changed"
+    elif observed == old and (not linked or follows or result["status"] == "unchanged"):
+        state = "unchanged"
+    elif linked and follows:
+        state = "followed_locators"
+    else:
+        state = "unexpected_change"
+    if state in ("link_changed", "unexpected_change"):
+        result.update(status="unconfirmed", effect_verified=False, automatic_retry_allowed=False,
+                      error=result.get("error") or "locator_punch_readback_conflict",
+                      hint="Punch or its link differs from the expected state. Check the actual points in before and after.")
+    result["punch_points"] = state
+    return result
+
+
 def read_native_transport_positions(session: MailboxSession, project: Project, *,
                                      frame: dict | None = None) -> dict[str, Any] | None:
     """Read scoped positions and any available transport flags."""
@@ -131,7 +204,7 @@ def read_native_transport_positions(session: MailboxSession, project: Project, *
             pass  # Missing or mismatched optional batch data: use the scoped standalone reader.
         else:
             if "metronome_enabled" not in after or type(after["metronome_enabled"]) is bool:
-                return dict(after)
+                return _position_snapshot(after, project)
     reply = session.call(f"{_INSPECT_TRANSPORT_POSITIONS}:{project.wire}")
     if reply.get("ok") is not True or not isinstance(reply.get("after"), dict):
         return None
@@ -141,7 +214,7 @@ def read_native_transport_positions(session: MailboxSession, project: Project, *
             _qualify_transport_snapshot(reply, project, require_flag="metronome_enabled")
         except BridgeError:
             after.pop("metronome_enabled")
-    return after
+    return _position_snapshot(after, project)
 
 
 def _qualify_transport_snapshot(
@@ -161,6 +234,10 @@ def _qualify_transport_snapshot(
             or not isfinite(after["position_seconds"])):
         raise BridgeError(reply.get("error") or "Cubase could not verify transport state on the intended project.",
                           request_id=request_id)
+    if reply.get("transport_tick_ms") is not None:
+        from ..core import cooperation
+        if turn := cooperation.current():
+            turn.remember_running(project, reply)
     return after, str(request_id)
 
 
@@ -218,8 +295,8 @@ def _toggle_scoped_transport_flag(
             "playing": after["playing"], "recording": after["recording"], "position_seconds": after["position_seconds"],
             f"{flag}_readback_request_id": after_id,
         })
-        if after["recording"]:
-            break
+        result["flag_observation"] = {"flag": field, "value": after[field], "changed": after[field] is not enabled,
+                                      "request_id": after_id}
         if after[field] is not enabled:
             result.update({"status": "applied", field: after[field]})
             result.pop("note")
@@ -227,6 +304,10 @@ def _toggle_scoped_transport_flag(
         if attempt == 5 or monotonic() >= deadline:
             break
         sleep(0.06)
+    if "flag_observation" in result:
+        result.update(automatic_retry_allowed=False,
+                      note=f"Cubase queued {command}. Last observation on the original project: {field}={enabled}. "
+                           "The command may still be pending. Read current state before another toggle.")
     return result
 
 
@@ -359,6 +440,13 @@ def set_transport_seconds(
 
     try:
         reply = session.call(command, writes=True, checkpoint=checkpoint)
+    except PreWriteRefusal as error:
+        if (action != "set_locators" or error.code not in _PUNCH_REFUSALS
+                or error.reply.get("ok") is not False or error.reply.get("error") != error.code
+                or error.reply.get("submitted") is not False or error.reply.get("result_unknown")
+                or error.reply.get("host_fault")):
+            raise
+        reply = dict(error.reply, id=error.request_id)
     except BridgeError as error:
         if turn is not None and error.outcome == "not_submitted":
             if _GUARD_UNKNOWN in str(error):
@@ -385,19 +473,56 @@ def set_transport_seconds(
             return {**turn.hand_back("transport_control", reason), "action": action, "project_id": project.id,
                     "guard_request_id": str(reply.get("id")), "before": reply.get("before")}
     verified = reply.get("ok") is True and reply.get("effect_verified") is True
+    if verified and reply.get("transport_tick_ms") is not None:
+        if active_turn := cooperation.current():
+            active_turn.remember_running(project, reply)
     submitted = reply.get("submitted") is True
     status = ("applied" if submitted else "unchanged") if verified else ("unconfirmed" if submitted else "refused")
-    return {
+    result = {
         "action": action,
         "project_id": project.id,
-        "request_id": str(reply["id"]),
+        "request_id": str(reply["id"]) if reply.get("id") is not None else None,
         "status": status,
         "effect_verified": verified,
         **({"result_unknown":True,"automatic_retry_allowed":False} if submitted and not verified else {}),
-        "before": reply.get("before"),
-        "after": reply.get("after"),
+        "before": _position_snapshot(reply.get("before"), project),
+        "after": _position_snapshot(reply.get("after"), project),
         "error": reply.get("error"),
     }
+    return _locator_receipt(result) if action == "set_locators" else result
+
+
+def restore_view_locators(session, project, change, checkpoint=None):
+    """Restore the temporary zoom range only while our own locator snapshot is still current."""
+    from ..core import batch_scope
+    def leave(reason):
+        return dict(status="not_submitted", error=reason, automatic_retry_allowed=False)
+    if change.get("project_id") != project.id:
+        return leave("project_changed_during_zoom")
+    prior, sent = change.get("before"), change.get("after")
+    if not isinstance(prior, dict) or not isinstance(sent, dict):
+        return leave("zoom_locator_readback_unavailable")
+    left, right = prior.get("left_seconds"), prior.get("right_seconds")
+    if not all(type(v) in (int, float) and isfinite(v) for v in (left, right)) or left > right:
+        return leave("prior_locator_range_unavailable")
+    if not project.supports(_INSPECT_TRANSPORT_POSITIONS):
+        return leave("locator_readback_unavailable")
+    with batch_scope.fresh_reads():
+        frame = session.call(f"{_INSPECT_TRANSPORT_POSITIONS}:{project.wire}", defer=False)
+        now, _ = _qualify_transport_snapshot(frame, project)
+    keys = ("left_seconds", "right_seconds", "punch_in_seconds", "punch_out_seconds",
+            "punch_linked_to_cycle", "playing", "recording", "cycle_enabled")
+    if (now["recording"] or not now["playing"] and now["position_seconds"] != sent.get("position_seconds")
+            or any(sent.get(key) is None or now.get(key) != sent[key] for key in keys)):
+        return leave("locator_or_transport_changed_during_zoom")
+    result = set_transport_seconds(session, project, "set_locators", left_seconds=left, right_seconds=right,
+                                   checkpoint=checkpoint)
+    after = result.get("after")
+    if result.get("status") in ("applied", "unchanged") and (not isinstance(after, dict)
+            or after.get("left_seconds") != left or after.get("right_seconds") != right):
+        result.update(status="unconfirmed", error="restore_locator_readback_mismatch",
+                      effect_verified=False, automatic_retry_allowed=False)
+    return result
 
 
 def _inspect_expected_stop(session, project, expected, target, checkpoint=None):
@@ -421,46 +546,11 @@ def _inspect_expected_stop(session, project, expected, target, checkpoint=None):
     return frame, state, reason
 
 
-class StopObservationChanged(BridgeError):
-    """The read-only post-Stop check did not authorize the next edit."""
-
-
-def observe_after_stop(session, project, turn):
-    """Only the first neutral write after *our* scoped Stop without a newer read.
-    The play predicate here selects a cheap status read while stopped, never Play.
-    """
-    sample = turn.stopped_sample
-    if turn.takeover or (sample is not None and sample[0] != project.id):
-        turn.takeover = turn.takeover or "active_project_changed"
-        turn.refresh = True
-        raise StopObservationChanged("Control changed after Stop. This edit was not submitted.")
-    if sample is None:
-        turn.probe_stop = False
-        return
-    before_id = max(turn.state_id, sample[2])
-    try:
-        frame, _, reason = _inspect_expected_stop(session, project, sample[1], "play")
-        if frame["id"] <= before_id:
-            raise BridgeError("The playback observation predates Stop.", request_id=frame["id"])
-    except BridgeError as exc:
-        turn.takeover = turn.takeover or "stop_observation_unavailable"
-        turn.probe_stop = turn.refresh = True
-        if exc.outcome != "not_submitted" or exc.pending_batch:
-            raise
-        raise StopObservationChanged(str(exc),request_id=exc.request_id) from exc
-    turn.stopped_sample = None
-    if reason or turn.takeover:
-        turn.takeover = turn.takeover or reason
-        # A convenience resolver may catch the error. Keep blocking this tool.
-        turn.probe_stop = turn.refresh = True
-        raise StopObservationChanged("Control changed after Stop. This edit was not submitted.",request_id=frame["id"])
-    turn.probe_stop = False
-
-
 def scoped_playback(
     session: MailboxSession, project: Project, action: Literal["play", "stop"],
     checkpoint: Callable[[], None] | None = None, *,
     pause_for_move: bool = False, resume_at: float | None = None,
+    meter_anchor: tuple[int, float, bool, float, float] | None = None,
 ) -> tuple[ExtendedTransportResult, dict | None]:
     """The native UI handler owns the final predicate and dispatch. Never send a second command."""
     from ..core import batch_scope
@@ -492,7 +582,22 @@ def scoped_playback(
         turn.stopped_sample = (project.id, state["position_seconds"], frame["id"])
         return dict(action="stop",status="unchanged",recording=False,playing=False,
                     position_seconds=state["position_seconds"]), frame.get("time_grid")
-    if pause_for_move or protected_stop:
+    # A batch may have no transport read between a long edit and Stop.
+    # Use the native sample from its last Play or observation, in the same
+    # command as Stop. A direct user-requested Stop remains unconditional.
+    rolling = turn.running_sample if protected_stop and not pause_for_move and meter_anchor is None else None
+    if rolling is not None:
+        if rolling[0] != project.id:
+            turn.changed_project()
+            return {**turn.hand_back("transport_control", turn.takeover), "action": action, "project_id": project.id}, None
+        meter_anchor = rolling[2]
+    if meter_anchor is not None:
+        tick, at, cycle, left, right = meter_anchor
+        if (action != "stop" or type(tick) is not int or tick <= 0 or type(cycle) is not bool
+                or not all(isfinite(x) for x in (at, left, right))):
+            raise BridgeError("Invalid audition transport observation. No command sent.")
+        selector = f"stop_after_sample={tick},{at:.17g},{int(cycle)},{left:.17g},{right:.17g}"
+    elif pause_for_move or protected_stop:
         selector = "stop_for_move"
     elif resume_at is not None:
         selector = f"play_after_move={resume_at:.17g}"
@@ -511,10 +616,29 @@ def scoped_playback(
                             checkpoint=checkpoint)
 
     # Never downgrade an unsupported guarded command to an unguarded write.
-    conditional = selector == "stop_for_move" or selector.startswith("play_after_move=")
+    conditional = selector == "stop_for_move" or selector.startswith(("play_after_move=", "stop_after_sample="))
+    handoff = (turn is not None and conditional and not pause_for_move and resume_at is None
+               and (rolling is not None or meter_anchor is None))
+
+    def rejected(frame):
+        return (handoff and frame.get("error") == "transport_precondition_changed"
+                and is_prewrite_refusal("set_transport_playback", frame))
+
+    def returned(rid):
+        return {**turn.hand_back("transport_control", "transport_precondition_changed"),
+                "action": action, "project_id": project.id,
+                **({"guard_request_id": str(rolling[1])} if rolling else {}),
+                **({"request_id": str(rid)} if rid is not None else {})}, None
+
     try:
         first = send(selector)
+    except PreWriteRefusal as error:
+        if rejected(error.reply):
+            return returned(error.request_id)
+        raise
     except BridgeError as error:
+        if rolling and error.outcome == "not_submitted" and "transport_precondition_changed" in str(error):
+            return returned(error.request_id)
         if turn is not None and conditional and error.outcome == "not_submitted":
             for reason in (_GUARD_UNKNOWN, "transport_precondition_changed", "transport_active_project_unavailable_or_changed"):
                 if reason in str(error):
@@ -522,6 +646,15 @@ def scoped_playback(
                     turn.refresh = True
                     break
         raise
+    if (turn is not None and first.get("error") == "transport_active_project_unavailable_or_changed"
+            and is_prewrite_refusal("set_transport_playback", first)):
+        # The dispatch did not find the document. Drop the old time anchor
+        # without retrying against whichever project is now current.
+        turn.changed_project()
+        return {**turn.hand_back("transport_control", turn.takeover), "action": action, "project_id": project.id,
+                **({"request_id": str(first["id"])} if first.get("id") is not None else {})}, None
+    if rejected(first):
+        return returned(first.get("id"))
     if (turn is not None and conditional
             and first.get("submitted") is False and first.get("error")==_GUARD_UNKNOWN):
         turn.takeover = turn.takeover or "native_guard_unsupported"
@@ -533,7 +666,10 @@ def scoped_playback(
                 "transport_precondition_changed","transport_active_project_unavailable_or_changed"):
             turn.takeover = turn.takeover or first["error"]
             turn.refresh = True
-        refused = (sent is not True and first.get("accepted") is not True and
+        refused = (not first.get("result_unknown") and first.get("outcome") != "unknown"
+                   and not first.get("receipt_pending") and not first.get("receipt_id")
+                   and not first.get("submit_count") and not first.get("effect_verified")
+                   and sent is not True and first.get("accepted") is not True and
                    (sent is False or (first.get("write_attempted") is False
                     and (first.get("executed") is False or (first.get("mutation_submitted") is False
                          and first.get("refusal_stage") == "not_submitted")))))
@@ -632,6 +768,11 @@ def playback_move_fallback(
     # sent once this batch has returned control. Sent ones are reported as sent.
     if original.get("deferred_by_user_activity") is True or handed_back():
         return original
+    # A Punch-preservation or bounds refusal has nothing to do with playback.
+    # Stopping cannot remedy it and could strand the user's transport stopped.
+    if action == "set_locators" and (original.get("automatic_retry_allowed") is False
+                                     or original.get("error") in _PUNCH_REFUSALS):
+        return original
     before = original.get("before")
     if isinstance(before, dict) and (before.get("playing") is not True or before.get("recording") is not False):
         return original
@@ -697,6 +838,66 @@ def playback_move_fallback(
     return moved
 
 
+def _located(action, project, snapshot, rid, target):
+    if (not snapshot["playing"] and not snapshot["recording"]
+            and abs(snapshot["position_seconds"] - target) <= _MARKER_SETTLE_TOLERANCE):
+        return {"action": action, "project_id": project.id, "status": "unchanged",
+                "position_before_request_id": rid, "position_readback_request_id": rid,
+                "position_seconds": snapshot["position_seconds"], "target_seconds": target,
+                "playing": False, "recording": False}
+    return None
+
+
+def _locator_command(session, project, action, cat, cmd, checkpoint):
+    before, rid = _read_scoped_transport_snapshot(session, project)
+    key = "left_seconds" if action == "to_left_locator" else "right_seconds"
+    target = before.get(key)
+    if type(target) not in (float, int) or not isfinite(target):
+        return None
+    if (unchanged := _located(action, project, before, rid, target)) is not None:
+        return unchanged
+    # The stock command follows the actual locator, even if edited between
+    # observation and dispatch. Don't equate normal playback motion with a jump.
+    start = monotonic()
+    reply = _dispatch_command(session, cat, cmd, checkpoint)
+    out = {"action": action, "project_id": project.id, "request_id": str(reply["id"]),
+           "position_before_seconds": before["position_seconds"], "position_before_request_id": rid,
+           "target_seconds": target, "status": "queued"}
+    try:
+        from ..core import batch_scope
+        for _ in range(12):
+            with batch_scope.fresh_reads():
+                after, aid = _read_scoped_transport_snapshot(session, project)
+            out.update(position_readback_request_id=aid, **{k:after[k] for k in ("position_seconds","playing","recording")})
+            if abs(after.get(key, target) - target) > _MARKER_SETTLE_TOLERANCE:
+                out.update(status="unconfirmed", note="The locator moved during dispatch. Check the cursor before another jump.")
+                break
+            dt = monotonic()-start
+            pos = after["position_seconds"]
+            if after["playing"] or before["playing"]:
+                # Readback may be slightly past the target. Only certify a
+                # discontinuity; an already approaching playhead is ambiguous.
+                if (after["playing"] and before["playing"] and
+                    target - 0.025 <= pos <= target + dt + 0.025 and
+                    (pos < before["position_seconds"] - 0.025 or
+                     pos > before["position_seconds"] + dt + 0.025)):
+                    out["status"] = "applied"
+                    break
+                if not after["playing"] or not before["playing"] or dt >= .18:
+                    break
+            elif abs(pos-target) <= _MARKER_SETTLE_TOLERANCE:
+                out["status"] = "applied"
+                break
+            if dt >= .6:
+                break
+            sleep(.04)
+    except BridgeError as exc:
+        out.update(status="unconfirmed", note=str(exc))
+    if out["status"] != "applied":
+        out.update(automatic_retry_allowed=False)
+    return out
+
+
 def extended_transport(
     session: MailboxSession,
     action: ExtendedTransportAction,
@@ -736,6 +937,32 @@ def extended_transport(
             baseline = _read_scoped_transport_snapshot(session, project)
         else:
             baseline = None
+        # If this is an unambiguous, stopped transport, the native position
+        # operation includes the project and stopped-cursor guards. The active
+        # marker track / playing semantics otherwise belong to Cubase's command.
+        if baseline is not None and project is not None and not (baseline[0]["playing"] or baseline[0]["recording"]):
+            try:
+                target = _marker_slot_position(session, project, marker_slot)
+            except BridgeError:
+                target = None
+            if target is not None and target >= 0:
+                before, rid = baseline
+                unchanged = _located(action, project, before, rid, target)
+                if unchanged is not None:
+                    return dict(unchanged, marker_slot=marker_slot)
+                if project.supports("set_transport_playback"):
+                    from ..core import cooperation
+                    # In a cooperative batch use the turn's own anchor. It may
+                    # predate this read and must not be silently reset.
+                    turn = cooperation.current()
+                    moved = set_transport_seconds(session, project, "set_position", seconds=target,
+                                                  checkpoint=checkpoint,
+                                                  stopped_at=before["position_seconds"] if turn is None else None)
+                    observed = moved.get("after") or {}
+                    return {**moved, "action": action, "marker_slot": marker_slot,
+                            "position_before_seconds": before["position_seconds"],
+                            "position_before_request_id": rid, "target_seconds": target,
+                            **{key: observed[key] for key in ("playing", "recording", "position_seconds") if key in observed}}
         reply = session.call(f"marker_locate:slot={marker_slot}", writes=True, checkpoint=checkpoint)
         if reply.get("ok") is not True:
             raise BridgeError(reply.get("error") or f"Could not locate marker slot {marker_slot}.", request_id=reply.get("id"))
@@ -764,6 +991,12 @@ def extended_transport(
         raise ValueError(f"Unsupported transport action: {action!r}.")
 
     cat, cmd, expects_move = _DISPATCH_TRANSPORT[action]
+    if action in ("to_left_locator", "to_right_locator") and project is not None and project.supports(_INSPECT_TRANSPORT_POSITIONS):
+        if expected_root is not None and project.root != expected_root:
+            raise BridgeError("The locator transport scope differs from the intended project.")
+        observed = _locator_command(session, project, action, cat, cmd, checkpoint)
+        if observed is not None:
+            return observed
     before = read_native_transport(session)
     reply = _dispatch_command(session, cat, cmd, checkpoint)
     after = before
@@ -974,6 +1207,17 @@ def mutate_marker(
 
     # NOTE: p0_marker_edit emits mutation_request_id as integer %llu!
     mut_id = reply.get("mutation_request_id")
+    if txn.take_reply(reply):
+        out_ref = reply.get("event_ref")
+        matches = (str(mut_id) == str(req_id) and req_id is not None
+                   and reply.get("undo_available") is False and reply.get("independent_readback") is True
+                   and isinstance(out_ref, str) and _HANDLE.fullmatch(out_ref) is not None
+                   and (action == "create" or out_ref == event_ref))
+        if txn.settle_take(reply, result, matches=matches, defer_success=True) == "applied":
+            result.update(status="applied", outcome="applied", undo_steps=0,
+                          recording_note="Cubase read back this marker edit during the take. No separate undo entry.",
+                          event_ref=out_ref, marker_id=reply.get("marker_id"), id=f"{project.id}.{out_ref}")
+        return result
     if (
         reply.get("ok") is not True
         or reply.get("submitted") is not True
@@ -1010,8 +1254,15 @@ def mutate_marker(
     return result
 
 
-def read_project_history(session: MailboxSession) -> ProjectHistoryState:
+def read_project_history(session: MailboxSession, *, details=False) -> ProjectHistoryState:
     """Read unfiltered project undo/redo presence."""
+    if details and (tops := _history_tops(session)) is not None:
+        undo, redo = describe_top(session, tops, "undo"), describe_top(session, tops, "redo")
+        return ProjectHistoryState(
+            undo_available=bool(undo["entry"]), redo_available=bool(redo["entry"]),
+            inhibited_or_active_group=bool(tops.get("inhibited_or_active_group")), undo_top=undo, redo_top=redo,
+            step_label=undo.get("step_label"), step_was_ours=undo.get("is_ours"),
+        )
     reply = session.call("inspect_project_history")
     if reply.get("ok") is not True:
         raise BridgeError(reply.get("error") or "Cubase could not read project history.", request_id=reply.get("id"))
@@ -1022,7 +1273,7 @@ def read_project_history(session: MailboxSession) -> ProjectHistoryState:
     )
 
 
-def _history_tops(session: MailboxSession) -> tuple | None:
+def _history_tops(session: MailboxSession) -> dict | None:
     """Undo/redo top tokens (inspect_project_history_tops), or None when the bridge cannot read them."""
     if "inspect_project_history_tops" not in set(getattr(session, "capabilities", None) or ()):
         return None
@@ -1032,17 +1283,21 @@ def _history_tops(session: MailboxSession) -> tuple | None:
         return None
     if reply.get("ok") is not True:
         return None
-    return reply.get("undo_entry"), reply.get("redo_entry")
+    return reply
 
 
 def dispatch_project_undo_redo(
     session: MailboxSession,
     action: Literal["undo", "redo"],
     checkpoint: Callable[[], None] | None = None,
+    *, project=None, expected_entry=None, owner=None,
 ) -> ProjectUndoRedoResult:
     """Trigger Cubase's native Edit|Undo or Edit|Redo command explicitly."""
     if action not in ("undo", "redo"):
         raise ValueError("action must be 'undo' or 'redo'.")
+    if project is not None and project.supports("step_project_history"):
+        from ..core.history_entries import step_project_history
+        return step_project_history(session, project, action, checkpoint, expected=expected_entry, owner=owner)
     before = read_project_history(session)
     if before["inhibited_or_active_group"]:
         return ProjectUndoRedoResult(
@@ -1070,6 +1325,14 @@ def dispatch_project_undo_redo(
         )
     cmd = "Undo" if action == "undo" else "Redo"
     tops = _history_tops(session)
+    if expected_entry and (not tops or token(tops.get(action + "_entry")) != expected_entry):
+        return ProjectUndoRedoResult(action=action, status="refused", before=before, after=before,
+                                     error="History moved since this edit. No history command was sent.")
+    step = describe_top(session, tops, action) if tops else {}
+    other = "redo_entry" if action == "undo" else "undo_entry"
+    source = action + "_entry"
+    legacy = "inspect_project_history_tops" not in (getattr(session, "capabilities", None) or ())
+    changed_elsewhere = False
     reply = _dispatch_command(session, "Edit", cmd, checkpoint)
     # d40 live: Edit|Undo is queued to Cubase's UI thread and can land after 0.12 s; poll (up to ~2 s) until the
     # history tops (or, without that op, the presence flags) move, instead of reporting "queued" at once.
@@ -1078,17 +1341,35 @@ def dispatch_project_undo_redo(
     while True:
         after = read_project_history(session)
         now = _history_tops(session)
-        moved = (now != tops) if tops is not None and now is not None else (after != before)
+        if legacy:
+            moved = after != before
+        elif tops and now:
+            same_project = now.get("root") == tops.get("root")
+            wanted = token(tops.get(source))
+            moved = bool(same_project and wanted and token(now.get(other)) == wanted
+                         and token(now.get(source)) != wanted and token(tops.get(other)) != wanted)
+            if not moved and (not same_project or any(tops.get(k) != now.get(k) for k in (source, other))):
+                changed_elsewhere = True
+        else:
+            moved = False
         if moved or monotonic() >= deadline:
             break
         sleep(0.06)
-    return ProjectUndoRedoResult(
+    result = ProjectUndoRedoResult(
         action=action,
         status="applied" if moved else "queued",
         before=before,
         after=after,
         request_id=str(reply["id"]),
+        step_label=step.get("step_label"),
+        step_was_ours=step.get("is_ours"),
+        step_entry=step.get("entry"),
     )
+    if not moved:
+        result["automatic_retry_allowed"] = False
+        result["note"] = ("History changed differently. " if changed_elsewhere else "") + (
+            "The expected transition is unconfirmed. Check project_history before another command.")
+    return result
 
 
 def read_midi_track_routing(session: MailboxSession, project: Project, track_ref: str) -> dict:

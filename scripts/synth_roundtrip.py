@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import tomllib
 from tempfile import TemporaryDirectory
 
 from mcp import ClientSession
@@ -38,8 +39,10 @@ async def run(root: Path):
     ]
     async with stdio_client(params) as (rd, wr), ClientSession(rd, wr) as session:
         ready = await session.initialize()
-        if ready.server_info.version != "1.3.1":
-            raise RuntimeError(f"Expected Cubase MCP 1.3.1, got {ready.server_info.version}")
+        manifest = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        expected = tomllib.loads(manifest.read_text(encoding="utf-8"))["project"]["version"]
+        if ready.server_info.version != expected:
+            raise RuntimeError(f"Expected Cubase MCP {expected}, got {ready.server_info.version}")
         reply = await session.call_tool("synth_patch", {"jobs": jobs})
     payload = reply.structured_content or {}
     if reply.is_error or payload.get("status") != "ok":

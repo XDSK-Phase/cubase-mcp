@@ -4,7 +4,7 @@ returns None when it does not apply (old bridge, editor-selection scope) so the 
 
 Native reply (midi-part-tick.inc): parts[i] = {part_id, ok, origin:{tick,bbt,seconds}, rows:[[event_id, kind, channel,
 data1, data2_normalized, tick, length_tick, bbt, seconds, length_seconds, release_byte, note_expression, muted]],
-event_count, returned}. `tick` is the PROJECT tick (origin + stored local tick); data2 is the host's 7-bit
+event_count, returned}. `tick` is the PROJECT tick (linear events project each absolute endpoint separately); data2 is the host's 7-bit
 normalized value (encode7 in midi-tick-core.hpp), decoded here back to 0..127.
 Results keep the legacy shapes (start_tick part-local, project_start_tick / project_end_tick / project_tick) and add
 `native_path: "read_midi_parts"` and per-row `bbt` / `seconds` from the bridge."""
@@ -64,6 +64,14 @@ def read_part(session: MailboxSession, part: "Part", kinds: list[str] | None, co
         raise BridgeError(f"Cubase could not read the MIDI Part: {reply.get('error') or 'incomplete read_midi_parts reply'}",
                           request_id=reply.get("id"))
     entry = parts[0]
+    # These errors are positive evidence of an incompatible timeline. A legacy
+    # read that assumes event ticks cannot safely reinterpret this Part.
+    if (entry.get("part_id")==part.ref and entry.get("ok") is False
+            and (entry.get("child_time_kind")==1 or str(entry.get("error")).startswith("linear_")
+                 or entry.get("error") in ("unsupported_midi_part_time_descriptor", "midi_context_origin_descriptor_mismatch",
+                "midi_part_tempo_mapper_profile_mismatch"))):
+        raise BridgeError(f"Cubase could not resolve this Part's time base: {entry.get('error') or 'linear_frame_missing'}.",
+                          request_id=reply.get("id"))
     if (entry.get("ok") is False and entry.get("part_id") == part.ref and isinstance(entry.get("error"), str)
             and (not census or (entry["error"] in ("event_block_unreadable", "unknown_kind")
                                 and reply.get("project_touched") is False))):
@@ -79,23 +87,50 @@ def read_part(session: MailboxSession, part: "Part", kinds: list[str] | None, co
     origin = (entry.get("origin") or {}).get("tick")
     if not isinstance(origin, (int, float)):
         raise BridgeError("Cubase did not return the Part's tick origin.", request_id=reply.get("id"))
-    return {"origin": origin, "rows": [dict(zip(COLUMNS, r)) for r in rows], "request_id": reply.get("id"),
+    if entry.get("child_time_kind") == 1:
+        def number(value):
+            return type(value) in (float, int) and math.isfinite(value)
+        if (entry.get("time_source") != "native_seconds_projected_by_endpoints" or not number(origin)
+                or (seconds and (entry.get("seconds_source") != "stored_seconds_witnessed_against_host_getters"
+                                 or not number(entry["origin"].get("seconds"))))
+                or any(not number(r[5]) or (seconds and not number(r[8])) or (r[1] == "note" and
+                     (not number(r[6]) or r[6] < 0 or (seconds and (not number(r[9]) or r[9] < 0)))) for r in rows)):
+            raise BridgeError("Cubase did not verify this linear Part's event endpoints.", request_id=reply.get("id"))
+    shapes = {}
+    for c in entry.get("curves") or ():
+        if not isinstance(c, list) or len(c) not in (2, 5) or not isinstance(c[0], str):
+            raise BridgeError("Incomplete MIDI curve metadata.")
+        name = {0: "linear", 1: "bezier", 2: "hold"}.get(c[1])
+        if name and ((len(c) == 5) == (name == "bezier")):
+            shapes[c[0]] = {"curve": name, **({"bezier_xyw": c[2:]} if name == "bezier" else {})}
+        else:
+            shapes[c[0]] = {"curve_status": "no_explicit_store" if c[1] == -1 else "unknown"}
+    return {"origin": origin, "rows": [dict(zip(COLUMNS, r)) | shapes.get(r[0], {}) for r in rows], "request_id": reply.get("id"),
+            "lane_revision": entry.get("lane_revision"), "time_base": entry.get("time_base"),
+            "origin_seconds": entry["origin"].get("seconds"),
+            **{k:entry[k] for k in ("parent_time_kind","child_time_kind","time_source","seconds_source") if k in entry},
             "bounds": entry.get("bounds"), "shared_copy": entry.get("shared_copy")}
 
 
-def unshared_rows(session: MailboxSession, part: "Part", kinds: list[str]) -> dict | None:
+def unshared_rows(session: MailboxSession, part: "Part", kinds: list[str], *, allow_shared=False) -> dict | None:
     """Build 52 pre-edit read: rows + Part bounds + shared-copy cohort in ONE request (replaces the legacy
-    inspect_midi_part_linked_cohort / family snapshot reads). Refuses a Shared Copy like the legacy path did."""
+    inspect_midi_part_linked_cohort / family snapshot reads). Callers opt into edits on the common event list."""
     read = read_part(session, part, kinds, cohort=True)
     if read is None:
         return None
     shared = read.get("shared_copy") or {}
-    if shared.get("scanned") is not True or shared.get("is_shared") is not False or part.ref not in (shared.get("cohort_part_ids") or []):
-        raise BridgeError("Cubase could not verify this MIDI part as unshared (Shared Copies are edited by the legacy "
-                          "path only)." if shared.get("is_shared") else "Cubase could not read the Part's shared-copy facts.",
+    if shared.get("scanned") is not True or type(shared.get("is_shared")) is not bool or (not allow_shared and shared["is_shared"]) or part.ref not in (shared.get("cohort_part_ids") or []):
+        raise BridgeError("This operation needs an unshared Part or a bridge with the mixed MIDI event editor." if shared.get("is_shared") else "Cubase could not read the Part's shared-copy facts.",
                           request_id=read.get("request_id"))
     read["by_id"] = {r["event_id"]: r for r in read["rows"]}
     return read
+
+
+def affected(part, read):
+    shared = read.get("shared_copy") or {}
+    if not shared.get("is_shared"):
+        return {}
+    return {"shared_copy":shared,"affected_part_ids":[part.project.id+"."+p for p in shared.get("cohort_part_ids",())]}
 
 
 def snapshot(session: MailboxSession, part: "Part", kinds: tuple[str, ...]) -> dict | None:
@@ -108,10 +143,14 @@ def snapshot(session: MailboxSession, part: "Part", kinds: tuple[str, ...]) -> d
         return None
     events, notes, ccs = [], 0, 0
     for r in read["rows"]:
+        # This private shape is the tick-planning adapter, also consumed by
+        # cooperation.verify_notes and planned_note_ticks. Keep the historical
+        # *_native keys in ticks so they can be added to content_origin_tick.
         local = _tick(r["tick"] - read["origin"])
         if r["kind"] == "note":
             notes += 1
             events.append({"event_id": r["event_id"], "kind": 1, "note_pitch": r["data1"],
+                           "release_velocity": r.get("release_byte"),
                            "note_velocity_projection": decode7(r["data2_normalized"]), "channel_zero_based": r["channel"],
                            "stored_start_native": local, "stored_length_native": _tick(r["length_tick"] or 0)})
         elif r["kind"] == "cc":
@@ -120,6 +159,9 @@ def snapshot(session: MailboxSession, part: "Part", kinds: tuple[str, ...]) -> d
                            "CC_value_integer_projection": decode7(r["data2_normalized"]), "channel_zero_based": r["channel"],
                            "stored_start_native": local})
     return {"id": read["request_id"], "ok": True, "native_path": TICK_READ_OP, "content_origin_tick": _tick(read["origin"]),
+            **({"native_time_unit":"seconds", "timing_unit":"part_local_projected_tick",
+                "content_origin_seconds":read["origin_seconds"]}
+               if read.get("child_time_kind")==1 else {}),
             "payload": {"events": events, "complete": True, "event_count": len(events)},
             "note_count": notes if "note" in kinds else None, "cc_count": ccs if "cc" in kinds else None}
 
@@ -127,6 +169,8 @@ def snapshot(session: MailboxSession, part: "Part", kinds: tuple[str, ...]) -> d
 def _base(part: "Part", read: dict) -> dict:
     out = {"part_id": part.id, "part_name": part.node.get("name"), "complete": True, "timing_unit": "part_local_native_tick",
            "content_origin_tick": _tick(read["origin"]), "native_path": TICK_READ_OP}
+    if parent := part.node.get("parent_event_ref"):
+        out["track_id"] = f"{part.project.id}.{parent}"
     # d58py (d11): part_duplicate needs the legacy `part_bounds`; build 52's read_midi_parts reply carries the stored
     # Part start/end ticks itself (bounds.source = stored_Part_primary_start_length_pinned_getters).
     bounds = read.get("bounds") if isinstance(read.get("bounds"), dict) else {}
@@ -134,10 +178,24 @@ def _base(part: "Part", read: dict) -> dict:
     if type(start) in (int, float) and type(end) in (int, float) and math.isfinite(start) and math.isfinite(end) and end >= start:
         out["part_bounds"] = {"project_start_tick": _tick(start), "project_end_tick": _tick(end),
                               "content_origin_tick": _tick(read["origin"])}
+    if read.get("time_base") is not None:
+        out["time_base"] = read["time_base"]
+    if read.get("child_time_kind") == 1 or read.get("parent_time_kind") == 1:
+        out.update({k: read[k] for k in ("parent_time_kind","child_time_kind","time_source","seconds_source") if k in read})
+        if read.get("child_time_kind") == 1:
+            out.update(timing_unit="part_local_projected_tick", native_time_unit="seconds")
+        if read.get("origin_seconds") is not None:
+            out["content_origin_seconds"] = read["origin_seconds"]
+        if "part_bounds" in out:
+            for key in ("start","end"):
+                if (s := bounds[key].get("seconds")) is not None:
+                    out["part_bounds"][f"project_{key}_seconds"] = s
+    if read.get("lane_revision") is not None:
+        out["lane_revision"] = read["lane_revision"]
     return out
 
 
-def notes(session: MailboxSession, part: "Part") -> dict | None:
+def notes(session: MailboxSession, part: "Part", *, include_mute: bool = False) -> dict | None:
     read = read_part(session, part, ["note"])
     if read is None:
         return None
@@ -146,9 +204,14 @@ def notes(session: MailboxSession, part: "Part") -> dict | None:
         if r["kind"] != "note":
             continue
         start, length = r["tick"], r["length_tick"] or 0
-        out.append({"id": r["event_id"], "pitch": r["data1"], "velocity": decode7(r["data2_normalized"]),
+        # This is the note flag in the same native snapshot, never the Part/track state.
+        out.append({**({"muted": r["muted"]} if include_mute and type(r.get("muted")) is bool else {}),
+                    **({"release_velocity": r["release_byte"]} if type(r.get("release_byte")) is int else {}),
+                    "id": r["event_id"], "pitch": r["data1"], "velocity": decode7(r["data2_normalized"]),
                     "channel": r["channel"] + 1, "start_tick": _tick(start - read["origin"]), "duration_ticks": _tick(length),
                     "project_start_tick": _tick(start), "project_end_tick": _tick(start + length),
+                    **({"duration_seconds":r["length_seconds"], "end_seconds":r["seconds"]+r["length_seconds"]}
+                       if read.get("child_time_kind")==1 else {}),
                     "bbt": bbt3_to_cubase(r["bbt"]), "seconds": r["seconds"]})
     return _base(part, read) | {"notes": out, "note_count": len(out)}
 
@@ -161,7 +224,8 @@ def controls(session: MailboxSession, part: "Part", controller: int | None = Non
     for r in read["rows"]:
         if r["kind"] != "cc" or (controller is not None and r["data1"] != controller):
             continue
-        out.append({"id": r["event_id"], "controller": r["data1"], "value": decode7(r["data2_normalized"]),
+        out.append({**{k: r[k] for k in ("curve","bezier_xyw","curve_status") if k in r},
+                    "id": r["event_id"], "controller": r["data1"], "value": decode7(r["data2_normalized"]),
                     "channel": r["channel"] + 1, "start_tick": _tick(r["tick"] - read["origin"]),
                     "project_tick": _tick(r["tick"]), "bbt": bbt3_to_cubase(r["bbt"]), "seconds": r["seconds"]})
     return _base(part, read) | {"controls": out, "control_count": len(out)}

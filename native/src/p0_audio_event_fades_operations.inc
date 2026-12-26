@@ -72,11 +72,33 @@ static double secondsPerNative(const Audio& audio) {
     return std::isfinite(value) && value > 0 ? value : 0;
 }
 
-static bool linked(const Audio& audio, uintptr_t image) {
+static bool linked(const Audio& audio, uintptr_t image, uintptr_t* next = nullptr, uintptr_t* previous = nullptr) {
     const auto event = reinterpret_cast<void*>(audio.payload.primary);
     using Link = void* (*)(void*);
-    return reinterpret_cast<Link>(image + 0x1e2b1c0)(event) ||
-        reinterpret_cast<Link>(image + 0x1e2b1e0)(event);
+    const auto n = reinterpret_cast<Link>(image + 0x1e2b1c0)(event);
+    if (next) *next = reinterpret_cast<uintptr_t>(n);
+    if (n && !previous) return true;
+    const auto p = reinterpret_cast<Link>(image + 0x1e2b1e0)(event);
+    if (previous) *previous = reinterpret_cast<uintptr_t>(p);
+    return n || p;
+}
+
+// A peer ID is evidence from this side only. Require the same pinned getter
+// and typed MAudioEvent link as checkedLink. No overlap/name inference.
+static uintptr_t peerRef(const Audio& a, uintptr_t peer, bool next) {
+    using namespace p0_audio_event_crossfade;
+    if (!peer || !a.payload.complete || a.id <= a.payload.primary || peer == a.payload.primary) return 0;
+    const auto offset = a.id - a.payload.primary;
+    if (peer > UINTPTR_MAX - offset) return 0;
+    const auto& links = a.payload.attributeFrame;
+    if (!links.enumerated || !links.valuesComplete) return 0;
+    uintptr_t found = 0;
+    for (const auto& item : links.items) {
+        if (item.key != (next ? nextKey : previousKey)) continue;
+        if (found || !item.complete || item.kind != 3 || !linkHeader(item.key, item.type) || item.raw != peer) return 0;
+        found = peer + offset;
+    }
+    return found;
 }
 
 static bool ordinary(const Fade& fade, bool out) {
@@ -86,9 +108,12 @@ static bool ordinary(const Fade& fade, bool out) {
 
 static void emitFades(FILE* f, const Audio& audio, uintptr_t image) {
     const double scale = secondsPerNative(audio);
+    uintptr_t next = 0, previous = 0;
+    const bool attached = linked(audio, image, &next, &previous);
     fprintf(f, "{\"event_ref\":\"%llx\",\"state_token\":\"%s\",\"crossfade_linked\":%s",
-        static_cast<unsigned long long>(audio.id), audio_event_geometry::token(audio).c_str(),
-        truth(linked(audio, image)));
+        static_cast<unsigned long long>(audio.id), audio_event_geometry::token(audio).c_str(), truth(attached));
+    if (auto ref = peerRef(audio, next, true)) fprintf(f, ",\"crossfade_next_ref\":\"%llx\"", (unsigned long long)ref);
+    if (auto ref = peerRef(audio, previous, false)) fprintf(f, ",\"crossfade_previous_ref\":\"%llx\"", (unsigned long long)ref);
     constexpr const char* sides[] = {"in", "out"};
     for (unsigned i = 0; i < 2; ++i) {
         const auto& fade = audio.payload.fades[i];
@@ -142,6 +167,64 @@ static bool parseAllOptions(const char* p, AllOptions& o) {
         if (!stop || *stop) return false;
     }
     return o.from < o.to;
+}
+static void inspectParts(FILE* f, const char* wire) {
+    unsigned pid=0;
+    unsigned long long root=0;
+    int n=0;
+    if(!wire || sscanf(wire, "expected_pid=%u:expected_root=%llx%n", &pid, &root, &n)!=2 || !n || wire[n] ||
+       pid!=GetCurrentProcessId() || !root || !liveBroker || !bridgeThread || GetCurrentThreadId()!=bridgeThread ||
+       p0_audio_event::deletionInFlight) {controlError(f,"exact_audio_part_read_scope_required");return;}
+    Scope scope{};scope.pid=pid;scope.root=root;
+    ProjectFrame project;project.takeOk=true;
+    if(!profile(project.runtime.image)||!audioGeometryBinary(project.host())||!project.open(scope)){
+        controlError(f,project.error?project.error:"audio_part_profile_unavailable");return;
+    }
+    auto scan=[&](Graph&out){
+        audio_event_geometry::captureMode.partContents=true;
+        return audio_event_geometry::captureGraphLite(project.project.value,project.host(),out,UINTPTR_MAX);
+    };
+    Graph first,second;
+    if(!scan(first)||!scan(second)||!audio_event_geometry::same(first,second)||!project.unchangedHistory()){
+        controlError(f,"audio_part_inventory_changed_or_unavailable");return;
+    }
+    fprintf(f,"\"ok\":true,\"read_only\":true,\"active_root\":\"%llx\",\"two_snapshots_stable\":true,\"parts\":[",root);
+    bool comma=false;
+    for(const auto&x:second.opaque){
+        if(strcmp(x.kind,"audio_part"))continue;
+        fprintf(f,"%s{\"event_ref\":\"%llx\",\"parent_event_ref\":\"%llx\",\"native_start\":%.17g,"
+                  "\"native_duration\":%.17g,\"unit\":\"%s\",\"contents_complete\":%s,\"children\":[",
+                comma?",":"",(unsigned long long)x.id,(unsigned long long)x.parent,x.start,x.length,
+                x.seconds?"project_seconds":"parent_context",x.childrenKnown?"true":"false");
+        comma=true;
+        bool childComma=false;
+        for(const auto&c:x.children){
+            fprintf(f,"%s{\"event_ref\":\"%llx\",\"name\":",childComma?",":"",(unsigned long long)c.id);
+            emitRenameWideJson(f,c.name.c_str());
+            fprintf(f,",\"unit\":\"part_context\",\"native_start\":%.17g,\"native_duration\":%.17g",c.start,c.length);
+            if(c.detail){
+                const auto&payload=c.detail->payload;
+                const char* issue=x.editIssue?x.editIssue:c.editIssue;
+                if(!issue&&p0_audio_event_properties::linearGain(payload.gainBits)<0)issue="part_child_invalid_gain";
+                if(issue){fputs(",\"property_edit_issue\":",f);jsonString(f,issue);}
+                else fputs(",\"editable_properties\":[\"gain_db\",\"muted\"],\"parent_content_verified\":true",f);
+                const auto gain=p0_audio_event_properties::linearGain(payload.gainBits);
+                fprintf(f,",\"muted\":%s,\"volume_model_present\":%s",
+                        truth(p0_audio_event_properties::isMuted(payload.flags)),truth(payload.auxiliaryModel!=0));
+                if(audio_event_payload::crossfadeLinked(payload))fputs(",\"crossfade_linked\":true",f);
+                if(std::isfinite(gain)&&gain>=0){
+                    fprintf(f,",\"gain_native_linear\":%.9g,\"gain_db\":",gain);
+                    if(gain>0)fprintf(f,"%.9g",p0_audio_event_properties::toDb(gain));else fputs("null",f);
+                }
+            }else fputs(",\"property_issue\":\"part_child_payload_unverified\"",f);
+            fputc('}',f);
+            childComma=true;
+        }
+        fputc(']',f);
+        if(x.childrenIssue){fputs(",\"contents_issue\":",f);jsonString(f,x.childrenIssue);}
+        fputc('}',f);
+    }
+    fputs("]}",f);
 }
 static void inspectAll(FILE* f, const char* wire) {
     const auto handlerStarted = std::chrono::steady_clock::now();   // R39: elapsed_ms in the reply

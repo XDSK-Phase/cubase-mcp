@@ -37,7 +37,8 @@ from ..core import transaction as txn
 from ..core.mailbox import BridgeError, MailboxSession, ModalDialogUp
 from ..core.music import ProjectSeconds, ScoreGrid, resolve_tick
 from ..musical_notation import TempoMap, format_tick_position, parse_position
-from .audio_event_ops import duplicate_batch_size, _HANDLE, _TOKEN64, _replaces_fade
+from .audio_event_ops import (duplicate_batch_size, _HANDLE, _TOKEN64, _replaces_fade, _MODEL_REFUSALS,
+                              _copy_model_refusal, explain_audio_edit_refusal)
 
 
 def _event_gain_matches(props: dict, target_db: float) -> bool:
@@ -78,6 +79,13 @@ def plannable(tool: str, args: dict[str, Any]) -> bool:
         return False
     if tool == "audio_event_edit":
         action, event = args.get("action"), args.get("event")
+        # A Part child needs its own parent-bound read and token. Keep it on
+        # the regular adapter path before planning any writes in cubase_batch.
+        for ref in event if isinstance(event, list) else (event,):
+            bits = ref.split(".") if isinstance(ref, str) else ()
+            if (len(bits) == 5 and bits[0].isdigit() and bits[1].isdigit()
+                    and all(_HANDLE.fullmatch(x) for x in bits[2:])):
+                return False
         if action not in PLAN_AUDIO_ACTIONS or args.get("repeat") is not None or args.get("right_event") is not None:
             return False
         if isinstance(event, list):
@@ -172,6 +180,8 @@ class AudioPlan:
         self.tempo: TempoMap | None = None
         self.marker_track: str | None = None
         self.notes: list[str] = []
+        self.release_warnings: dict[int, dict] = {}
+        self.pending: dict[str, Any] = {}
         # track -> earliest start of an event added / moved there by this plan: events starting at or after it may have
         # a stale event_path (Cubase orders a track's events by start)
         self.dirty: dict[tuple[int, ...], float] = {}
@@ -523,6 +533,8 @@ class AudioPlan:
                     c.result.update(status="incomplete", outcome="unknown")
                     if exc.request_id:
                         c.result["request_id"] = str(exc.request_id)
+            if not before_publish and t.carried is not None:
+                self._lost_carry(str(exc))
             self.transactions.append({"error": str(exc)})
             return False
         self.exchanges += 1
@@ -533,6 +545,19 @@ class AudioPlan:
         summary["items"] = len(t.items)
         summary["create_markers"] = t.markers
         self.transactions.append(summary)
+        # Never turn missing items into "not run", or replay a carried release on an uncertain submit.
+        issue = txn.transaction_envelope_issue(reply, len(t.items))
+        if issue or reply.get("host_fault") is not None:
+            summary["envelope_issue"] = issue or "host_fault"
+            if t.carried is not None:
+                self._lost_carry(summary["envelope_issue"])
+            for c in members:
+                c.error, c.ran = summary["envelope_issue"], True
+                c.result.update(status="incomplete", outcome="unknown", result_unknown=True,
+                                automatic_retry_allowed=False)
+                if type(reply.get("id")) is int:
+                    c.result["request_id"] = str(reply["id"])
+            return False
         replies = reply.get("items") if isinstance(reply.get("items"), list) else []
         after_item = getattr(self.session, "_after_item", None)
         if after_item is not None and reply.get("state") == "committed":
@@ -560,6 +585,12 @@ class AudioPlan:
             ran_ok = [j for j, _ in mine if j <= len(replies) and replies[j - 1].get("ok") is True]
             refused = next((replies[j - 1] for j, _ in mine if j <= len(replies) and replies[j - 1].get("ok") is not True), None)
             unrun = any(j > len(replies) for j, _ in mine)
+            if refused and refused.get("error") in _MODEL_REFUSALS:
+                _copy_model_refusal(refused, c.result)
+                c.result.update(native_error=refused["error"], automatic_retry_allowed=False)
+                if not unknown:
+                    c.result["user_message"] = explain_audio_edit_refusal(
+                        dict(c.result, error=refused["error"]), "duplicate")["user_message"]
             if unknown:
                 c.error = f"transaction_outcome_unknown:{state or 'host_fault'}"
                 c.result.update(status="incomplete", outcome="unknown")
@@ -577,6 +608,8 @@ class AudioPlan:
         if t.carried is not None:
             if state == "committed" and len(replies) >= 1 and replies[0].get("ok") is True:
                 self.carry = None   # the previous marker's receipt was released at the head of this transaction
+            elif not txn.transaction_preflight_refused(reply):
+                self._lost_carry("carry result not confirmed")
         if unknown or state != "committed" or reply.get("ok") is not True:
             return False
         if not txn.receipts_settled(reply) and t.last_write is not None:
@@ -588,6 +621,8 @@ class AudioPlan:
                 self.carry = (index, f"retain_marker_edit:{self.w}:mutation_request_id={r.get('mutation_request_id')}")
             elif op in _RETAIN:
                 self._retain_after(index, j, op)
+                if index in self.release_warnings:
+                    return False
         return True
 
     def _new_txn(self) -> _Txn:
@@ -597,18 +632,34 @@ class AudioPlan:
             t.carried = self.carry
         return t
 
-    def _release_carry(self) -> None:
-        if self.carry is None:
-            return
-        index, wire = self.carry
-        self.carry = None
+    def _lost_carry(self, why: str) -> None:
+        if self.carry is not None:
+            index, _ = self.carry
+            self.carry = None
+            self._warning(index, "retain_marker_edit", why)
+
+    def _warning(self, index: int, operation: str, why: str, request_id=None) -> None:
+        problem = {"transaction": index + 1, "operation": operation, "error": why}
+        if type(request_id) is int:
+            problem["request_id"] = str(request_id)
+        self.release_warnings[index] = problem
+        self.notes.append(f"Receipt release of transaction {index + 1} not confirmed: {why}")
+
+    def _release(self, index: int, wire: str) -> None:
+        operation = wire.partition(":")[0]
         try:
             kept = self.session.call(wire, writes=True)
             self.exchanges += 1
             if kept.get("ok") is not True:
-                self.notes.append(f"marker receipt of transaction {index + 1} not released: {kept.get('error')}")
+                self._warning(index, operation, str(kept.get("error") or "release unconfirmed"), kept.get("id"))
         except BridgeError as exc:
-            self.notes.append(f"marker receipt of transaction {index + 1} not released: {exc}")
+            self._warning(index, operation, str(exc), exc.request_id)
+
+    def _release_carry(self) -> None:
+        if self.carry is not None:
+            index, wire = self.carry
+            self.carry = None
+            self._release(index, wire)
 
     def _retain_after(self, index: int, j: int, op: str) -> None:
         r = self._replies[index][j - 1]
@@ -617,13 +668,29 @@ class AudioPlan:
         else:
             rop, fld = _RETAIN[op]
             wire = f"{rop}:{self.w}:expected_entry={r.get('owned_entry')}:expected_request_id={r.get(fld)}"
-        try:
-            kept = self.session.call(wire, writes=True)
-            self.exchanges += 1
-            if kept.get("ok") is not True:
-                self.notes.append(f"receipt of transaction {index + 1} not released: {kept.get('error')}")
-        except BridgeError as exc:
-            self.notes.append(f"receipt of transaction {index + 1} not released: {exc}")
+        self._release(index, wire)
+
+    def _report_release(self) -> None:
+        """Use the existing gate. A count says nothing about who owns that receipt."""
+        gate = getattr(self, "gate_after", {}) or {}
+        n = gate.get("pending_receipt_count")
+        if gate.get("observed") is True and type(n) is int and n == 0:
+            return  # e.g. the retain response was lost but Cubase confirmed a clear gate
+        if not self.release_warnings and not (type(n) is int and n > 0):
+            return
+        problem = {"scope": "host_gate", "pending_receipt_count": n}
+        if self.release_warnings:
+            problem["release_unconfirmed"] = list(self.release_warnings.values())
+        self.pending = dict(receipt_pending=True, automatic_retry_allowed=False, retryable=False,
+                            receipt_context=problem)
+        # Put it on the last submitted row, not on a skipped suffix. Preserve the edit's readback.
+        for c in reversed(self.calls):
+            if c.ran and c.items:
+                c.result.update(self.pending)
+                if c.result.get("status") in ("applied", "no_change"):
+                    c.result.update(edit_status=c.result["status"], status="incomplete")
+                    c.error = "Edit verified. Check the pending receipt before resuming. Do not replay the edit."
+                break
 
     # ---- read-back ---------------------------------------------------------------------------------------------
     def _read_back(self) -> None:
@@ -659,7 +726,7 @@ class AudioPlan:
                 marker_rows += [m for m in tr.get("markers") or [] if isinstance(m, dict)]
             k += 1
         gate, windows = replies[k], replies[k + 1]
-        self.gate_after = {"pending_receipt_count": gate.get("pending_receipt_count"),
+        self.gate_after = {"observed": gate.get("ok") is True, "pending_receipt_count": gate.get("pending_receipt_count"),
                            "blocking_windows": _blocking(windows)}
         # an edge set by several calls is checked against the last call that set it (the earlier ones were superseded)
         self.final_edges: dict[tuple[str, str], float] = {}
@@ -733,6 +800,11 @@ class AudioPlan:
                             source_event_id=f"{pid}.{c.expect['ref']}", requested_copies=len(secs), created=len(created),
                             read_back=read_back, copies=copies, copy_fades_checked_by="duplicate reply (carried)",
                             copy_fades_same_as_source=fades_carried)
+            if ok and len(carried) == len(copies):
+                for row, payload in zip(copies, carried):
+                    copy = payload.get("copy") if isinstance(payload, dict) else None
+                    if isinstance(copy, dict) and isinstance(copy.get("volume_curve"), dict):
+                        row["volume_curve"] = copy["volume_curve"]
             if timings:
                 if len(c.items) == 1:
                     c.result["duplicate_timing_ms"] = timings[0]["duplicate_timing_ms"]
@@ -796,7 +868,8 @@ class AudioPlan:
                 raise
             # The facade retries a planning fallback call-by-call. Never replay a submitted write
             # when the *later* observation was incomplete, even if no transaction frame arrived.
-            self.summary = {"exchanges": self.exchanges, "transactions": self.transactions,
+            self._report_release()
+            self.summary = {**self.pending, "exchanges": self.exchanges, "transactions": self.transactions,
                             "notes": self.notes, "readback_error": str(exc), "automatic_retry_allowed": False}
             results = []
             for c in self.calls:
@@ -871,7 +944,8 @@ class AudioPlan:
         self._release_carry()
         if self.exchanges or not any(c.result.get("status") == "not_submitted" for c in self.calls):
             self._read_back()
-        fold = self._fold()
+        self._report_release()
+        fold = None if self.pending or any(t.get("envelope_issue") for t in self.transactions) else self._fold()
         out = []
         for c in self.calls:
             r = dict(c.result)
@@ -882,7 +956,7 @@ class AudioPlan:
             if c.error:
                 r["error"] = c.error
             out.append(r)
-        self.summary = {"exchanges": self.exchanges, "transactions": self.transactions, "notes": self.notes,
+        self.summary = {**self.pending, "exchanges": self.exchanges, "transactions": self.transactions, "notes": self.notes,
                         "gate_after": getattr(self, "gate_after", None), "history_fold": fold,
                         "undo_entries": sum((x.get("undo_entries") or 0) for x in self.transactions if isinstance(x, dict))}
         return out

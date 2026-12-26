@@ -128,12 +128,36 @@ static void writeOverviewMixerLinks(FILE* f, const project_track_tree::Frame& tr
     auto read = [](uintptr_t address, void* out, size_t bytes) {
         return nativeWindowContextRead(address, out, bytes);
     };
+    // The existing Group / FX settings reader already proves the device-track
+    // role, formal state descriptor and borrowed channel. Join that *same*
+    // channel to the existing directory index, never by position or name.
+    // One profile check per frame, only if a device track is actually present.
+    bool checkedDevice = false, deviceProfile = false;
     std::vector<std::pair<uintptr_t, unsigned>> links;
     for (const auto& track : tree.nodes) {
-        if (!track.track || !track.type.verified || !track.type.type) continue;
+        if (!track.track) continue;
         uintptr_t owned = 0;
-        const auto* concreteType = track.type.type->name;
-        if (!strcmp(concreteType, "MAudioTrackEvent") && audioProfile) {
+        const auto* concreteType = (track.type.verified && track.type.type) ? track.type.type->name : "";
+        const char* deviceRole = nullptr;
+        if (track.vt == image + 0x61e3fd8) {
+            if (!checkedDevice) {
+                deviceProfile = unifiedTrackChannelConfigurationProfile(image, nativeWindowContextRead);
+                checkedDevice = true;
+            }
+            if (!deviceProfile) continue;
+            auto* generic = (BridgeUnknown*)track.id;
+            mixer.kind = UnifiedTrackFresh::observedKind(generic);
+            if (mixer.kind != "group" && mixer.kind != "fx") continue;
+            const bool group = mixer.kind == "group";
+            Lease primary{mixer.colorPrimary(generic)};
+            uintptr_t state = 0, desc = 0;
+            if (!primary.p || !unified_track_channel_config::descriptor(
+                    (uintptr_t)primary.p, state, desc, group ? 4 : 5)) continue;
+            auto* channel = slot<BridgeUnknown*(*)(void*)>((void*)state, 28)((void*)state);
+            Lease identity{channel ? pluginStandardIdentity(channel) : nullptr};
+            owned = (uintptr_t)identity.p;
+            deviceRole = group ? "GroupChannel" : "FxChannel";
+        } else if (!strcmp(concreteType, "MAudioTrackEvent") && audioProfile) {
             audio_track_mixer_identity::Row row;
             const char* why = nullptr;
             if (audio_track_mixer_identity::audioOwner(track, row, why)) owned = row.canonical;
@@ -147,6 +171,13 @@ static void writeOverviewMixerLinks(FILE* f, const project_track_tree::Frame& tr
         }
         const auto path = byIdentity.find(owned);
         if (path == byIdentity.end() || !path->second) continue;
+        if (deviceRole) {
+            const char* name = slot<const char*(*)(void*)>(path->second, 3)(path->second);
+            char role[64]{};
+            const size_t n = strlen(deviceRole) + 1;
+            if (!name || n > sizeof(role) || !nativeWindowContextRead((uintptr_t)name, role, n) ||
+                memcmp(role, deviceRole, n)) continue;
+        }
         const int handle = handleFor(path->second);
         if (handle < 0 || (uintptr_t)channelHandles[handle].identity != owned || !channelHandles[handle].serial) continue;
         links.emplace_back(track.id, channelHandles[handle].serial);

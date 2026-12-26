@@ -153,7 +153,10 @@ static bool joined(uintptr_t image, const State& state, const Input& input, uint
         uintptr_t(((void*(*)(void*, void*))(image + 0x4809930))((void*)state.tree, (void*)clip)) == m.entry;
 }
 
-static bool attach(uintptr_t image, const State& p, const Input& input, uintptr_t fresh) {
+static bool attach(uintptr_t image, const State& p, const Input& input,
+                   p0_wav_import_detached::PreparedClip& source) {
+    const auto fresh = reinterpret_cast<uintptr_t>(source.clip.get());
+    if (!fresh) return false;
     if (!pointer(fresh + 0x188, 0) ||
         !p0_wav_import_detached::clipRole(reinterpret_cast<const unsigned char*>(image), (void*)fresh)) return false;
     using Folder = void*(*)(void*, void*, void*);
@@ -161,10 +164,14 @@ static bool attach(uintptr_t image, const State& p, const Input& input, uintptr_
     // Qualify the original folder resolver; ignore any contextual fallback
     // role or trashed root. Stock call 0x25f068c uses a null explicit folder.
     const auto folder = ((Folder)(image + 0x23a20f0))((void*)p.pool, nullptr, (void*)fresh);
-    return uintptr_t(folder) == p.audioRow &&
-        ((Attach)(image + 0x238d3f0))((void*)p.pool, (void*)fresh, nullptr) == (void*)fresh &&
-        joined(image, p, input, fresh);
+    if (uintptr_t(folder) != p.audioRow) return false;
+    const bool accepted = ((Attach)(image + 0x238d3f0))((void*)p.pool, (void*)fresh, nullptr) == (void*)fresh;
+    // Pool owns the constructor reference once attached, even when independent
+    // readback fails or the event leaves Redo. The separate receipt lease is
+    // still balanced normally. Reused clips never enter this function.
+    if (accepted || pointer(fresh + 0x188, p.pool))
+        (void)source.clip.release();
+    return accepted && joined(image, p, input, fresh);
 }
 } // namespace pool_native
 } // namespace p0_headless_wav_import
-

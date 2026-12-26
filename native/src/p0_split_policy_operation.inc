@@ -92,9 +92,14 @@ static void edit(FILE* f, unsigned long long id, const char* wire) {
         emit(f, request, "explicit_current_PID_root_Part_position_and_crossing_note_policy_required", false, false, 0);
         return;
     }
-    if (crossingEditInFlight || !liveBroker || !bridgeThread || GetCurrentThreadId() != bridgeThread ||
-        collectNativeOrdinaryEditPending().any()) {
-        emit(f, request, "native_mailbox_thread_and_resolved_pending_mutations_required", false, false, 0);
+    if (crossingEditInFlight || !liveBroker || !bridgeThread || GetCurrentThreadId() != bridgeThread) {
+        emit(f, request, "split_host_busy", false, false, 0);
+        return;
+    }
+    const auto splitBlockers = collectNativeOrdinaryEditPending();
+    if (splitBlockers.any()) {
+        emitProjectHistoryBlocker(f, splitBlockers);
+        emit(f, request, "pending_mutation_before_split", false, false, 0);
         return;
     }
     struct InFlight {

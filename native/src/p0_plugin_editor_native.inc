@@ -258,6 +258,68 @@ static void giveBackActivation(HWND activeBefore, HWND foregroundBefore, bool& a
     }
 }
 
+// Never release a live editor on mere focus changes, unreadable state or a project switch.
+// A visible window with no identified handle may still be opening. Keep the receipt then.
+static bool editorIdle() {
+    return !plugin_file_drop::gestureDepth() && !plugin_editor_input::running();
+}
+static bool abandonEditor(unsigned long long number) {
+    auto& r = editorOwned();
+    if (!r || r->number != number || !editorIdle() || r.use_count() != 1) return false;
+    plugin_file_activity::stop("editor_project_closed");
+    BridgeHostAbandonScope abandon("editor_project_closed");
+    r.reset();
+    return true;
+}
+static int editorProjectOpen(uintptr_t root) {
+    NativeProjectActivationRuntime runtime;
+    if (!root || !runtime.profile()) return -1;
+    const auto s = runtime.snapshot();
+    if (!s.available || s.busy || s.blocked || s.count < 0 || s.count > 64) return -1;
+    for (int i = 0; i < s.count; ++i) if (s.rows[i].root == root) return 1;
+    return 0;
+}
+static bool retireStaleEditor(FILE* file, void* channels) {
+    auto& r = editorOwned();
+    if (!r || !editorIdle() || r.use_count() != 1) return false;
+    const auto number = r->number;
+    const auto root = r->request.scope.root;
+    const auto live = editorProjectOpen(root);
+    if (live < 0) return false;
+    const char* why = nullptr;
+    if (!live) {
+        if (editorProjectOpen(root) != 0 || !abandonEditor(number)) return false;
+        why = "editor_project_closed";
+    } else {
+        if (r->window && !IsWindow(r->window)) why = "editor_window_destroyed";
+        if (!why && channels) {
+            project_track_tree::TrackRoute route;
+            const char* error = nullptr;
+            Snapshot now;
+            if (capture(channels, r->request, now, error, route)) {
+                if (now.empty || now.device != r->original.device || now.instance != r->original.instance ||
+                    !pluginUIDEqual(now.cid, r->original.cid)) why = "editor_slot_replaced";
+                else if (now.editorKnown && !now.editorOpen) why = "editor_closed_in_cubase";
+            }
+        }
+        if (!why || editorProjectOpen(root) != 1 || !r || r->number != number || !editorIdle() || r.use_count() != 1) return false;
+        plugin_file_activity::stop(why);
+        r.reset();
+    }
+    fprintf(file, "\"retired_editor_receipt\":%llu,\"editor_release_reason\":\"%s\",", number, why);
+    return true;
+}
+// SetFx owns the window lifecycle. Drop only the lease for this exact device before teardown.
+static bool releaseEditorForSetFx(FILE* file, const Snapshot& target) {
+    auto& r = editorOwned();
+    if (!r || !target.instance || target.instance != r->original.instance) return true;
+    if (!editorIdle() || r.use_count() != 1) return false;
+    plugin_file_activity::stop("editor_device_removal");
+    fprintf(file, "\"retired_editor_receipt\":%llu,\"editor_release_reason\":\"SetFx_device_removal\",", r->number);
+    r.reset();
+    return true;
+}
+
 static void runEditorOpen(FILE* file, void* channels, unsigned long long id, const Request& request) {
     const auto image = uintptr_t(GetModuleHandleW(nullptr));
     auto read = [](uintptr_t address, void* output, size_t size) { return nativeWindowContextRead(address, output, size); };
@@ -265,7 +327,17 @@ static void runEditorOpen(FILE* file, void* channels, unsigned long long id, con
     auto refuse = [&](const char* why, const Snapshot* state = nullptr, int named = -1) {
         emitEditor(file, "open_plugin_editor", request, state, nullptr, nullptr, why, false, false, false, named, false, false, false);
     };
-    if (editorOwned()) { refuse("close_the_open_bridge_editor_receipt_first"); return; }
+    retireStaleEditor(file, channels);
+    if (const auto& live = editorOwned()) {
+        const auto& pending = live->request;
+        const auto& s = pending.scope;
+        // Separate field: a caller must not auto-close this other action's editor on refusal.
+        fprintf(file, "\"blocking_editor\":{\"editor_receipt\":%llu,\"root\":\"%llx\",\"track_id\":\"%llx-%u\","
+                      "\"section\":\"%s\",\"slot_index\":%d,\"track_ref\":\"%llx\",\"class_id\":\"%s\"},",
+                live->number, (unsigned long long)s.root, (unsigned long long)s.epoch, s.serial,
+                section(pending.kind), s.index, (unsigned long long)pending.trackRef, s.cid);
+        refuse("close_the_open_bridge_editor_receipt_first"); return;
+    }
     if (plugin_file_drop::disabledVisibleRoots()) { refuse("host_modal_state_or_disabled_window_present"); return; }
     NativePluginUID expected{};
     if (!parsePluginCID(request.scope.cid, &expected) || pluginUIDZero(expected)) { refuse("nonzero_expected_class_id_required"); return; }
@@ -333,8 +405,16 @@ static void runEditorClose(FILE* file, void* channels, unsigned long long id, co
         record->request.trackRef != request.trackRef || record->request.scope.index != request.scope.index ||
         record->request.scope.root != request.scope.root || record->request.scope.serial != request.scope.serial ||
         record->request.scope.epoch != request.scope.epoch || strcmp(record->request.scope.cid, request.scope.cid)) {
-        refuse("exact_editor_receipt_for_this_slot_required"); return;
+        record.reset(); refuse("exact_editor_receipt_for_this_slot_required"); return;
     }
+    record.reset();
+    if (retireStaleEditor(file, channels)) {
+        emitEditor(file, "close_plugin_editor", request, nullptr, nullptr, nullptr, nullptr, true, false, false,
+                   -1, false, false, false, "stale_receipt_released_no_window_action", request.scope.receipt);
+        return;
+    }
+    record = editorOwned();
+    if (!record || record->number != request.scope.receipt) { refuse("editor_receipt_changed"); return; }
     // Deploy 29: never while a file-drop gesture is inside the plug-in (its Drop may be in a modal loop).
     if (plugin_file_drop::gestureDepth() > 0) { refuse("plugin_file_drop_gesture_in_progress_answer_the_plugin_dialog_first"); return; }
     // Deploy 30: never while an input sequence drives this editor (or a plug-in dialog).
@@ -349,13 +429,14 @@ static void runEditorClose(FILE* file, void* channels, unsigned long long id, co
     if (record->parked && record->window && IsWindow(record->window)) unpark(record->window, record->originalRect);
     const HWND activeBefore = GetActiveWindow(), foregroundBefore = GetForegroundWindow();
     if (!editorJournal(*record, id, "before_close", nullptr)) { refuse("durable_editor_write_ahead_required", &before); return; }
-    if (!before.editorKnown || !before.editorOpen) {
+    if (before.editorKnown && !before.editorOpen) {
         // Already closed (the user closed it): nothing to write; the receipt is released.
         editorJournal(*record, id, "already_closed", nullptr);
         editorOwned().reset();
         emitEditor(file, "close_plugin_editor", request, &before, &before, nullptr, nullptr, true, false, false, -1, false, false, false);
         return;
     }
+    if (!before.editorKnown) { refuse("slot_editor_member_unreadable", &before); return; }
     if (!writeEditGuarded(editParameter(before.slotOwner), 0.0f)) {
         editorJournal(*record, id, "close_native_exception", nullptr);
         emitEditor(file, "close_plugin_editor", request, &before, nullptr, record.get(), "edit_member_write_access_violation_state_unknown",
@@ -371,12 +452,13 @@ static void runEditorClose(FILE* file, void* channels, unsigned long long id, co
     editorJournal(*record, id, "after_close", windowGone ? nullptr : "window_destruction_pending_timer_check");
     // The flag is the verdict; a still-visible window is the host's deferred destruction, checked by the timer.
     const char* failure = !stable ? "slot_unreadable_after_edit_write" : !closed ? "edit_member_did_not_read_closed_after_write" : nullptr;
-    if (closed) { startCloseCheck(record->number, record->window); editorOwned().reset(); }
+    const auto closingNumber = record->number;
+    if (closed) { startCloseCheck(closingNumber, record->window); editorOwned().reset(); }
     const auto& check = closeCheck();
     emitEditor(file, "close_plugin_editor", request, &before, stable ? &after : nullptr, closed ? nullptr : record.get(), failure,
                failure == nullptr, true, !stable, -1, activeRestored, foregroundChanged, foregroundRestored,
                closed ? (windowGone ? "gone_at_reply" : check.verdict == 1 ? "pending_host_destroys_it_after_this_reply_timer_checks_up_to_1000ms" : "unverified_timer_unavailable") : nullptr,
-               closed ? record->number : 0ull);
+               closed ? closingNumber : 0ull);
 }
 
 // inspect_plugin_editor:editor_receipt=N  READ ONLY: re-diff the census (editor windows that appear one tick

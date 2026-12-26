@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cmath>
 #include <cstring>
+#include "mixer-send-count.hpp"
 // D149. Standalone fader/send volume only. No host object, operation dispatch
 // or mutable project data reaches the I/O thread. No write may be submitted
 // before an intent for EXACTLY that request has durably completed.
@@ -24,7 +25,7 @@ struct Target {
            !std::isfinite(requested)||requested< -60||requested>6)
             return "invalid_mixer_volume_db_request";
         if(op[end] && (sscanf_s(op+end,":send_slot=%d%n",&send,&tail)!=1 ||
-                       tail<=0 || op[end+tail] || send<0 || send>7))
+                       tail<=0 || op[end+tail] || send<0 || send>=bridgeSendSlotBound()))
             return "invalid_mixer_send_slot";
         return nullptr;
     }
@@ -33,8 +34,10 @@ struct Transport {
     bool playing=false, recording=false;
     double position=0;
     bool permits(const Transport& other) const noexcept {
-        return recording==other.recording && playing==other.playing &&
-               (playing || recording || position==other.position);
+        // A seek or Play/Stop cannot change which channel or insert this
+        // intent names. Identity and previous values are rechecked on the
+        // host thread. A change of recording epoch still affects ownership.
+        return recording == other.recording;
     }
 };
 static inline U64 now() noexcept {

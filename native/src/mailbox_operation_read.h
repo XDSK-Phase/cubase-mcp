@@ -29,6 +29,12 @@ template<size_t Capacity>static int bridgeReadOperation(FILE*request,unsigned lo
 // written against that bound; lifting it for all ~600 parsers is not provable by scan (local loops copying into
 // fixed arrays are not visible to it). The six parsers that cut an argument silently now refuse it (build 46).
 static const char* const kBridgeDynamicWirePrefixes[]={
+ // Grouped track-level properties parse every peer from a view into the bounded wire.
+ "inspect_audio_event_properties:", "edit_audio_event_properties:",
+ // Public large Part capability. Each handler parses a dynamic string of
+ // canonical identity/path tokens (no fixed-length copy of a whole op).
+ "inspect_midi_part_batch_bounds:","move_midi_parts_by_delta:","slip_midi_parts_by_delta:",
+ "preview_delete_midi_parts:","set_project_midi_part_selection:","set_project_clip_selection:",
  "edit_midi_family_values_batch:","transaction:","apply_to_set:","read_batch:",
  "edit_midi_notes_batch:","edit_midi_notes_batch_native_planned:","edit_midi_part_content:","delete_existing_part_events:",
  "insert_into_existing_midi_part:","insert_midi_family_into_existing_part:","insert_midi_notes:","insert_midi_cc:",

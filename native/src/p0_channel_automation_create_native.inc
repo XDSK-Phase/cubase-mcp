@@ -14,6 +14,7 @@ struct Observation {
     BridgeUnknown* primaryLane = nullptr;
     void* history = nullptr;
     void* historyTop = nullptr;
+    bool takeOpen = false;
     uint32_t parentFlags = 0;
     uintptr_t currentVisibleLane = 0;
     HWND foreground = nullptr;
@@ -64,7 +65,7 @@ static bool readChildren(Observation& state, uintptr_t base) {
     return false;
 }
 
-static bool capture(void* channels, const Scope& scope, Observation& state, uintptr_t base, const char*& error) {
+static bool capture(void* channels, const Scope& scope, Observation& state, uintptr_t base, const char*& error, bool allowTake=false) {
     NativeTransportState transport{};
     error = "channel_lane_transport_unreadable";
     if (!projectNotRecording(transport)) return false;
@@ -84,10 +85,11 @@ static bool capture(void* channels, const Scope& scope, Observation& state, uint
     error = "channel_lane_uninhibited_history_and_known_Read_Write_required";
     const char* why = nullptr;
     state.history = checkedProjectHistory(state.binding.project.get(), &why);
-    if (!state.history || !epiHistoryProfile(state.history) ||
-        slot<bool(*)(void*)>(state.history, 14)(state.history) ||
-        !readWriteFlags(state.binding.channel, state.readWrite)) return false;
-    state.historyTop = bridge_edit::top<void*(*)(void*)>(state.history);
+    if (!state.history || !epiHistoryProfile(state.history)) return false;
+    const bool grouped=slot<bool(*)(void*)>(state.history, 14)(state.history);
+    state.takeOpen=grouped&&allowTake&&bridge_edit::recordingWrite()&&transport.recording;
+    if ((grouped&&!state.takeOpen)||!readWriteFlags(state.binding.channel, state.readWrite)) return false;
+    if (!state.takeOpen) state.historyTop = bridge_edit::top<void*(*)(void*)>(state.history);
     state.raw = instrumentLoadRaw(state.binding.liveParameter.get());
     state.foreground = GetForegroundWindow();
 
@@ -103,6 +105,8 @@ static bool capture(void* channels, const Scope& scope, Observation& state, uint
     error = "channel_lane_scope_or_transport_changed_during_read";
     NativeTransportState after{};
     return stableProject(scope) && std::isfinite(state.raw) && projectNotRecording(after) &&
+           (!state.takeOpen || (after.recording && checkedProjectHistory(state.binding.project.get(), &why)==state.history &&
+             slot<bool(*)(void*)>(state.history,14)(state.history))) &&
            transportHeld(after, transport) && pluginResolveChannel(channels, scope.serial) == state.binding.channel;
 }
 
@@ -114,6 +118,7 @@ static bool sameContext(const Observation& before, const Observation& now) {
            a.collection == b.collection && a.collectionIdentity == b.collectionIdentity && !strcmp(a.relative, b.relative) &&
            before.parent == now.parent && before.parentFlags == now.parentFlags &&
            before.currentVisibleLane == now.currentVisibleLane && before.history == now.history &&
+           before.takeOpen == now.takeOpen && (!before.takeOpen || before.readWrite[1] == now.readWrite[1]) &&
            before.historyTop == now.historyTop && before.raw == now.raw && before.readWrite[0] == now.readWrite[0];
 }
 
@@ -171,7 +176,7 @@ static CreatedCheck checkCreated(const Receipt& receipt, const Observation& stat
     const auto& before = receipt.before;
     c.createdIsBound = receipt.created && receipt.created == state.binding.lane;
     c.structural = structuralContext(before, state);
-    c.history = before.historyTop == state.historyTop;
+    c.history = before.takeOpen == state.takeOpen && before.historyTop == state.historyTop;
     c.value = before.raw == state.raw;
     c.readFlag = before.readWrite[0] == state.readWrite[0];
     c.displayedSame = before.currentVisibleLane == state.currentVisibleLane;
@@ -244,12 +249,41 @@ static void emit(FILE* f, bool success, bool submitted, bool released,
                    "\"automation_child_count\":%zu,\"history_boundary_preserved\":%s}",
                 after->primaryLane ? "true" : "false", receipt.scope.parameter.key,
                 static_cast<unsigned long long>(uintptr_t(after->binding.lane.get())), after->children.size(),
-                after->historyTop == receipt.before.historyTop ? "true" : "false");
+                after->takeOpen ? "null" : after->historyTop == receipt.before.historyTop ? "true" : "false");
     } else fputs("null", f);
+    fputs(",\"foreground_window_unchanged\":", f);
+    fputs(!after || (!receipt.before.foreground && !after->foreground) ? "null" :
+          receipt.before.foreground == after->foreground ? "true" : "false", f);
     if (check) emitCheck(f, *check, mode ? mode : "unverified");
     fputs(",\"recovery_kind\":\"owned_native_empty_lane_compensation\",\"settle_contract\":\"v20_structural\",\"error\":", f);
     jsonString(f, error);
     fputc('}', f);
+}
+
+// Keep this readback separate from the ordinary retained, removable
+// empty-lane contract. A take grants no authority to remove a lane later.
+static void emitTake(FILE* f, const Receipt& receipt,const Observation* after,const CreatedCheck& check,
+                     bool verified,bool unchanged,bool logged) {
+    const bool sameGroup=after&&after->takeOpen&&check.structural;
+    fprintf(f,"\"ok\":%s,\"mutation_submitted\":true,\"effect_verified\":%s,\"receipt\":0,"
+              "\"receipt_released\":true,\"recovery_kind\":\"take_lane_content_only\","
+              "\"parameter_key\":\"%s\",\"take_history_group_verified\":%s,\"after\":",
+            verified?"true":"false",verified?"true":"false",receipt.scope.parameterKey,sameGroup?"true":"false");
+    if(after) {
+        fprintf(f,"{\"lane_present\":%s,\"stored_native_key\":%u,\"lane\":\"%llx\","
+                  "\"automation_child_count\":%zu,\"history_boundary_preserved\":null}",
+                after->primaryLane?"true":"false",receipt.scope.parameter.key,
+                static_cast<unsigned long long>(uintptr_t(after->binding.lane.get())),after->children.size());
+    } else fputs("null",f);
+    fprintf(f,",\"verification\":{\"mode\":\"take_readback\",\"created_is_bound\":%s,"
+              "\"structural_context_same\":%s,\"lane_empty\":%s,\"children_delta_exact\":%s,"
+              "\"value_same\":%s,\"read_flag_same\":%s,\"write_flag_same\":%s,\"journal_committed\":%s}",
+            check.createdIsBound?"true":"false",check.structural?"true":"false",
+            check.laneEmpty?"true":"false",check.childrenDelta?"true":"false",
+            check.value?"true":"false",check.readFlag?"true":"false",
+            after&&after->readWrite[1]==receipt.before.readWrite[1]?"true":"false",logged?"true":"false");
+    bridge_edit::takeReplyFields(f,verified,unchanged,true,false);
+    fputc('}',f);
 }
 
 static void run(FILE* f, void* channels, uint64_t id, const char* wire, Action action, bool dispatcherThread) {
@@ -297,13 +331,13 @@ static void run(FILE* f, void* channels, uint64_t id, const char* wire, Action a
             controlError(f, "channel_lane_exact_scope_and_no_pending_write_required");
             return;
         }
-        if (!capture(channels, next->scope, next->before, base, error)) {
+        if (!capture(channels, next->scope, next->before, base, error, true)) {
             controlError(f, error);
             return;
         }
         if (next->before.primaryLane) {
             Observation fresh;
-            const bool stable = capture(channels, next->scope, fresh, base, error) &&
+            const bool stable = capture(channels, next->scope, fresh, base, error, next->before.takeOpen) &&
                                 sameContext(next->before, fresh) && next->before.children == fresh.children &&
                                 next->before.primaryLane == fresh.primaryLane;
             emit(f, stable, false, false, *next, stable ? &fresh : nullptr,
@@ -318,8 +352,8 @@ static void run(FILE* f, void* channels, uint64_t id, const char* wire, Action a
             return;
         }
         Observation before;
-        if (!capture(channels, next->scope, before, base, error) || !exactBaseline(next->before, before) ||
-            before.foreground != next->before.foreground || !pendingAllowed(0)) {
+        if (!capture(channels, next->scope, before, base, error, next->before.takeOpen) || !exactBaseline(next->before, before) ||
+            !pendingAllowed(0)) {
             controlError(f, "channel_lane_exact_absent_baseline_changed_before_create");
             return;
         }
@@ -330,14 +364,24 @@ static void run(FILE* f, void* channels, uint64_t id, const char* wire, Action a
             collection, before.binding.relative, int(receipt.scope.parameter.key), true);
         receipt.created = query(returned, genericEventID);
         Observation after;
-        const bool observed = capture(channels, receipt.scope, after, base, error);
+        const bool take=receipt.before.takeOpen;
+        const bool observed = capture(channels, receipt.scope, after, base, error, take);
         CreatedCheck check;
         if (observed) check = checkCreated(receipt, after, base);
         const bool exact = observed && exactCreated(receipt, after, base);
         const bool display = observed && !exact && displayOnly(check);
-        const bool effect = (exact || display) && before.foreground == after.foreground;
+        const bool takeStable=!take || (observed && after.takeOpen && before.readWrite[1]==after.readWrite[1] &&
+                              pendingAllowed(receipt.number) && !bridge_edit::fault().any);
+        const bool effect = (exact || display) && takeStable;
         const bool logged = journal(receipt, id, effect ? (exact ? "after_create" : "after_create_display_only")
                                                         : "unverified_create", observed ? &after : nullptr);
+        if(take){
+            // Never keep a stale removal handle across the end of a take.
+            const bool unchanged=takeStable&&logged&&!returned&&!receipt.created&&exactBaseline(before,after);
+            emitTake(f,receipt,observed?&after:nullptr,check,effect&&logged,unchanged,logged);
+            cleanup();
+            return;
+        }
         emit(f, effect && logged, true, false, receipt, observed ? &after : nullptr,
              effect && logged ? nullptr : "channel_lane_create_requires_receipt_recovery_no_replay",
              observed ? &check : nullptr, exact ? "exact" : display ? "display_only" : "unverified");
@@ -355,7 +399,7 @@ static void run(FILE* f, void* channels, uint64_t id, const char* wire, Action a
     Observation before, fresh;
     const bool ready = capture(channels, request.scope, before, base, error) &&
                        capture(channels, request.scope, fresh, base, error) &&
-                       sameContext(before, fresh) && before.foreground == fresh.foreground &&
+                       sameContext(before, fresh) &&
                        before.children == fresh.children && before.primaryLane == fresh.primaryLane &&
                        pendingAllowed(request.number);
     if (!ready) {
@@ -398,8 +442,7 @@ static void run(FILE* f, void* channels, uint64_t id, const char* wire, Action a
     Observation after;
     const bool afterCaptured = capture(channels, request.scope, after, base, error);
     const bool restored = invoked && afterCaptured &&
-                          (exactBaseline(receipt.before, after) || structuralBaseline(receipt.before, after)) &&
-                          after.foreground == fresh.foreground;
+                          (exactBaseline(receipt.before, after) || structuralBaseline(receipt.before, after));
     const bool logged = journal(receipt, id, restored ? "after_compensating_remove" : "unverified_remove",
                                 afterCaptured ? &after : nullptr);
     emit(f, restored && logged, true, restored && logged, receipt, afterCaptured ? &after : nullptr,

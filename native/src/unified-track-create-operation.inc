@@ -223,6 +223,10 @@ static void unifiedInspectTrackColor(FILE* f, const char* op) {
     }
     const bool same = p0_track_color::sameIdentity(first, last) && p0_track_color::sameColor(first, last)
         && fresh.current();
+    // Reuse the two existing Inspect captures, including the already qualified
+    // MDeviceTrackEvent role. This is a track role, not a track-to-mixer join.
+    if (same && last.deviceRole == p0_track_move::kDeviceRoleVca)
+        fputs("\"device_track_role\":\"vca\",", f);
     const auto& after = last.index;
     fprintf(f, "\"ok\":%s,\"read_only\":true,\"track_ref\":\"%llx\",\"two_reads_stable\":%s,"
                "\"native_mutation_calls\":0,\"index_available\":%s,\"palette_index\":%d,"
@@ -522,7 +526,7 @@ static void unifiedSetTrackChannelSettings(FILE*f,unsigned long long requestId,c
  constexpr const char*keys[]={"monoChannelArrangementValue","stereoChannelArrangementValue"};
  struct Controls {
   cfg::Release parameterRef[2],id[2];
-  bool qualified=false,missing=false;
+  bool qualified=false,missing=false;bool identityAvailable[2]{};float observed[2]={-1,-1};
  };
  auto readControls=[&](Controls&out){
   bool missing=false;
@@ -532,11 +536,18 @@ static void unifiedSetTrackChannelSettings(FILE*f,unsigned long long requestId,c
    if(!param){missing=true;continue;}
    out.id[i].p=pluginStandardIdentity(param);
    if(!out.id[i].p)return;
+   out.identityAvailable[i]=true;
    const float value=slot<float(*)(void*)>(param,28)(param);
-   if(!_finite(value)||value!=(i==expectedID?1.0f:0.0f))return;
+   if(!_finite(value))return;
+   out.observed[i]=value;
   }
   if(missing){out.missing=true;return;}
-  out.qualified=out.id[0].p!=out.id[1].p;
+  // Momentary controls: both read zero in idle mono AND stereo channels.
+  // The actual configuration is checked through expectedModel, twice.
+  const auto otherButton = expectedID == 0 ? out.observed[1] : out.observed[0];
+  const auto ownButton = expectedID == 0 ? out.observed[0] : out.observed[1];
+  out.qualified=out.id[0].p!=out.id[1].p && otherButton==0.0f &&
+                (ownButton==0.0f || ownButton==1.0f);
  };
  Controls first;readControls(first);
  if(!current()||!expectedModel()){refuse("channel_configuration_expected_or_identity_changed");return;}
@@ -548,7 +559,12 @@ static void unifiedSetTrackChannelSettings(FILE*f,unsigned long long requestId,c
      !current()||!expectedModel()){refuse("channel_configuration_controls_or_context_changed");return;}
   refuse("channel_configuration_control_unavailable");return;
  }
- if(!first.qualified){refuse("channel_configuration_controls_or_context_changed");return;}
+ if(!first.qualified){
+  fprintf(f,"\"expected_id\":%d,\"configuration_controls\":[{\"present\":%s,\"value\":%.9g},{\"present\":%s,\"value\":%.9g}],\"distinct_controls\":%s,",
+          expectedID,first.identityAvailable[0]?"true":"false",first.observed[0],
+          first.identityAvailable[1]?"true":"false",first.observed[1],first.id[0].p!=first.id[1].p?"true":"false");
+  refuse("channel_configuration_controls_or_context_changed");return;
+ }
  // Use the regular Mixer journal. The journal records an attempted gesture,
  // never an assumption that Cubase accepted the change.
  wchar_t configJournalPath[1024]{};swprintf_s(configJournalPath,L"%lscontrol-journal.jsonl",bridgeDir);
@@ -561,7 +577,8 @@ static void unifiedSetTrackChannelSettings(FILE*f,unsigned long long requestId,c
  if(!durable){refuse("channel_configuration_journal_unavailable");return;}
  if(!current()||!expectedModel()){refuse("channel_configuration_expected_or_identity_changed");return;}
  Controls finalControls;readControls(finalControls);
- if(!finalControls.qualified||finalControls.id[0].p!=first.id[0].p||finalControls.id[1].p!=first.id[1].p||
+ if(!finalControls.qualified||finalControls.observed[0]!=first.observed[0]||finalControls.observed[1]!=first.observed[1]||
+    finalControls.id[0].p!=first.id[0].p||finalControls.id[1].p!=first.id[1].p||
     !current()||!expectedModel()){
   refuse("channel_configuration_controls_or_context_changed");return;
  }

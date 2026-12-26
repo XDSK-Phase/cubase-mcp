@@ -43,64 +43,40 @@
 // (later dispatches answer `another_dispatch_is_pending`) instead of wedging the host. That
 // is why this list can afford to be narrow.
 //
-// KEEP IN SYNC with command_denylist.py, and run `python command_denylist.py --freed` after
-// any change here: the two are a pair, and a command that is refused here but absent there
-// (or vice versa) is a silent hole.
-//
-// THE BLOCK BETWEEN THE BANNERS BELOW IS GENERATED. Run `python sync_denylist.py` to rewrite it
-// from `command_denylist.py`, which is the auditable source of truth, and
-// `python sync_denylist.py --check` to fail if the two have drifted. Do not hand-edit inside the
-// banners: hand-maintaining both sides is what produced nine rules naming commands that do not
-// exist, and let `File|Save New Version` / `File|Save as Template` -- both of which SAVE THE
-// USER'S PROJECT -- stay dispatchable while the list appeared to cover them.
+// Generated from client/cubase_mcp/core/command_denylist.py.
+// Run python sync_denylist.py and verify with python sync_denylist.py --check.
 // >>> generated deny list: exact (begin)
-// >>> generated deny list: exact (begin)
-// >>> generated deny list: exact (begin)
-// >>> generated deny list: exact (begin)
-// >>> generated deny list: exact (begin)
-// >>> generated deny list: exact (begin)
-// >>> generated deny list: exact (begin)
-// >>> generated deny list: exact (begin)
-// >>> generated deny list: exact (begin)
-// >>> generated deny list: exact (begin)
-// Build 41 (owner: Cubase's undo is the safety net): "MixConsole History|Undo MixConsole Step" and
-// "MixConsole History|Redo MixConsole Step" were removed from this list by hand (the Python source of the generator is
-// read-only for this bridge); they are dispatched by undo_mixconsole_step / redo_mixconsole_step and dispatch_command.
 static const char* const commandDenyExact[]={
     "AddTrack|Arranger","Audio Realtime Processing|Create Warp Tabs from Hitpoints","Audio|Audio Mixdown",
-    "Audio|Bounce","Audio|Close Gaps","Audio|Close Gaps (Crossfade)",
-    "Audio|Convert Tracks: Mono to Multi-Channel","Audio|Convert Tracks: Multi-Channel to Mono","Audio|Create Sampler Track",
-    "Audio|Delete Overlaps","Audio|Make Extension from Selected Events Permanent","Audio|Minimize File",
-    "Audio|Open Fade Editors","Audio|Remove Event Volume Curve","Audio|Remove Extension from Selected Events",
-    "Audio|Remove Fade In","Audio|Remove Fade Out","Audio|Remove Fades",
-    "Audio|Set Definition From Tempo","Audio|Set Tempo From Event","Devices|Control Room Mixer",
-    "Devices|MIDI Device Manager","Devices|MIDI Remote Manager","Devices|Plug-in Manager",
-    "Devices|Setup","Editors|Edit Inplace","Editors|Track Display Settings: Toggle Modes",
-    "Edit|Apply Project Logical Preset","Edit|Audio Settings","Edit|Click Pattern to Default",
-    "Edit|Create Audio Click Track","Edit|Create MIDI Click Track","Edit|Create Tracks from Lanes",
-    "Edit|Delete","Edit|Delete Time","Edit|Duplicate",
-    "Edit|Edit Channel Settings","Edit|Freeze/Unfreeze Selected Tracks","Edit|Freeze/Unfreeze Selected Tracks (with Current Settings)",
-    "Edit|History","Edit|Key Commands","Edit|Open",
-    "Edit|Open Device Panel","Edit|Preferences","Edit|ProfileManager",
-    "Edit|Project Logical Editor","Edit|Reset to Default","Edit|Save as Default",
-    "Export|Export Audio Mixdown","File|Close","File|Export",
-    "File|Import","File|Open","File|Quit",
-    "File|Save","File|Save As","Game Audio Connect|Trigger Export to Game Audio Engine",
-    "Help|Help","Hub|Hub","Import|Import Audio File",
-    "Import|Import MIDI File","MIDI|Apply Logical Preset","MIDI|Bounce",
-    "MIDI|Delete Continuous Controllers","MIDI|Delete Controllers","MIDI|Delete Doubles",
-    "MIDI|Delete Notes","MIDI|Delete Overlaps (mono)","MIDI|Delete Overlaps (poly)",
-    "MIDI|Dissolve Part","MIDI|Drummap Setup","MIDI|Extract MIDI",
-    "MIDI|Fixed Lengths","MIDI|Freeze Length","MIDI|Freeze Track Params",
-    "MIDI|InstrumentMap Setup","MIDI|Legato","MIDI|Logical Editor",
+    "Audio|Bounce","Audio|Convert Tracks: Mono to Multi-Channel","Audio|Convert Tracks: Multi-Channel to Mono",
+    "Audio|Create Sampler Track","Audio|Delete Overlaps","Audio|Make Extension from Selected Events Permanent",
+    "Audio|Minimize File","Audio|Open Fade Editors","Audio|Remove Event Volume Curve",
+    "Audio|Remove Extension from Selected Events","Audio|Set Definition From Tempo","Audio|Set Tempo From Event",
+    "Devices|Control Room Mixer","Devices|MIDI Device Manager","Devices|MIDI Remote Manager",
+    "Devices|Plug-in Manager","Devices|Setup","Editors|Edit Inplace",
+    "Editors|Track Display Settings: Toggle Modes","Edit|Apply Project Logical Preset","Edit|Audio Settings",
+    "Edit|Click Pattern to Default","Edit|Create Audio Click Track","Edit|Create MIDI Click Track",
+    "Edit|Create Tracks from Lanes","Edit|Delete Time","Edit|Edit Channel Settings",
+    "Edit|Freeze/Unfreeze Selected Tracks","Edit|Freeze/Unfreeze Selected Tracks (with Current Settings)","Edit|History",
+    "Edit|Key Commands","Edit|Open","Edit|Open Device Panel",
+    "Edit|Preferences","Edit|ProfileManager","Edit|Project Logical Editor",
+    "Edit|Reset to Default","Edit|Save as Default","Export|Export Audio Mixdown",
+    "File|Close","File|Export","File|Import",
+    "File|Open","File|Quit","File|Save",
+    "File|Save As","Game Audio Connect|Trigger Export to Game Audio Engine","Help|Help",
+    "Hub|Hub","Import|Import Audio File","Import|Import MIDI File",
+    "MIDI|Apply Logical Preset","MIDI|Bounce","MIDI|Delete Continuous Controllers",
+    "MIDI|Delete Controllers","MIDI|Delete Notes","MIDI|Delete Overlaps (mono)",
+    "MIDI|Delete Overlaps (poly)","MIDI|Dissolve Part","MIDI|Drummap Setup",
+    "MIDI|Extract MIDI","MIDI|Fixed Lengths","MIDI|Freeze Length",
+    "MIDI|Freeze Track Params","MIDI|InstrumentMap Setup","MIDI|Logical Editor",
     "MIDI|Merge MIDI","MIDI|Mirror","MIDI|ONote Conversion",
     "MIDI|Open CC Automation Setup Dialog","MIDI|Open Insert Velocities Dialog","MIDI|Project Input Transformer",
     "MIDI|Reset","MIDI|Restrict Polyphony","MIDI|Reverse",
     "MIDI|Thin Out","MIDI|Transpose","MIDI|Transpose Notes",
-    "MIDI|Velocity",
-    "Preferences|Preferences","Project|Auto Fades Settings","Project|Bring To Front",
-    "Project|Colors","Project|Create Project Preview","Project|Divide Track List",
-    "Project|Duplicate Tracks","Project|Folding: Tracks To Folder","Project|Notepad",
+    "MIDI|Velocity","Preferences|Preferences","Project|Auto Fades Settings",
+    "Project|Bring To Front","Project|Colors","Project|Create Project Preview",
+    "Project|Divide Track List","Project|Duplicate Tracks","Project|Notepad",
     "Project|Open Markers","Project|Open Pool","Project|Remove Empty Tracks",
     "Project|Remove Project Preview","Project|Remove Selected Tracks","Project|Set Project Preview Start Position",
     "Project|Set Timecode","Project|Set Track/Event Color","Project|Setup",
@@ -116,7 +92,39 @@ static const char* const commandDenyExact[]={
     "Windows|Show/Hide Desktop","Workspaces|New","Workspaces|Organize",
     "Workspaces|Update Workspace",
 };
-// <<< generated deny list: exact (end)// <<< generated deny list: exact (end)// <<< generated deny list: exact (end)// <<< generated deny list: exact (end)// <<< generated deny list: exact (end)// <<< generated deny list: exact (end)// <<< generated deny list: exact (end)// <<< generated deny list: exact (end)// <<< generated deny list: exact (end)// <<< generated deny list: exact (end)
+static const char* const commandOrdinaryEdit[]={
+    "Audio|Close Gaps","Audio|Close Gaps (Crossfade)","Audio|Remove Fade In",
+    "Audio|Remove Fade Out","Audio|Remove Fades","Edit|Delete",
+    "Edit|Duplicate","MIDI|Delete Doubles","MIDI|Legato",
+    "Project|Folding: Tracks To Folder",
+};
+static const char* const commandUIDialog[]={
+    "Project|Setup","Project|Auto Fades Settings","Project|Track Controls Settings",
+    "Project|Colors","Project|Set Timecode","Project|Set Track/Event Color",
+    "MIDI|Apply Logical Preset","MIDI|Velocity","MIDI|Transpose",
+    "MIDI|Merge MIDI","MIDI|Bounce","MIDI|Dissolve Part",
+    "MIDI|Fixed Lengths","MIDI|Restrict Polyphony","MIDI|ONote Conversion",
+    "MIDI|Open CC Automation Setup Dialog","MIDI|Open Insert Velocities Dialog","MIDI|Drummap Setup",
+    "MIDI|InstrumentMap Setup","MIDI|Project Input Transformer","Transport|Metronome Setup",
+    "Audio|Open Fade Editors","Quantize Category|Quantize Setup","Edit|Project Logical Editor",
+    "MIDI|Logical Editor",
+};
+static const char* const commandDiskLifecycle[]={
+    "Audio|Audio Mixdown","Audio|Bounce","Audio|Convert Tracks: Mono to Multi-Channel",
+    "Audio|Convert Tracks: Multi-Channel to Mono","Audio|Make Extension from Selected Events Permanent","Audio|Minimize File",
+    "Edit|Create Audio Click Track","Edit|Freeze/Unfreeze Selected Tracks","Edit|Freeze/Unfreeze Selected Tracks (with Current Settings)",
+    "Edit|Save as Default","Export|Export Audio Mixdown","File|Close",
+    "File|Export","File|Import","File|Open",
+    "File|Quit","File|Save","File|Save As",
+    "Game Audio Connect|Trigger Export to Game Audio Engine","Import|Import Audio File","Import|Import MIDI File",
+    "Project|Create Project Preview","Project|Remove Project Preview","Windows|Close All",
+    "Workspaces|Update Workspace",
+};
+static const char* const commandDiskCategory[]={
+    "File","Import","Export",
+    "Audio Export","Render in Place","Stem Separation",
+};
+// <<< generated deny list: exact (end)
 // Anchored prefixes. An EMPTY prefix means "refuse the whole category", which is how a family
 // whose every member is dangerous is covered without enumerating it.
 //
@@ -131,15 +139,6 @@ static const char* const commandDenyExact[]={
 //
 // Keep in sync with command_denylist.py, which is the auditable source; its `--freed` output
 // lists every command whose treatment changed. Generated by `sync_denylist.py`.
-// >>> generated deny list: prefix (begin)
-// >>> generated deny list: prefix (begin)
-// >>> generated deny list: prefix (begin)
-// >>> generated deny list: prefix (begin)
-// >>> generated deny list: prefix (begin)
-// >>> generated deny list: prefix (begin)
-// >>> generated deny list: prefix (begin)
-// >>> generated deny list: prefix (begin)
-// >>> generated deny list: prefix (begin)
 // >>> generated deny list: prefix (begin)
 static const char* const commandDenyPrefixCategory[]={
     "Editors","Editors","Process Project Logical Editor",
@@ -156,15 +155,6 @@ static const char* const commandDenyPrefixName[]={
     "","","",
 };
 static const int commandDenyPrefixCount=15;
-// <<< generated deny list: prefix (end)
-// <<< generated deny list: prefix (end)
-// <<< generated deny list: prefix (end)
-// <<< generated deny list: prefix (end)
-// <<< generated deny list: prefix (end)
-// <<< generated deny list: prefix (end)
-// <<< generated deny list: prefix (end)
-// <<< generated deny list: prefix (end)
-// <<< generated deny list: prefix (end)
 // <<< generated deny list: prefix (end)
 
 // >>> generated deny list: exception (begin)
@@ -273,6 +263,29 @@ static bool commandIsModalAllowed(const char* category,const char* command){
     return false;
 }
 
+static bool commandPairMatches(const char* pair,const char* category,const char* command){
+    const char* bar=strchr(pair,'|');
+    if(!bar||!category||!command)return false;
+    const size_t n=(size_t)(bar-pair);
+    return strlen(category)==n&&!strncmp(pair,category,n)&&!strcmp(command,bar+1);
+}
+static bool commandIsOrdinaryEdit(const char* category,const char* command){
+    for(const char* pair:commandOrdinaryEdit)if(commandPairMatches(pair,category,command))return true;
+    return false;
+}
+static bool commandUsesUIDialog(const char* category,const char* command){
+    for(const char* pair:commandUIDialog)if(commandPairMatches(pair,category,command))return true;
+    return false;
+}
+static const char* commandRefusalReason(const char* category,const char* command){
+    if(commandIsOrdinaryEdit(category,command))return "project_bound_ui_command_required";
+    for(const char* cat:commandDiskCategory)if(!strcmp(category,cat))return "command_refused_disk_or_lifecycle";
+    for(const char* pair:commandDiskLifecycle)
+        if(commandPairMatches(pair,category,command))return "command_refused_disk_or_lifecycle";
+    if(!strcmp(category,"Macro")&&!strncmp(command,"Export ",7))return "command_refused_disk_or_lifecycle";
+    return commandUsesUIDialog(category,command)?"command_requires_ui_dialog":"command_effect_unverified";
+}
+
 static bool commandNameLooksModal(const char* command){
     if(!command)return true;
     return false;   // category-aware rules below; the name alone cannot decide
@@ -355,6 +368,11 @@ static void queryCommandState(FILE* f,const char* payload){
     if(!parseCommandPayload(payload,category,sizeof(category),command,sizeof(command))){
         controlError(f,"invalid_command_payload");return;
     }
+    if(isMixerHistoryCategory(category)){
+        fputs("\"ok\":true,\"read_only\":true,\"commands_executed\":false,\"enabled\":null,"
+              "\"raw_tresult\":null,\"reason\":\"state_query_can_execute_the_step\",\"category\":",f);
+        jsonString(f,category);fputs(",\"command\":",f);jsonString(f,command);fputc('}',f);return;
+    }
     BridgeUnknown* service=nullptr;
     Result r=slot<Lookup>(liveBroker,3)(liveBroker,commandServiceID,reinterpret_cast<void**>(&service));
     if(r!=OK||!service){if(service)service->release();controlError(f,"command_service_unavailable");return;}
@@ -365,7 +383,10 @@ static void queryCommandState(FILE* f,const char* payload){
     if(state==0||state==1)fputs(state==0?"true":"false",f);else fputs("null",f);
     fprintf(f,",\"state_kind\":\"enabled_check_not_toggle_or_playback_state\","
               "\"wire_grammar\":\"percent_decoded_v1\","
-              "\"modal_risk\":%s",commandIsDenied(category,command)?"true":"false");
+              "\"modal_risk\":%s",commandUsesUIDialog(category,command)?"true":"false");
+    if(commandIsDenied(category,command)){
+        fputs(",\"worker_refusal_reason\":",f);jsonString(f,commandRefusalReason(category,command));
+    }
     service->release();fputc('}',f);
 }
 
@@ -482,11 +503,17 @@ static const int armDispatchOk=0,armDispatchSlotBusy=1,armDispatchThreadUnavaila
 static int armPendingDispatch(const char* category,const char* command,unsigned long long requestId,int* stateBeforeOut){
     using Lookup=Result(*)(void*,const unsigned char*,void**);
     using State=Result(*)(void*,const char*,const char*);
+    if(isMixerHistoryCategory(category))return armDispatchCommandDisabled;
     if(stateBeforeOut)*stateBeforeOut=0;
     // Build 46: the copy below goes into fixed 128/192-byte slots. Every caller bounds its names today, but with the
     // 8 KiB mailbox read lifted to kWireBytes the bound is enforced here as well: refused before anything is armed.
     if(!category||!command||strnlen(category,sizeof(pendingDispatchCategory))>=sizeof(pendingDispatchCategory)||
        strnlen(command,sizeof(pendingDispatchCommand))>=sizeof(pendingDispatchCommand))return armDispatchNameTooLong;
+    // Generic workers (including dialog leases) have no project witness at dispatch time.
+    if(commandIsOrdinaryEdit(category,command)){
+        if(stateBeforeOut)*stateBeforeOut=-1;
+        return armDispatchCommandDisabled;
+    }
     int expected=dispatchIdle;
     if(!pendingDispatchState.compare_exchange_strong(expected,dispatchPreparing,std::memory_order_acq_rel))return armDispatchSlotBusy;
     BridgeUnknown* service=nullptr;
@@ -507,15 +534,16 @@ static int armPendingDispatch(const char* category,const char* command,unsigned 
     return posted?armDispatchOk:armDispatchThreadUnavailable;
 }
 
+static void dispatchMixerHistoryOnce(FILE*,const char*);
 static void dispatchCommand(FILE* f,unsigned long long requestId,const char* payload){
     char category[128]={},command[192]={};
     if(!parseCommandPayload(payload,category,sizeof(category),command,sizeof(command))){
         controlError(f,"invalid_command_payload");return;
     }
-    if(commandIsDenied(category,command)){
-        // Refused by name, before touching the service. The caller may rephrase the
-        // command, but it may not risk a modal window on a shared live host.
-        fputs("\"ok\":false,\"error\":\"command_refused_as_modal_risk\",\"category\":",f);
+    if(isMixerHistoryCategory(category)){dispatchMixerHistoryOnce(f,command);return;}
+    if(commandIsOrdinaryEdit(category,command)||commandIsDenied(category,command)){
+        fputs("\"ok\":false,\"error\":",f);jsonString(f,commandRefusalReason(category,command));
+        fputs(",\"category\":",f);
         jsonString(f,category);fputs(",\"command\":",f);jsonString(f,command);
         // A DISTINCT WORD PER PATH, and this is the fix for a measured ambiguity: `dispatched:false`
         // used to appear on THREE different paths -- here, on the slot-busy refusal, and on the
@@ -523,7 +551,7 @@ static void dispatchCommand(FILE* f,unsigned long long requestId,const char* pay
         // dispatched nothing" were typographically identical, and a lane had to design an experiment to
         // tell them apart. The unqualified boolean is kept for compatibility and is now DERIVED from
         // the word, so the two can never disagree.
-        fputs(",\"dispatch_outcome\":\"REFUSED_MODAL_RISK_nothing_was_queued_and_nothing_ran\","
+        fputs(",\"dispatch_outcome\":\"REFUSED_BY_POLICY_nothing_was_queued_and_nothing_ran\","
               "\"dispatched\":false,\"project_untouched_by_this_request\":true}",f);
         return;
     }

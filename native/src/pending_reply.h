@@ -25,7 +25,7 @@ class BridgePendingReply {
     };
     std::unique_ptr<FILE,FinishJournal> finish_;
     bool allowSlot_=false,allowVolume_=false,strictSlot_=false,failedJournal_=false,needsError_=false;
-    unsigned long long commitUs_=0;
+    unsigned long long commitUs_=0, lastCommittedSlot_=0;
     const char* build_=nullptr;
     bool finishBeforeStage(const wchar_t*temp) noexcept {
         if(finish_){
@@ -33,6 +33,7 @@ class BridgePendingReply {
             failedJournal_=!FinishJournal::drain(finish_.release());
             commitUs_=nowUs()-t;
             needsError_=failedJournal_&&strictSlot_;
+            if (strictSlot_) lastCommittedSlot_ = failedJournal_ ? 0 : id_;
         }
         // No successful slot result may be staged or renamed on a failed
         // commit. Rewrite only a private, not-yet-staged temp. If that fails,
@@ -63,6 +64,7 @@ public:
         return true;
     }
     bool hasAfterJournal()const noexcept{return bool(finish_);}
+    unsigned long long lastCommittedSlot() const noexcept { return lastCommittedSlot_; }
     bool postJournalFailed()const noexcept{return failedJournal_;}
     unsigned long long postJournalUs()const noexcept{return commitUs_;}
     bool pending() const { return id_ != 0; }

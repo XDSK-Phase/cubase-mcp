@@ -14,14 +14,16 @@ inline bool selectionRow(const project_track_tree::Node&n){
  return n.track&&n.id&&n.selection.known&&n.selection.primary&&n.selection.vt&&n.selection.getter&&
         (!n.type.type||(n.type.verified&&n.type.primary==n.selection.primary));
 }
-inline bool anchors(const project_track_tree::Frame&tree,const IDs&tracks,const IDs&parts,IDs&required,const char**reason=nullptr){
+inline bool anchors(const project_track_tree::Frame&tree,const IDs&tracks,const IDs&parts,IDs&required,const char**reason=nullptr,bool includeAudio=false){
  if(!tree.complete||tree.nodes.empty())return reject(reason,"selection_owner_target_tree_incomplete_or_empty");
  required=tracks;
  std::unordered_map<uintptr_t,const project_track_tree::Node*> partRows;
  if(!parts.empty())for(const auto&n:tree.nodes)if(!n.track)partRows.emplace(n.id,&n);
  for(auto id:parts){
   auto it=partRows.find(id);const auto*part=it==partRows.end()?nullptr:it->second;
-  if(!part||!part->type.verified||!part->type.type||strcmp(part->type.type->kind,"midi_part")||!part->parent)return reject(reason,"selection_owner_target_Part_type_or_parent_unqualified");
+  const auto kind=part&&part->type.verified&&part->type.type?part->type.type->kind:nullptr;
+  if(!kind||!part->parent||(strcmp(kind,"midi_part")&&(!includeAudio||(strcmp(kind,"audio_event")&&strcmp(kind,"audio_part")))))
+   return reject(reason,"selection_owner_target_Part_type_or_parent_unqualified");
   required.push_back(part->parent);
  }
  std::sort(required.begin(),required.end());required.erase(std::unique(required.begin(),required.end()),required.end());
@@ -62,7 +64,7 @@ static void emit(FILE*f,const IDs&proof){
  jsonString(f,proof.empty()?"unresolved":proof.front()?"explicit_active_project_unique_track_primary_in_owned_arrange_rows":"existing_priority1_or_single_project_priority2");
 }
 template<class RowLookup>static bool bindObserved(uintptr_t image,BridgeUnknown*project,uintptr_t focus,uintptr_t unit,uintptr_t expectView,uintptr_t expectStore,
-                  const IDs&tracks,const IDs&parts,unsigned priority,IDs&proof,RowLookup lookup,const char**reason=nullptr){
+                  const IDs&tracks,const IDs&parts,unsigned priority,IDs&proof,RowLookup lookup,const char**reason=nullptr,bool includeAudio=false){
  if(reason)*reason=nullptr;proof.clear();if(!project)return reject(reason,"selection_owner_target_project_absent");
  // Preserve the original foreground path, including the two-project #151 result.
  // Only the additional background route needs the independent row-ownership witness.
@@ -71,7 +73,7 @@ template<class RowLookup>static bool bindObserved(uintptr_t image,BridgeUnknown*
  if(!roots.available||roots.busy||roots.blocked||roots.activeRoot!=root||roots.count<1||
     registry.brokerRoot()!=root||!registry.brokerAvailable()||!trackFolderBinderProfile(image))return reject(reason,"selection_owner_active_registry_or_binder_profile_unqualified");
  auto tree=project_track_tree::capture(project,true);IDs required,primaries;
- if(!anchors(tree,tracks,parts,required,reason))return false;
+ if(!anchors(tree,tracks,parts,required,reason,includeAudio))return false;
  for(const auto&n:tree.nodes)if(std::binary_search(required.begin(),required.end(),n.id))primaries.push_back(n.selection.primary);
  UnitOwnedList views,lists;const char*why=nullptr;
  if(!project_arrange_views::read(image,unit,focus,nativeWindowContextRead,views,why))return reject(reason,"selection_owner_arrange_views_unavailable");
@@ -118,10 +120,10 @@ template<class RowLookup>static bool bindObserved(uintptr_t image,BridgeUnknown*
  proof.swap(witness);return true;
 }
 static bool bind(uintptr_t image,BridgeUnknown*project,uintptr_t focus,uintptr_t unit,uintptr_t expectView,uintptr_t expectStore,
-                 const IDs&tracks,const IDs&parts,unsigned priority,IDs&proof,const char**reason=nullptr){
+                 const IDs&tracks,const IDs&parts,unsigned priority,IDs&proof,const char**reason=nullptr,bool includeAudio=false){
  using Lookup=void*(*)(void*,void*);
  return bindObserved(image,project,focus,unit,expectView,expectStore,tracks,parts,priority,proof,[&](uintptr_t list,uintptr_t primary){
   return (uintptr_t)((Lookup)(image+0x37deaa0))((void*)list,(void*)primary);
- },reason);
+ },reason,includeAudio);
 }
 }

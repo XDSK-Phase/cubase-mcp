@@ -19,9 +19,38 @@ static void setMixerSoloTransition(FILE*f,void*channels,unsigned long long reque
  BridgeUnknown*project=pluginCurrentProjectIdentity();void*ch=pluginResolveChannel(channels,serial);if(!project||!ch){if(project)project->release();controlError(f,"mixer_Solo_target_unavailable_no_setter");return;}
  BridgeUnknown*p=parameterInScope(ch,"solo",nullptr,0,nullptr);BridgeUnknown*id=p?pluginStandardIdentity(p):nullptr;auto done=[&](){if(id)id->release();if(p)p->release();project->release();};if(!p||!id){done();controlError(f,"mixer_Solo_parameter_unavailable_no_setter");return;}
  NativeTransportState transport;const char*why=nullptr;if(!readNativeTransport(transport,&why)){done();controlError(f,"mixer_Solo_transport_unreadable_no_setter");return;}
- auto context=[&](){NativeTransportState t;auto now=runtime.snapshot();auto b=runtime.brokerRoot();auto q=pluginResolveChannel(channels,serial);BridgeUnknown*again=q?parameterInScope(q,"solo",nullptr,0,nullptr):nullptr;BridgeUnknown*identity=again?pluginStandardIdentity(again):nullptr;bool same=identity&&identity==id;if(identity)identity->release();if(again)again->release();return same&&q==ch&&pluginSameProject(project)&&nativeActivationSameRegistry(active,now)&&runtime.brokerAvailable()&&b==root&&!collectNativeEditPending(NativeEditConflictDomain::MixerParameter).any()&&readNativeTransport(t,&why)&&transportHeld(t,transport);};
- Frame before=capture(channels),again=capture(channels);bool automation=true;for(auto&c:before.channels){auto w=find(c,"automation_write");if(!w||!w->available||w->raw!=0)automation=false;}
- if(!(before==again)||hash(before)!=token||instrumentLoadRaw(p)!=expected||!automation||!context()){done();controlError(f,"mixer_Solo_full_frame_expected_or_context_changed_no_setter");return;}
+ const char* failedContext=nullptr;
+ auto context=[&](){
+  NativeTransportState t;auto now=runtime.snapshot();auto b=runtime.brokerRoot();auto q=pluginResolveChannel(channels,serial);
+  BridgeUnknown*again=q?parameterInScope(q,"solo",nullptr,0,nullptr):nullptr;
+  BridgeUnknown*identity=again?pluginStandardIdentity(again):nullptr;
+  bool same=identity&&identity==id;if(identity)identity->release();if(again)again->release();
+  failedContext=!same?"target_parameter":q!=ch?"target_channel":!pluginSameProject(project)?"project":
+   !nativeActivationSameRegistry(active,now)?"registry":(!runtime.brokerAvailable()||b!=root)?"broker":
+   collectNativeEditPending(NativeEditConflictDomain::MixerParameter).any()?"pending":
+   !readNativeTransport(t,&why)?"transport_read":!transportHeld(t,transport)?"transport_changed":nullptr;
+  return failedContext==nullptr;
+ };
+ Frame before=capture(channels),again=capture(channels);
+ bool writeOn=false;
+ for(const auto&c:before.channels){
+  const auto* w=find(c,"automation_write");
+  if(w&&w->available&&w->raw==1)writeOn=true;
+ }
+ const char* failedGuard=!before.complete||!again.complete?"incomplete_capture":
+  !(before==again)?"unstable_capture":hash(before)!=token?"expected_frame":
+  instrumentLoadRaw(p)!=expected?"target_raw":!context()?failedContext:nullptr;
+ if(failedGuard){
+  fputs("\"ok\":false,\"error\":\"mixer_Solo_full_frame_expected_or_context_changed_no_setter\","
+        "\"mutation_submitted\":false,\"setter_calls\":0,\"solo_guard\":{\"failed\":",f);
+  jsonString(f,failedGuard);
+  fprintf(f,",\"expected_frame\":\"%016llx\",\"observed_frame\":\"%016llx\","
+            "\"first_complete\":%s,\"second_complete\":%s,\"first\":",
+          token,(unsigned long long)hash(before),before.complete?"true":"false",again.complete?"true":"false");
+  emitProbe(f,before);
+  if(!(before==again)){fputs(",\"second\":",f);emitProbe(f,again);}
+  fputs("}}",f);done();return;
+ }
  if(!allowPeerSolo){
   fputs(R"("ok":true,"status":"no_change","mutation_submitted":false,"setter_calls":0,"requested_state_already_observed":true})",f);
   done();return;
@@ -32,5 +61,6 @@ static void setMixerSoloTransition(FILE*f,void*channels,unsigned long long reque
  slot<void(*)(void*,bool)>(p,15)(p,true);slot<void(*)(void*,float,bool)>(p,29)(p,value,true);slot<void(*)(void*,bool)>(p,15)(p,false);
  Frame after=capture(channels),settled=capture(channels);std::vector<Effect>effects;bool stable=after==settled;bool accepted=stable&&context()&&transition(before,after,serial,value,effects,allowPeerSolo)&&instrumentLoadRaw(p)==value;
  fprintf(j,"{\"request\":%llu,\"kind\":\"mixer_Solo_same_callback_transition\",\"phase\":\"after\",\"verified\":%s,\"frame\":",requestId,accepted?"true":"false");emit(j,after);fputs(",\"linked_channel_changes\":",j);emitEffects(j,effects);fputs(",\"linked_mute_changes\":",j);emitEffects(j,effects,true);fputs("}\n",j);bool complete=!ferror(j)&&fflush(j)==0&&_commit(_fileno(j))==0;fclose(j);
+ if(writeOn)fputs("\"automation_write_on\":true,\"automation_may_be_written\":true,",f);
  fprintf(f,"\"ok\":%s,\"mutation_submitted\":true,\"setter_calls\":1,\"native_compare_and_set\":true,\"after_raw\":%.9g,\"native_callback_complete_frame_guard\":true,\"native_Solo_transition_verified\":%s,\"journal_complete\":%s,\"before_frame\":",accepted&&complete?"true":"false",(double)instrumentLoadRaw(p),accepted?"true":"false",complete?"true":"false");emit(f,before);fputs(",\"after_frame\":",f);emit(f,after);fputs(",\"linked_channel_changes\":",f);emitEffects(f,effects);fputs(",\"linked_mute_changes\":",f);emitEffects(f,effects,true);fputs(",\"explicit_vs_implicit_mute_distinguished\":false,\"human_concurrency_proven\":false,\"whole_scene_atomic\":false,\"automatic_retry_or_compensation\":false,\"native_Undo_claimed\":false,\"error\":",f);jsonString(f,accepted&&complete?nullptr:"mixer_Solo_transition_unverified_preserve_observed_frames_no_retry");fputc('}',f);done();
 }

@@ -57,7 +57,7 @@ static bool stripSameCompleteControlled(void*channels,unsigned long long request
  auto fail=[&](const char*message){if(error&&!*error)*error=message;return false;};
  if(!original||!original->complete||!stripSameIdentity(channels))return fail("strip_state_completion_original_or_identity_unavailable");
  StripStandardSnapshot current;
- if(!STRIP_RECEIPT_SNAPSHOT(r.held.controller,current,error)||!current.complete||current.count!=original->count)return fail("strip_state_completion_snapshot_unavailable");
+ if(!STRIP_RECEIPT_SNAPSHOT(r.held.controller,current,error)||!current.complete||!stripSnapshotShape(current,*original))return fail("strip_state_completion_snapshot_unavailable");
  // Validate the whole repair plan before the first additional write. Flag0 is
  // non-automatable, not read-only. Do not widen the public parameter edit policy.
  for(int i=0;i<original->count;++i){const auto&x=original->rows[i];auto*y=stripStandardRow(current,x.info.id);

@@ -105,11 +105,18 @@ static bool observeDetached(DetachedPart& output, const Part& source,
     if (!target.find.partContext) return false;
     target.cc = normalLeftPrimary(target.find.partContext, host);
     if (!nativeContextOwner(target.find.partContext, target.cc, (uintptr_t)primary, host)) return false;
-    part_endpoint_batch::capture(nullptr, host, target, target.first, false, false, detachedFrame);
-    part_endpoint_batch::capture(nullptr, host, target, target.second, false, false, detachedFrame);
-    row.policyNotes.emplace();
-    return target.first.complete && part_endpoint_batch::sameFrames(target.first, target.second)
-        && readOrdinaryNotes(target, host, *row.policyNotes);
+    // Two fresh endpoint/payload reads of this detached result only. Do not
+    // cache across the original Split, Add, Delete, Submit or a history step.
+    bool complete = false;
+    auto observe = [&] {
+        NativeRegionCacheScope regions;
+        part_endpoint_batch::capture(nullptr, host, target, target.first, false, false, detachedFrame);
+        part_endpoint_batch::capture(nullptr, host, target, target.second, false, false, detachedFrame);
+        row.policyNotes.emplace();
+        complete = target.first.complete && part_endpoint_batch::sameFrames(target.first, target.second)
+            && readOrdinaryNotes(target, host, *row.policyNotes);
+    };
+    return nativeGuardedWindow(observe, "part_split_detached_read") && complete;
 }
 
 static bool endpointsAndPayload(const Part& part, double start, double end, const Notes& expected,

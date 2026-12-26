@@ -11,13 +11,13 @@
 #include <unordered_set>
 #include <new>
 #include <stdexcept>
-struct ApxSpec{int action=0;uintptr_t id=0;double time=0,linearGain=0;}; // 1add 2value 3time 4both 5remove
+struct ApxSpec{int action=0;uintptr_t id=0;double time=0,linearGain=0;std::string inlineCurve;}; // 1add 2value 3time 4both 5remove 6shape
 struct ApxRequest{uint32_t expectedPid=0;uintptr_t expectedProject=0,expectedOwner=0;std::vector<ApxSpec> edits;std::string expectedSecondsKey;};
 struct ApxRow{uintptr_t id=0;double time=0;float value=0;uint32_t flags=0;uintptr_t propertyStore=0;int shape=0;uintptr_t shapeVT=0,interpolatorVT=0;float xyw[3]={};};
 struct ApxFrame{uintptr_t project=0,owner=0,collection=0,lane=0;int nativeKey=-1;bool complete=false;std::string secondsKey;std::vector<ApxRow>rows;};
 static bool apxPayloadEqual(const ApxRow&a,const ApxRow&b){return ! compat_pins::compare(&a.time,&b.time,sizeof(double))&&! compat_pins::compare(&a.value,&b.value,sizeof(float))&&a.flags==b.flags&&a.propertyStore==b.propertyStore&&a.shape==b.shape&&a.shapeVT==b.shapeVT&&a.interpolatorVT==b.interpolatorVT&&! compat_pins::compare(a.xyw,b.xyw,sizeof(a.xyw));}
 static bool apxFrameEqual(const ApxFrame&a,const ApxFrame&b){if(!a.complete||!b.complete||a.project!=b.project||a.owner!=b.owner||a.collection!=b.collection||a.lane!=b.lane||a.nativeKey!=b.nativeKey||a.secondsKey!=b.secondsKey||a.rows.size()!=b.rows.size())return false;for(size_t i=0;i<a.rows.size();++i)if(a.rows[i].id!=b.rows[i].id||!apxPayloadEqual(a.rows[i],b.rows[i]))return false;return true;}
-static const char*apxValidate(const ApxRequest&r){if(!r.expectedPid)return "automation_expected_pid_required";if(!r.expectedProject||!r.expectedOwner)return "automation_expected_project_and_owner_required";if(r.edits.empty()||r.edits.size()>size_t(bridge_ceiling::kRequestItems))return "automation_edit_count_invalid";std::unordered_set<uintptr_t>seen;seen.reserve(r.edits.size()*2);/* 52.1: hashed duplicate check (was quadratic) */for(size_t i=0;i<r.edits.size();++i){auto&e=r.edits[i];if(e.action<1||e.action>5)return "automation_action_invalid";if((e.action==1)!=(e.id==0))return "automation_add_requires_zero_id_other_actions_exact_nonzero_id";if((e.action==1||e.action==3||e.action==4)&&(!std::isfinite(e.time)||e.time<0||e.time>1000000))return "automation_context_time_invalid";if((e.action==1||e.action==2||e.action==4)&&(!std::isfinite(e.linearGain)||e.linearGain<0))return "automation_linear_gain_invalid";if((e.action==2||e.action==5)&&e.time!=0)return "automation_unused_time_must_be_zero";if((e.action==3||e.action==5)&&e.linearGain!=0)return "automation_unused_gain_must_be_zero";if(e.action!=1&&!seen.insert(e.id).second)return "automation_duplicate_point_id";}return nullptr;}
+static const char*apxValidate(const ApxRequest&r){if(!r.expectedPid)return "automation_expected_pid_required";if(!r.expectedProject||!r.expectedOwner)return "automation_expected_project_and_owner_required";if(r.edits.empty()||r.edits.size()>size_t(bridge_ceiling::kRequestItems))return "automation_edit_count_invalid";std::unordered_set<uintptr_t>seen;seen.reserve(r.edits.size()*2);/* 52.1: hashed duplicate check (was quadratic) */for(size_t i=0;i<r.edits.size();++i){auto&e=r.edits[i];if(e.action<1||e.action>6||(e.action==6&&e.inlineCurve.empty())||(e.action==5&&!e.inlineCurve.empty()))return "automation_action_invalid";if((e.action==1)!=(e.id==0))return "automation_add_requires_zero_id_other_actions_exact_nonzero_id";if((e.action==1||e.action==3||e.action==4)&&(!std::isfinite(e.time)||e.time<0||e.time>1000000))return "automation_context_time_invalid";if((e.action==1||e.action==2||e.action==4)&&(!std::isfinite(e.linearGain)||e.linearGain<0))return "automation_linear_gain_invalid";if((e.action==2||e.action>=5)&&e.time!=0)return "automation_unused_time_must_be_zero";if((e.action==3||e.action>=5)&&e.linearGain!=0)return "automation_unused_gain_must_be_zero";if(e.action!=1&&!seen.insert(e.id).second)return "automation_duplicate_point_id";}return nullptr;}
 static int apxRowIndex(const ApxFrame&f,uintptr_t id){for(size_t i=0;i<f.rows.size();++i)if(f.rows[i].id==id)return(int)i;return-1;}
 // Build 53 (B7 / Round 19 LOW): hashed id -> FIRST row index (apxRowIndex semantics) of one frame that is not modified
 // while the index is in use (a writer's before frame). Rebuilt when the frame object, its storage or its size differ.
@@ -44,6 +44,11 @@ template<class Request>static bool apxBuildExpected(const ApxFrame&before,const 
    if(e.action==1){auto row=canonical[i];row.id=0;added.push_back(row);continue;}
    auto it=e.id?at.find(e.id):at.end();if(it==at.end()||removed[it->second])return false;const size_t k=it->second;
    if(e.action==5){removed[k]=1;continue;}
+   if(!e.inlineCurve.empty()){
+    auto&dest=expected.rows[k];const auto&src=canonical[i];
+    dest.shape=src.shape;dest.shapeVT=src.shapeVT;dest.interpolatorVT=src.interpolatorVT;
+    memcpy(dest.xyw,src.xyw,sizeof(dest.xyw));
+   }
    if(e.action==2||e.action==4)expected.rows[k].value=canonical[i].value;if(e.action==3||e.action==4)expected.rows[k].time=canonical[i].time;}
   size_t w=0;for(size_t k=0;k<expected.rows.size();++k)if(!removed[k]){if(w!=k)expected.rows[w]=expected.rows[k];++w;}
   expected.rows.resize(w);expected.rows.insert(expected.rows.end(),added.begin(),added.end());
@@ -52,7 +57,7 @@ template<class Request>static bool apxBuildExpected(const ApxFrame&before,const 
 }
 #ifdef APX_BUILD_EXPECTED_REFERENCE
 template<class Request>static bool apxBuildExpectedReference(const ApxFrame&before,const Request&r,const std::vector<ApxRow>&canonical,ApxFrame&expected){
- if(!before.complete||canonical.size()!=r.edits.size())return false;try{expected=before;for(size_t i=0;i<r.edits.size();++i){auto&e=r.edits[i];if(e.action==1){auto row=canonical[i];row.id=0;expected.rows.push_back(row);continue;}int at=apxRowIndex(expected,e.id);if(at<0)return false;if(e.action==5){expected.rows.erase(expected.rows.begin()+at);continue;}if(e.action==2||e.action==4)expected.rows[at].value=canonical[i].value;if(e.action==3||e.action==4)expected.rows[at].time=canonical[i].time;}
+ if(!before.complete||canonical.size()!=r.edits.size())return false;try{expected=before;for(size_t i=0;i<r.edits.size();++i){auto&e=r.edits[i];if(e.action==1){auto row=canonical[i];row.id=0;expected.rows.push_back(row);continue;}int at=apxRowIndex(expected,e.id);if(at<0)return false;if(e.action==5){expected.rows.erase(expected.rows.begin()+at);continue;}if(!e.inlineCurve.empty()){auto&row=expected.rows[at];row.shape=canonical[i].shape;row.shapeVT=canonical[i].shapeVT;row.interpolatorVT=canonical[i].interpolatorVT;memcpy(row.xyw,canonical[i].xyw,sizeof(row.xyw));}if(e.action==2||e.action==4)expected.rows[at].value=canonical[i].value;if(e.action==3||e.action==4)expected.rows[at].time=canonical[i].time;}
  std::stable_sort(expected.rows.begin(),expected.rows.end(),[](const ApxRow&a,const ApxRow&b){return a.time<b.time;});return true;}catch(const std::bad_alloc&){expected.complete=false;return false;}catch(const std::length_error&){expected.complete=false;return false;}
 }
 #endif

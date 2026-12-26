@@ -39,10 +39,10 @@ def _plain_seconds(value: float) -> str:
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 
-def preflight_wav_source(path: str) -> dict[str, Any]:
+def preflight_wav_source(path: str, *, wide: bool = False) -> dict[str, Any]:
     """Check, before any native write, what the bridge's neon_riff::read_pcm + Input::open will demand.
 
-    Mirrors riff_pcm_preflight.hpp (complete RIFF, exactly one 16-byte PCM fmt chunk, 16/24-bit, consistent
+    Mirrors riff_pcm_preflight.hpp (complete RIFF, one PCM fmt or a qualified wide format, consistent
     block_align/byte_rate, non-empty aligned data, zero pad bytes) plus a regular, non-reparse file on a local
     fixed drive and at most two channels. Raises ValueError with a recovery hint; never contacts Cubase.
     Stage E r3: a mistyped path reached the native import and came back as an opaque refused write."""
@@ -68,8 +68,9 @@ def preflight_wav_source(path: str) -> dict[str, Any]:
     size = info.st_size
 
     def fail(why: str) -> None:
+        formats = "PCM 16/24/32-bit or IEEE 32/64-bit" if wide else "PCM 16- or 24-bit"
         raise ValueError(f"WAV source {path} is not importable headlessly: {why}. Cubase's headless import needs "
-                         "a complete RIFF/WAVE PCM 16- or 24-bit mono/stereo file; convert it first or pick another.")
+                         f"a complete RIFF/WAVE {formats} mono/stereo file; convert it first or pick another.")
 
     with p.open("rb") as stream:
         def read(at: int, n: int) -> bytes:
@@ -98,14 +99,24 @@ def preflight_wav_source(path: str) -> dict[str, Any]:
             if length & 1 and read(body + length, 1) != b"\x00":
                 fail("non-zero chunk pad byte")
             if tag == b"fmt ":
-                if fmt is not None or length != 16:
-                    fail("duplicate or non-16-byte fmt chunk (WAVE_FORMAT_EXTENSIBLE is not accepted)")
-                fmt = struct.unpack("<HHIIHH", read(body, 16))
-                code, channels, rate, byte_rate, align, bits = fmt
-                if code != 1:
+                if fmt is not None:
+                    fail("duplicate fmt chunk")
+                if length != 16 and not (wide and length in (18, 40)):
+                    fail("non-16-byte fmt chunk")
+                raw = read(body, length)
+                code, channels, rate, byte_rate, align, bits = struct.unpack_from("<HHIIHH", raw)
+                if length == 18 and any(raw[16:]):
+                    fail("unexpected format extension")
+                if length == 40:
+                    if (code != 0xfffe or struct.unpack_from("<HH", raw, 16) != (22, bits)
+                            or raw[26:] != bytes.fromhex("000000001000800000aa00389b71")):
+                        fail("invalid or unsupported extended WAV subformat")
+                    code = struct.unpack_from("<H", raw, 24)[0]
+                if code != 1 and not (wide and code == 3):
                     fail(f"format code {code} is not integer PCM")
-                if bits not in (16, 24):
-                    fail(f"{bits}-bit samples (only 16 or 24 bit)")
+                if bits not in ((32, 64) if code == 3 else ((16, 24, 32) if wide else (16, 24))):
+                    fail(f"{bits}-bit samples (unsupported encoding)")
+                fmt = code, channels, rate, byte_rate, align, bits
                 if not channels or not rate or channels * (bits // 8) != align or rate * align != byte_rate:
                     fail("inconsistent channels/sample_rate/block_align/byte_rate")
             elif tag == b"data":
@@ -146,7 +157,8 @@ def import_wav_headless(
 ) -> dict[str, Any]:
     """Import a same-rate PCM16/24 WAV (including JUNK-first WAVs) onto an explicit Audio track with zero dialogs."""
     cleaned = _validate_wav_path(source_path)
-    header = preflight_wav_source(cleaned)
+    wide = "wav_import_wide_v1" in (getattr(project, "capabilities", ()) or ())
+    header = preflight_wav_source(cleaned, wide=wide)
     if not isinstance(track_ref, str) or _HEX_REF.fullmatch(track_ref) is None:
         raise ValueError(f"Invalid Audio track_ref: {track_ref!r}.")
     sec_str = _plain_seconds(position_seconds)
@@ -168,6 +180,7 @@ def import_wav_headless(
         "headless": True,
         "native_dialog_invoked": False,
         "file_deleted": False,
+        "wav_import_wide": wide,
     }
     pre = None
     retain_ref = lambda f: f"retain_wav_import:{project.wire}:receipt_id={f('receipt_id')}"  # noqa: E731
@@ -199,6 +212,8 @@ def import_wav_headless(
         "dest_audio_path",
         "sample_rate",
         "bit_depth",
+        "project_sample_rate",
+        "source_sample_format",
         "event_ref",
         "start_seconds",
         "end_seconds",

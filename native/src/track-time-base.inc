@@ -11,7 +11,8 @@
 //     Toggle-Time-Base command switches to; not measured live). Any other value is reported raw.
 //   * a Part's owner container = MEditContext::owner (vt 0x61d4d78 slot 0xd0 = 0x1b72c50 `mov rax,[rcx+0x30]; ret`) of the
 //     context the Part's time is read through (MidiCensusFind::parentContext) -- the track's list node.
-// Read only: pointer reads under the guarded reader; no host call.
+// Primary owner path is read-only. The adjusted edit interface follows
+// the existing pinned QI in probeMidiTimeContext, never a guessed offset.
 namespace track_time_base {
 constexpr uintptr_t kEditContextVt = 0x61d4d78, kOwnerGetter = 0x1b72c50, kContainerSerializer = 0x31b9440;
 constexpr uintptr_t kContainers[] = {0x61d79a0, 0x61d82b0, 0x5fa2058};
@@ -22,7 +23,7 @@ static const Pin kPins[] = {
     {0x31b9452, ::compat_pins::tokens.k1329, 8},                                  // serializer -> 0x318dbe0
     {0x3434474, ::compat_pins::tokens.k1330, 10},                     // Type = first int
 };
-struct Result { bool ok = false; const char* error = "not_read"; int type = -1; uintptr_t container = 0, containerVt = 0; };
+struct Result { bool ok = false; const char* error = "not_read"; int type = -1; uintptr_t container = 0, containerVt = 0; bool parentDescriptor = false; };
 static const char* name(int type) { return type == 0 ? "musical" : type == 1 ? "linear" : nullptr; }
 static bool pins(uintptr_t image) {
     for (const auto& p : kPins) {
@@ -47,8 +48,25 @@ static Result ofContext(BridgeUnknown* context) {
     if (!context) { r.error = "part_context_unavailable"; return r; }
     if (!pins(image)) { r.error = "time_base_pin_mismatch"; return r; }
     uintptr_t vt = 0, getter = 0, owner = 0;
-    if (!nativeWindowContextRead((uintptr_t)context, &vt, 8) || vt != image + kEditContextVt ||
-        !nativeWindowContextRead(vt + 0xd0, &getter, 8) || getter != image + kOwnerGetter) { r.error = "edit_context_profile_mismatch"; return r; }
+    if (!nativeWindowContextRead((uintptr_t)context, &vt, 8)) { r.error="edit_context_unreadable"; return r; }
+    if (vt!=image+kEditContextVt) {
+      // find.parentContext is usually the adjusted interface. Its retained
+      // primary gives the owner and the independent native parent descriptor.
+      const auto probe=probeMidiTimeContext(context,(const unsigned char*)image);
+      if (probe.error || !probe.owner_read) { r.error="edit_context_profile_mismatch"; return r; }
+      r=ofContainer(image,probe.owner_id);
+      const auto& s=probe.time_snapshot;
+      const auto& d=s.legacy.descriptor58; const auto& o=s.origin.descriptor88;
+      const bool musical=d.kind==0 && d.kind==o.kind && d.payload8==o.payload8 &&
+        d.payload16==o.payload16 && s.descriptor58Payload8.observed;
+      if (s.legacy.available && s.origin.observed && s.originLayoutPinned && s.origin.coordinate==0 &&
+          (musical || midi_part_tick::linearSecondsProfile(s))) {
+        if (r.ok && r.type!=(int)d.kind) { r.ok=false; r.error="parent_time_base_conflict"; return r; }
+        if (!r.ok) { r.parentDescriptor=true; r.type=(int)d.kind; r.ok=true; r.error=nullptr; }
+      }
+      return r;
+    }
+    if (!nativeWindowContextRead(vt + 0xd0, &getter, 8) || getter != image + kOwnerGetter) { r.error = "edit_context_profile_mismatch"; return r; }
     if (!nativeWindowContextRead((uintptr_t)context + 0x30, &owner, 8)) { r.error = "context_owner_unreadable"; return r; }
     return ofContainer(image, owner);
 }
@@ -56,7 +74,10 @@ static void emit(FILE* f, const Result& r) {
     if (!r.ok) { fputs("{\"value\":null,\"error\":", f); jsonString(f, r.error); fputc('}', f); return; }
     const char* n = name(r.type);
     fputs("{\"value\":", f); if (n) fprintf(f, "\"%s\"", n); else fputs("null", f);
-    fprintf(f, ",\"domain_type\":%d,\"container_vtable_rva\":\"%llx\",\"source\":\"owner container Domain.Type (+0x38); 0=musical (static), 1=linear (inferred)\"}",
+    if (r.parentDescriptor) {
+      fprintf(f,",\"domain_type\":%d,\"source\":\"pinned_parent_edit_context_descriptor\"}",r.type); return;
+    }
+    fprintf(f, ",\"domain_type\":%d,\"container_vtable_rva\":\"%llx\",\"source\":\"owner container Domain.Type (+0x38); 0=musical, 1=linear\"}",
             r.type, (unsigned long long)r.containerVt);
 }
 }  // namespace track_time_base

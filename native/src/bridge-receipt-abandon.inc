@@ -16,6 +16,7 @@ struct Resolved { std::string kind; unsigned long long receipt = 0; std::string 
 static bool clearKind(const char* kind, unsigned long long id) {
     auto is = [&](const char* k) { return kind && !strcmp(kind, k); };
     if (is("ordinary_plugin_clear_unknown")) { releasePluginOrdinaryClearPending(); return true; }
+    if (is("plugin_editor")) return p0_background_plugin_load::abandonEditor(id);
     if (is("scoped_suppress_editor_load")) { p0_background_plugin_load::clear(); return true; }
     if (is("insert_slot_bypass")) { p0_insert_slots::cleanup(); return true; }
     if (is("insert_slot_power")) { p0_insert_power::cleanup(); return true; }
@@ -112,6 +113,18 @@ static std::vector<Resolved> resolveClosed() {
         registryOk = registry.available && registry.count >= 0;
     }
     if (!registryOk || !report.captureStable || report.overflow) return done;
+    // Editors do not participate in write conflicts. Sweep the explicitly owned GUI
+    // lease here without registering it as a pending mixer/project write.
+    if (!reportHook()) {
+        using namespace p0_background_plugin_load;
+        const auto& editor = editorOwned();
+        if (editor) {
+            const auto id = editor->number;
+            const auto root = editor->request.scope.root;
+            if (editorProjectOpen(root) == 0 && editorProjectOpen(root) == 0 && clearKind("plugin_editor", id))
+                done.push_back({"plugin_editor", id, "editor_project_closed"});
+        }
+    }
     for (unsigned i = 0; i < report.count && i < 64; ++i) {
         const auto& row = report.rows[i];
         if (row.resolvedRoot || !ownerClosed(row.error) || !row.spec.kind) continue;

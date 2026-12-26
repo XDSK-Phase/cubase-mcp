@@ -26,6 +26,9 @@ struct Request {
     // D151 (plugin_target_identity_v1): Clear only, optional. Standard FUnknown identity of the device the caller
     // means to remove (the node token of its plugin_id). 0 = not given: the slot's current plug-in of class `cid`.
     unsigned long long expectedInstance = 0;
+    // Optional on a guarded Synth load. The existing pid/root and slot bind the origin.
+    char previousClass[33]{};
+    plugin_target_guard::Guard previous;
 };
 
 inline bool parse(std::string_view text, Request& request) {
@@ -97,6 +100,19 @@ inline bool parse(std::string_view text, Request& request) {
     if(operation=="insert_plugin_suppress_editor_window" && text=="suppress_editor_window=1:require_empty=1"){
         request.requireEmpty=true;
         return true;
+    }
+    if (operation == "load_instrument_suppress_editor_window" && text != "suppress_editor_window=1") {
+        auto& guard = request.previous;
+        if (!consume(text, "suppress_editor_window=", field) || field != "1" ||
+            !consume(text, "prior_cid=", field) || !hexField(field, 32, 32) ||
+            field.find_first_not_of('0') == field.npos) return false;
+        memcpy(request.previousClass, field.data(), 32);
+        if (!consume(text, "node=", field) || !number(field, 16, guard.node) ||
+            !consume(text, "controller=", field) || !number(field, 16, guard.controller) || !text.empty()) return false;
+        guard.pid = scope.pid;
+        guard.root = scope.root;
+        guard.present = true;
+        return guard.complete();
     }
     return text == "suppress_editor_window=1";
 }

@@ -393,14 +393,20 @@ def analyze_wav_timbre(source: Path | bytes | memoryview, *, max_seconds: float 
         mono_ov = ch_a
         stereo_info = None
 
+    # The envelope and spectrum use the same low-cost preview. Keep
+    # the legacy value, but make its window and sampling explicit.
+    sampling = dict(peak_basis="timbre_overview", overview_stride_frames=stride,
+                    overview_frames=overview_count, overview_channels=min(2,channels),
+                    overview_span_frames=avail_frames)
     if peak <= 1e-7:
         return {
+            **sampling,
             "silent": True,
             "peak_dbfs": None,
             "rms_dbfs": None,
             "duration_seconds": round(hdr["duration_seconds"], 3),
             "analyzed_seconds": round(avail_frames / rate, 3),
-            "summary": "silent audio (no measurable signal)",
+            "summary": "No measurable signal in the timbre overview.",
         }
 
     # Block RMS envelope (~20 ms blocks over overview samples)
@@ -542,16 +548,17 @@ def analyze_wav_timbre(source: Path | bytes | memoryview, *, max_seconds: float 
         ch_tag = f"{channels}ch"
     parts = [f"{brightness} {envelope} {ch_tag}"]
     if peak_dbfs is not None and rms_dbfs is not None:
-        parts.append(f"peak {peak_dbfs} dBFS, active RMS {rms_dbfs} dBFS")
+        parts.append(f"overview peak {peak_dbfs} dBFS, active RMS {rms_dbfs} dBFS")
     if centroid_hz > 0:
         parts.append(f"centroid {int(round(centroid_hz))} Hz")
     parts.append(f"sub/bass {round(low_total)}%, mid {round(bands_pct['low_mid'] + bands_pct['high_mid'])}%, high {round(bands_pct['high'])}%")
     if pitch is not None:
         parts.append(f"tonal ~{pitch[1]} ({pitch[0]} Hz)")
     if clipping > 0:
-        parts.append("near-0 dBFS clipping detected")
+        parts.append("near full scale in overview")
 
     out: dict[str, Any] = {
+        **sampling,
         "silent": False,
         "peak_dbfs": peak_dbfs,
         "rms_dbfs": rms_dbfs,

@@ -58,6 +58,9 @@ def execute(session, scope, cap, before, result, command, checkpoint, inspect, *
             return False
         step.update(request_id=str(response.get("id")), error=response.get("error"),
                     receipt_released=response.get("receipt_released") is True)
+        if response.get("error") == "restore_accepted_but_state_unchanged":
+            result.update(restore_ignored=True, receipt_pending=True,
+                          restore_error="Restore was accepted but the changed state remained. No second setter was sent.")
         if reason == "retain":
             result["retain_request_id"] = step["request_id"]
         if response.get("ok") is True and step["receipt_released"]:
@@ -84,7 +87,7 @@ def execute(session, scope, cap, before, result, command, checkpoint, inspect, *
         applied = session.call(command, writes=True, checkpoint=checkpoint)
         result.update(request_id=str(applied.get("id")), after=applied.get("after"))
         result["native"] = {k: applied[k] for k in (
-            "result_unknown", "state_setter_called", "host_dirty_notification_accepted",
+            "foreground_window_unchanged", "result_unknown", "state_setter_called", "host_dirty_notification_accepted",
             "component_setState_calls", "controller_setComponentState_calls", "controller_setState_calls",
             "component_result", "controller_component_result", "controller_result",
             "controller_setComponentState_not_supported", "component_setState_native_result",
@@ -111,14 +114,14 @@ def execute(session, scope, cap, before, result, command, checkpoint, inspect, *
         if verified:
             settle(retain, "retain")
         elif applied and applied.get("receipt_id") == rid and not applied.get("result_unknown"):
-            if not settle(undo, "restore_once"):
+            if not settle(undo, "restore_once") and not result.get("restore_ignored"):
                 # setComponentState may fail during restore too, even after the processor returned
                 # to its original bytes. This path only observes the exact original twice.
                 settle(release, "release_if_original")
         else:
             settle(release, "release_if_original")
         final = observe()
-        if not result["receipt_released"] and final and _matches(original, final) is False:
+        if not result.get("restore_ignored") and not result["receipt_released"] and final and _matches(original, final) is False:
             # No further writes to the plug-in. Native retain validates the active project, instance,
             # receipt id and complete last owned frame. Never release a foreign or diverged frame.
             if (applied and applied.get("receipt_id") == rid and not applied.get("result_unknown")
@@ -139,6 +142,8 @@ def execute(session, scope, cap, before, result, command, checkpoint, inspect, *
                 result.update(receipt_pending=True, retryable=False)
             result.update(outcome="receipt_pending",
                           settlement_error="Unable to confirm release of this exact receipt. Inspect before retrying.")
+            if result.get("restore_ignored"):
+                result.update(outcome="restore_ignored", settlement_error=result["restore_error"])
             result.setdefault("error", result["settlement_error"])
         elif verified and final and stable is True:
             result.update(outcome="applied" if same_original is not True else "already_current", status="applied")

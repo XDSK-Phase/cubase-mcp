@@ -38,31 +38,59 @@ static bool capture(BridgeUnknown*p,Snapshot&o){
  return true;
 }
 static bool sameSnapshot(const Snapshot&a,const Snapshot&b,bool history=true){return midi_part_create::sameSnapshot(a,b,history);}
-static bool parse(const char*arg,Request&r){
- unsigned long long root=0;char policy[24]{},targets[1024]{};int n=0;
- if(!arg||strlen(arg)>1200||sscanf(arg,"expected_pid=%u:expected_root=%llx:content_policy=%23[^:]:targets=%1023s%n",&r.pid,&root,policy,targets,&n)!=4||arg[n]||!r.pid||!root)return false;
- if(!strcmp(policy,"include_contents"))r.includeContents=true;else if(strcmp(policy,"empty_only"))return false;r.root=root;
- std::string raw=targets;size_t at=0;while(at<raw.size()){
+static bool parse(const char*arg,Request&r,bool readBounds=false){
+ unsigned long long root=0;char policy[24]{};int n=0;
+ if(!arg||strlen(arg)>=bridge_ceiling::kWireBytes)return false;
+ if(readBounds){
+  if(sscanf(arg,"expected_pid=%u:expected_root=%llx:targets=%n",&r.pid,&root,&n)!=2)return false;
+ }else{
+  if(sscanf(arg,"expected_pid=%u:expected_root=%llx:content_policy=%23[^:]:targets=%n",&r.pid,&root,policy,&n)!=3)return false;
+  if(!strcmp(policy,"include_contents"))r.includeContents=true;else if(strcmp(policy,"empty_only"))return false;
+ }
+ if(!n||!arg[n]||!r.pid||!root)return false;
+ r.root=root;
+ std::unordered_set<uintptr_t>seen;std::string raw=arg+n;size_t at=0;while(at<raw.size()){
   size_t end=raw.find(';',at);if(end==std::string::npos)end=raw.size();auto item=raw.substr(at,end-at);auto sep=item.find('@');
-  if(sep==std::string::npos||!sep||sep>16||r.targets.size()>=8)return false;
+  if(sep==std::string::npos||!sep||sep>16||r.targets.size()>=size_t(bridge_ceiling::kRequestItems))return false;
   auto id=item.substr(0,sep);for(char c:id)if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return false;
   Target t;t.id=(uintptr_t)strtoull(id.c_str(),nullptr,16);char canonical[32];snprintf(canonical,sizeof(canonical),"%llx",(unsigned long long)t.id);
-  if(!t.id||id!=canonical||!midi_part_create::pathParse(item.substr(sep+1),t.path)||contains(r,t.id))return false;
+  if(!t.id||id!=canonical||!seen.insert(t.id).second)return false;
+  const auto path=item.substr(sep+1);
+  if(!pssExplicitPath(("part_path="+path).c_str()))return false;
+  size_t from=0;
+  while(from<path.size()){
+   auto dot=path.find('.',from);if(dot==std::string::npos)dot=path.size();
+   if(dot==from||dot-from>7||(dot-from>1&&path[from]=='0'))return false;
+   const auto index=strtoul(path.c_str()+from,nullptr,10);
+   if(index>=bridge_ceiling::kChildrenPerNode)return false;
+   t.path.push_back((unsigned)index);from=dot+1;
+  }
   r.targets.push_back(std::move(t));at=end+1;if(end!=raw.size()&&at==raw.size())return false;
  }
- char prefix[160];snprintf(prefix,sizeof(prefix),"expected_pid=%u:expected_root=%llx:content_policy=%s:targets=",r.pid,root,policy);
+ char prefix[160];
+ if(readBounds)snprintf(prefix,sizeof(prefix),"expected_pid=%u:expected_root=%llx:targets=",r.pid,root);
+ else snprintf(prefix,sizeof(prefix),"expected_pid=%u:expected_root=%llx:content_policy=%s:targets=",r.pid,root,policy);
  return !r.targets.empty()&&std::string(arg)==std::string(prefix)+raw;
 }
 static bool resolve(BridgeUnknown*p,const Request&r,const Snapshot&s,std::vector<std::unique_ptr<Lease>>&leases,const char*&error){
  error="fresh_concrete_MIDI_Part_path_and_identity_required";auto h=(const unsigned char*)GetModuleHandleW(nullptr);
- for(auto&t:r.targets){const project_track_tree::Node*node=nullptr;for(auto&n:s.tree.nodes)if(n.id==t.id&&n.path==t.path)node=&n;
-  if(!node||node->track||!node->type.verified||strcmp(node->type.type->kind,"midi_part"))return false;
-  const track_folder::Music*music=nullptr;for(auto&m:s.music)if(m.part==t.id)music=&m;if(!music)return false;
+ std::unordered_map<uintptr_t,const project_track_tree::Node*> nodes;
+ std::unordered_map<uintptr_t,const track_folder::Music*> content;
+ for(auto&n:s.tree.nodes)if(n.id&&!n.track&&n.type.verified&&n.type.type&&!strcmp(n.type.type->kind,"midi_part"))
+    if(!nodes.emplace(n.id,&n).second)return false;
+ for(auto&m:s.music)if(!content.emplace(m.part,&m).second)return false;
+ std::vector<midi_batch_bind::Row> batch;batch.reserve(r.targets.size());
+ for(auto&t:r.targets){
+  auto it=nodes.find(t.id);if(it==nodes.end()||it->second->path!=t.path)return false;
+  auto mt=content.find(t.id);if(mt==content.end())return false;
+  const auto*music=mt->second;
   if(!r.includeContents&&music->frame->part.all.read.count){error="nonempty_Part_requires_explicit_include_contents";return false;}
-  auto lease=std::make_unique<Lease>();MidiNoteReadArgument a;a.hasPartId=true;a.partId=t.id;
-  if(!midiNoteTimeResolve(p,a,lease->find)||!lease->find.event||(uintptr_t)lease->find.event!=t.id||!lease->find.parentContext||!midiPartConcreteRole(lease->find.event,h))return false;
+  leases.push_back(std::make_unique<Lease>());batch.push_back({t.id,t.path,&leases.back()->find});
+ }
+ if(!midi_batch_bind::bind(p,h,batch))return false;
+ NativeRegionCacheScope regions;
+ for(const auto&lease:leases){
   auto context=probeMidiTimeContext(lease->find.parentContext,h);if(context.error||!context.owner_id){error="formal_Part_parent_time_context_unavailable";return false;}
-  leases.push_back(std::move(lease));
  }
  error=nullptr;return true;
 }
@@ -137,3 +165,97 @@ static void deleteMidiParts(FILE*f,unsigned long long id,const char*arg){using n
 static void controlDeletedMidiParts(FILE*f,const char*arg,bool inspect){using namespace midi_part_delete;char body[200]{};const char*action="inspect";if(!inspect){if(!arg){controlError(f,"explicit_receipt_control_required");return;}auto suffix=strrchr(arg,':');if(!suffix||strncmp(suffix,":action=",8)||(strcmp(suffix+8,"undo")&&strcmp(suffix+8,"retain")&&strcmp(suffix+8,"abandon"))||(size_t)(suffix-arg)>=sizeof(body)){controlError(f,"explicit_undo_retain_or_abandon_action_required");return;}memcpy(body,arg,suffix-arg);action=suffix+8;arg=body;}unsigned pid=0;uintptr_t root=0;uint64_t serial=0;if(!midiPartCreateControlRequest(arg,pid,root,serial,"receipt_id")||receipt.serial!=serial||receipt.root!=root||!receipt.project){controlError(f,"expected_PID_root_owned_receipt_mismatch_no_control");return;}auto&r=receipt;auto p=currentProjectOwned();const char*error=nullptr;void*h=p?checkedProjectHistory(p,&error):nullptr;bool active=p&&p==r.project&&(uintptr_t)p==root;auto now=std::make_unique<Snapshot>(),again=std::make_unique<Snapshot>();bool captured=active&&midi_part_delete::capture(p,*now)&&midi_part_delete::capture(p,*again);auto fresh=currentProjectOwned();bool rootSame=fresh==p;if(fresh)fresh->release();bool stable=captured&&rootSame&&midi_part_delete::sameSnapshot(*now,*again);bool historyExact=active&&h==r.history&&h&&partLengthHistoryTransitionBinary(h)&&!bridge_edit::historyBusy(slot<Flag>(h,14)(h))&&checkedProjectHistory(p,&error)==h&&r.entry&&bridge_edit::top<Entry>(h)==r.entry&&partLengthHistoryEntryState(r.entry,1);bool afterExact=stable&&r.after&&midi_part_delete::sameSnapshot(*r.after,*now,false);bool owned=ownedOnly();auto qualification=midi_part_create_core::eligibility(r.applied,r.unknown,r.afterStable,owned,historyExact,afterExact,r.verified);bool undoEligible=qualification.undo,retainEligible=qualification.retain;bool abandonEligible=r.unknown&&!r.applied;/* Same reasoning as the create path: abandon reads no native state, so it must not require an active
  project. A delete that went unknown and then lost its project had NO exit at all -- not undo, not retain,
  not abandon -- so the host refused work until it was restarted. */bool eligible=!strcmp(action,"undo")?undoEligible:!strcmp(action,"retain")?retainEligible:abandonEligible;if(inspect){fputs("\"targeted_part_refs\":",f);emitIds(f,r.targets);fputs(",\"deleted_part_refs\":",f);if(r.verified)emitIds(f,r.targets);else fputs("null",f);fputc(',',f);fprintf(f,"\"ok\":true,\"read_only\":true,\"receipt_id\":\"%016llx\",\"first_targeted_Part_ref\":\"%llx\",\"submitted_result_unknown\":%s,\"effect_verified\":%s,\"active_owned_root\":%s,\"two_complete_snapshots_stable\":%s,\"exact_owned_history_top_state1\":%s,\"full_after_snapshot_matches\":%s,\"exclusive_pending_owner\":%s,\"Undo_eligible\":%s,\"Retain_eligible\":%s,\"history_command_called\":false,\"receipt_modified\":false}",(unsigned long long)r.serial,(unsigned long long)r.created,r.unknown?"true":"false",r.verified?"true":"false",active?"true":"false",stable?"true":"false",historyExact?"true":"false",afterExact?"true":"false",owned?"true":"false",undoEligible?"true":"false",retainEligible?"true":"false");if(p)p->release();return;}if(!eligible){if(p)p->release();controlError(f,!strcmp(action,"abandon")?"abandon_requires_an_unknown_unapplied_receipt":!active?"owned_project_inactive_no_control":!r.applied||r.unknown?"removal_history_ownership_unknown_no_control":!strcmp(action,"retain")&&!r.verified?"known_removal_effect_unverified_no_Retain_inspect_owned_Undo_eligibility":!historyExact?"owned_history_top_state_changed_no_control":!afterExact?"deleted_Parts_or_protected_snapshot_changed_no_control":"other_pending_receipts_no_control");return;}if(!strcmp(action,"abandon")){/* ABANDONING A DELETE IS THE MOST DANGEROUS ABANDON THERE IS, so the reply says so. The receipt is unknown because a Submit was issued and its history entry could not be recognised, so the targeted Part containers and every note stored in them may ALREADY BE GONE. Clearing the receipt releases ownership so the global pending gate can reopen; no native call is made, nothing is restored, and no undo is attempted. Before this branch existed an unknown delete receipt had no exit of any kind: eligibility() requires !unknown for both undo and retain, and nothing else cleared it except host shutdown. */unsigned long long targetCount=(unsigned long long)r.targets.size();unsigned long long first=(unsigned long long)(r.targets.empty()?0:r.targets[0].id);bool projectVerified=active;if(projectVerified)r.clear();else{r.abandonNoRelease();r.targets.clear();}if(p)p->release();fprintf(f,"\"ok\":true,\"receipt_released\":true,\"history_command_called\":false,\"native_mutation_not_claimed\":true,\"may_have_deleted_the_targeted_Parts\":true,\"targeted_Part_count_at_abandon\":%llu,\"first_untracked_target_ref\":\"%llx\",\"owned_project_active_at_abandon\":%s,\"no_automatic_undo\":true,\"no_automatic_retry\":true,\"saved\":false,\"next_step\":\"An unconfirmed whole-Part delete may already have removed these containers and their stored notes, and this bridge no longer owns them. Inspect the project, and reopen the saved copy if that content is needed. This action restores nothing.\"}",targetCount,first,projectVerified?"true":"false");return;}if(!strcmp(action,"retain")){r.clear();p->release();fputs("\"ok\":true,\"receipt_released\":true,\"history_command_called\":false,\"project_content_changed\":false,\"saved\":false}",f);return;}r.unknown=true;r.applied=false;++r.revision;bool called=bridge_edit::step<Flag>(h,5);auto after=std::make_unique<Snapshot>();bool read=midi_part_delete::capture(p,*after);auto end=currentProjectOwned();bool sameRoot=end==p;if(end)end->release();bool restored=called&&read&&sameRoot&&midi_part_delete::sameSnapshot(*r.before,*after,false)&&checkedProjectHistory(p,&error)==h&&bridge_edit::top<Entry>(h)==r.previous&&bridge_edit::redo<Entry>(h)==r.entry&&partLengthHistoryEntryState(r.entry,2);fprintf(f,"\"ok\":%s,\"Undo_called\":true,\"native_Undo_return\":%s,\"deleted_Parts_restored_and_original_snapshot_verified\":%s,\"receipt_preserved\":%s,\"automatic_retry\":false,\"saved\":false,\"error\":",restored?"true":"false",called?"true":"false",restored?"true":"false",restored?"false":"true");jsonString(f,restored?nullptr:"owned_Undo_result_unknown_or_restore_unverified_no_replay");fputc('}',f);p->release();if(restored)r.clear();}
+
+// Bounds-only read. The target ID/path grammar is shared with delete; no
+// command, history transition or delete plan is constructed by this reader.
+namespace midi_part_batch_bounds {
+static bool bounds(BridgeUnknown*,const unsigned char*h,part_endpoint_batch::DynamicTarget&t,DynamicNormalLeftFrame&out){
+ return captureDynamicNormalLeftGeometryResolved(t.find.event,t.find.parentContext,t.find.partContext,h,out,false);
+}
+struct Value{
+ bool valid=false,ticks=false,linear=false;
+ double start=0,end=0,origin=0,first=0,last=0;
+};
+static void observe(FILE*f,const char*arg){
+ using namespace part_endpoint_batch;
+ midi_part_delete::Request r;
+ if(!arg||!midi_part_delete::parse(arg,r,true)||r.includeContents||r.pid!=GetCurrentProcessId()){
+   controlError(f,"explicit_current_Part_ID_and_path_pairs_required");return;
+ }
+ auto h=(const unsigned char*)GetModuleHandleW(nullptr);
+ auto project=currentProjectOwned();
+ if(!project||(uintptr_t)project!=r.root){if(project)project->release();controlError(f,"expected_active_root_mismatch");return;}
+ struct RootLease{BridgeUnknown*p;~RootLease(){p->release();}} projectLease{project};
+ std::vector<std::unique_ptr<midi_part_delete::Lease>>leases;
+ std::vector<midi_batch_bind::Row> batch;
+ std::vector<Value> values(r.targets.size());
+ for(const auto&t:r.targets){
+  leases.push_back(std::make_unique<midi_part_delete::Lease>());batch.push_back({t.id,t.path,&leases.back()->find});
+ }
+ if(!midi_batch_bind::bind(project,h,batch)){controlError(f,"fresh_Part_path_identity_membership_mismatch");return;}
+ bool finished=false;
+ auto window=[&]{
+  NativeRegionCacheScope regions;
+  if(!endpointAdditionBinary(h)||!normalLeftProfile(h)||
+      !nativeTimeRoundtripBinary(nullptr,timeSnapshotCandidateRead,(uintptr_t)h))return;
+  PositionTimeline timeline;bool timelineRead=false;
+  for(size_t i=0;i<batch.size();++i){
+   auto&item=batch[i];DynamicTarget t;auto&src=*item.find;
+   t.part=item.id;t.find.event=src.event;t.find.parentContext=src.parentContext;t.find.partContext=src.partContext;
+   src.event=src.parentContext=src.partContext=nullptr;
+   t.pc=normalLeftPrimary(t.find.parentContext,h);t.cc=normalLeftPrimary(t.find.partContext,h);
+   if(!t.pc||!t.cc)continue;
+   // A linear track stores time in seconds even if its payload is
+   // musical. Never feed a period to the native tick-context reader.
+   const auto parent=probeMidiTimeContext(t.find.parentContext,h);
+   if(parent.error||!parent.time_snapshot.legacy.available)continue;
+   if(parent.time_snapshot.legacy.descriptor58.kind==1){
+    if(!dynamicUnitSeconds(parent.time_snapshot)||parent.time_snapshot.origin.coordinate!=0)continue;
+    auto& frame=*t.first.frame;
+    if(!bounds(project,h,t,frame))continue;
+    const auto& part=frame.part;
+    auto& v=values[i]; v.start=part.all.partStart;v.end=frame.end;v.origin=frame.contentOrigin;
+    // Established getter formula, independent from the write planner.
+    // The time at each edge is projected separately through the live map.
+    v.valid=std::isfinite(v.start)&&std::isfinite(v.end)&&std::isfinite(v.origin)&&v.end>=v.start&&
+        v.start==part.nativeStart&&v.end==part.nativeStart+part.nativeLength&&
+        v.end==v.start+part.all.partDuration;
+    if(!v.valid)continue;
+    v.linear=true;
+    if(!timelineRead){timeline=positionTimelineRead();timelineRead=true;}
+    if(timeline.ok&&timeline.map&&timeline.forward&&timeline.inverse){
+     v.first=timeline.toTick(v.start);v.last=timeline.toTick(v.end);
+     v.ticks=std::isfinite(v.first)&&std::isfinite(v.last)&&v.last>=v.first;
+    }
+    continue;
+   }
+   capture(project,h,t,t.first,true,false,bounds);
+   auto&o=t.first;if(!o.complete||!o.start.available||!o.end.available)continue;
+   const auto&a=o.start.endpoint;const auto&b=o.end.endpoint;
+   auto&v=values[i];v.start=a.scalar;v.end=b.scalar;v.origin=o.frame->contentOrigin;
+   v.valid=std::isfinite(v.start)&&std::isfinite(v.end)&&std::isfinite(v.origin)&&v.end>=v.start;
+   v.first=a.absolute;v.last=b.absolute;
+   v.ticks=v.valid&&o.parent.legacy.available&&o.parent.legacy.descriptor58.kind==0&&o.parent.origin.observed&&
+        o.start.mappingRepeatedStable&&o.end.mappingRepeatedStable&&a.origin==o.parent.origin.coordinate&&
+        b.origin==o.parent.origin.coordinate&&std::isfinite(v.first)&&std::isfinite(v.last)&&v.last>=v.first;
+  }
+  finished=true;
+ };
+ if(!nativeGuardedWindow(window,"multi_Part_bounds")||!finished){controlError(f,"MIDI_Part_geometry_read_failed");return;}
+ auto alive=currentProjectOwned();bool same=alive&&alive==project;if(alive)alive->release();
+ if(!same){controlError(f,"active_root_changed");return;}
+ fprintf(f,"\"ok\":true,\"read_only\":true,\"active_root\":\"%llx\",\"event_payload_observed\":false,\"parts\":[",
+         (unsigned long long)r.root);
+ for(size_t i=0;i<values.size();++i){
+  const auto&v=values[i];const auto&item=batch[i];if(i)fputc(',',f);
+  fprintf(f,"{\"id\":\"%llx\",\"path\":\"",(unsigned long long)item.id);
+  for(size_t j=0;j<item.path.size();++j)fprintf(f,j?".%u":"%u",item.path[j]);
+  fputc('"',f);
+  if(v.valid)fprintf(f,",\"start\":%.17g,\"end\":%.17g,\"origin\":%.17g",v.start,v.end,v.origin);
+  if(v.valid)fprintf(f,",\"time_base\":\"%s\"",v.linear?"linear":"musical");
+  if(v.ticks)fprintf(f,",\"start_tick\":%.17g,\"end_tick\":%.17g",v.first,v.last);
+  fputc('}',f);
+ }
+ fputs("]}",f);
+}
+} // midi_part_batch_bounds

@@ -32,6 +32,7 @@ Pass `--out <directory>` to write artifacts outside the default `native/build/` 
 | --- | --- |
 | `CodexMultiBridge.dll` | Locally compiled bridge DLL loaded by Cubase |
 | `multi_bridge.manifest.json` | Manifest of source inputs, native components, and generated-file digests |
+| `multi_bridge.inc` | Generated dispatcher used for the optional [inventory comparison](../docs/CONTRACTS.md) |
 | `build.json` | Full SHA-256 hashes for the built DLL and manifest, expected host SHA-256, and `build_id` |
 
 All code generation and compilation happen in a temporary directory—building never launches Cubase, installs files, or writes generated files into `native/src/`. Always invoke `native/build.py` rather than running internal helper scripts directly.
@@ -42,11 +43,11 @@ Next step: [Installation, Verification & Removal](INSTALL.md).
 
 ## Target Version, Fingerprints & Integrity
 
-| Field | Reference Value (`v1.3.1`) |
+| Field | Reference Value (`v2.0.0`) |
 | --- | --- |
 | Target binary | `Cubase15.exe` (`15.0.30.287`, Windows x64) |
 | Expected host SHA-256 | `8da1ef82ab0d005ca87568308212629eb55fa4a0ae01ef0aefc720eccf373763` |
-| Native `build_id` | `580fc50bdfcf5aca` |
+| Native `build_id` | `c503deea8bd70683` |
 | Mailbox path | `%LOCALAPPDATA%\Cubase MCP\cubase-internals` (same Windows account for Cubase & MCP; avoid synced/shared folders) |
 
 - **Strict binary pin (`src/host_fingerprint.inc`)**: Even builds displaying `15.0.30` in the UI can have different binary fingerprints. Run `python scripts/check_host.py` first; if the SHA-256 does not match, stop and do not install.
@@ -57,8 +58,9 @@ Next step: [Installation, Verification & Removal](INSTALL.md).
 
 ---
 
-## Key Runtime Behaviors (`v1.3.x`)
+## Key Runtime Behaviors (`v2.0.0`)
 
+- **Punch readback**. The 2.0 bridge identifies its native Punch In and Punch Out reader in the transport position snapshot. See [the upgrade note](../docs/UPGRADE-2.0.md) for older builds.
 - **Scoped Read Views**: Supports lightweight read-only track, MIDI, and paginated audio views (`track_row_views_v1`, `audio_geometry_page_v1`, `audio_geometry_detail_v1`) as well as grouped mixer reads. Event detail reads re-verify event identity, dual file observations, and project history—unavailable properties or fades are never fabricated as `0`.
 - **Insert Target Identity (`plugin_target_identity_v1`, `empty_insert_load_v1`)**: Insert slot operations validate project, device node, and controller identity before writing and reject mismatches. Note that if Cubase recycles an object address in the same slot, pointer identity alone cannot prove instance continuity across lifecycles.
 - **Drag Yielding & Background Journaling**: During interactive mouse drags, regular requests yield briefly while transport commands can still dispatch directly. When background journaling is enabled, isolated fader/send/plugin writes record WAL entries off-thread and re-verify the target on the main thread before committing. Post-commit journal errors return `result_unknown`—always inspect state before retrying.
@@ -68,11 +70,12 @@ Next step: [Installation, Verification & Removal](INSTALL.md).
 
 ## Offline Native Checks
 
-`native/build.py` builds 899 source inputs across 370 components and automatically runs **9 offline C++ test suites** covering:
+`native/build.py` builds 900 source inputs across 370 components. Its **10 offline C++ test programs** cover these paths.
 - 1,788 compatibility digest pins and per-user mailbox path resolution
 - Batched audio event copy (`audio_copy.cpp`) and 11 synthetic audio detail scenarios (`audio_detail.cpp`)
 - Scoped bounds/paging (`bounds_page_test.cpp`) and phrase tap metadata (`phrase_tap.cpp`)
 - Receipt archiving (`archive.cpp`), volume & plugin WAL journals (`volume_journal.cpp`, `plugin_journal.cpp`)
+- Independent pending receipts and history folding (`peer_receipts.cpp`)
 - Target identity guards and interactive drag yielding (`guard.cpp`)
 
-> Compiler warnings during local MSVC x64 builds are expected (`316` warnings in the reference build); all 9 offline suites must pass before `build.py` succeeds.
+> The reference build passed all ten programs with compiler warnings. Review the build log for your compiler. [Live checks](../docs/VALIDATION.md) tracked the window separately from the tool call.

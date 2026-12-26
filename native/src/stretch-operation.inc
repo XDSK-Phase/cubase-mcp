@@ -20,19 +20,56 @@ static void stretchConcreteMidiPart(FILE*f,unsigned long long requestId,const ch
  char selector[160];snprintf(selector,sizeof(selector),"part_path=%s",path);if(!pssExplicitPath(selector)||!midiNoteReadArgument(request,&options)||!midiNoteTimeResolve(p,options,find)||(uintptr_t)find.event!=part){fail("Stretch_fresh_explicit_Part_membership_mismatch");return;}
  history=checkedProjectHistory(p,&error);if(!history||!partLengthHistoryTransitionBinary(history)||bridge_edit::historyBusy(slot<Flag>(history,14)(history))){fail(error?error:"Stretch_history_group_or_profile_unavailable");return;}previous=bridge_edit::top<Entry>(history);
  auto stable=[&]{auto fresh=currentProjectOwned();const char*why=nullptr;bool ok=fresh&&fresh==p&&checkedProjectHistory(fresh,&why)==history&&!bridge_edit::historyBusy(slot<Flag>(history,14)(history));if(fresh)fresh->release();return ok;};
+ LARGE_INTEGER freq{},stamp{};QueryPerformanceFrequency(&freq);QueryPerformanceCounter(&stamp);
+ auto elapsed=[&](){
+  LARGE_INTEGER now{};QueryPerformanceCounter(&now);
+  const auto us=freq.QuadPart>0?(now.QuadPart-stamp.QuadPart)*1000000LL/freq.QuadPart:0LL;
+  stamp=now;return us;
+ };
  if(!capture(p,part,h,pscBefore)){fail(pscBefore.error?pscBefore.error:"Stretch_complete_before_frame_required");return;}if(auto why=guard(pscBefore)){fail(why);return;}
+ auto beforeUs=elapsed();
  NativeTransportState transport;const char*te=nullptr;if(!readNativeTransport(transport,&te)){fail("Stretch_transport_unreadable");return;}
  auto transportSame=[&]{NativeTransportState next;return readNativeTransport(next,&te)&&transportHeld(next,transport);};
  projectRef=nlPinProject(p);historyRef=nlPinHistory(history,h);partRef=nlPinPart(find.event,h);previousRef=previous?partLengthRetainHistoryEntry(previous):nullptr;
  if(!projectRef||!historyRef||!partRef||(previous&&!previousRef)){fail("Stretch_retained_project_history_Part_boundary_required");return;}
  staged=stage(find.event,find.parentContext,h,seconds,!strcmp(side,"left"),pscBefore.raw);
- bool pre=capture(p,part,h,pscQueued)&&same(pscBefore,pscQueued)&&stable()&&bridge_edit::top<Entry>(history)==previous&&transportSame();
+ auto stageUs=elapsed();
+ // No event can run between the two private queue operations on the
+ // UI thread. The factory plan has checked target ownership and storage.
+ // Observe the full data once at precommit, also on failed preparation.
+ auto sameData=[&]{return capture(p,part,h,pscQueued)&&same(pscBefore,pscQueued);};
+ auto sameOwner=[&]{return stable()&&bridge_edit::top<Entry>(history)==previous&&transportSame();};
+ bool pre=sameOwner()&&((!staged.error&&staged.plan.complete)||sameData());
+ auto stagedCheckUs=elapsed();
  if(!pre){preserve();fail("Stretch_factory_staging_changed_or_observation_unknown_no_submit");return;}if(staged.error||!staged.plan.complete){fail(staged.error?staged.error:"Stretch_native_factory_plan_incomplete");return;}
  if(!liveBroker||slot<Lookup>(liveBroker,3)(liveBroker,editAggregateID,(void**)&edit)!=OK||!edit||slot<Mode>(edit,3)(edit,0)!=OK||!midiNoteTimeEditModeZero(edit,h)){fail("Stretch_formal_mode0_aggregate_required");return;}
  if(pscSerial==~0ULL){fail("Stretch_history_serial_exhausted");return;}wchar_t label[256];swprintf_s(label,L"Codex Part Stretch %lu %llu %llu",GetCurrentProcessId(),requestId,++pscSerial);
- if(!queue(staged,edit,h)){fail(staged.error);return;}
- if(!capture(p,part,h,pscQueued)||!same(pscBefore,pscQueued)||!stable()||bridge_edit::top<Entry>(history)!=previous||!transportSame()){preserve();fail("Stretch_aggregate_precommit_changed_or_unknown_no_submit");return;}
+ if(!queue(staged,edit,h)){if(!sameOwner()||!sameData())preserve();fail(staged.error);return;}
+ auto queueUs=elapsed();
+ if(!sameData()||!sameOwner()){preserve();fail("Stretch_aggregate_precommit_changed_or_unknown_no_submit");return;}
+ auto queuedCheckUs=elapsed();
  bridge_edit::submit(edit,p,label);submitted=true;void*top=stable()?bridge_edit::top<Entry>(history):nullptr;bool owned=top&&top!=previous&&partLengthHistoryEntryState(top,1)&&ownedHistoryLabel(top,label);auto entryRef=owned?partLengthRetainHistoryEntry(top):nullptr;owned=owned&&entryRef&&stable()&&bridge_edit::top<Entry>(history)==top;
- bool read=capture(p,part,h,pscAfter);bool verified=owned&&read&&effect(pscBefore,pscAfter,staged)&&transportSame();preserve();r.entry=(uintptr_t)top;r.entryRef=entryRef;r.applied=owned;r.unowned=!owned;r.afterComplete=read;r.verified=verified;if(read)r.after=pscAfter;wcscpy_s(r.label,label);
- fprintf(f,"\"ok\":%s,\"submitted\":true,\"native_single_transaction\":true,\"original_MIDI_factory_called\":true,\"native_factory_returned\":%s,\"effect_verified\":%s,\"after_complete\":%s,\"undo_available\":%s,\"receipt_preserved\":true,\"requested_boundary_seconds\":%.17g,\"accepted_boundary_seconds\":%.17g,\"mapping_delta_seconds\":%.17g,\"mapping_source\":\"fresh_native_parent_FromScalar_ToScalar\",\"queued_command_count\":%zu,\"actual_child_timing_change_required\":true,\"selection_scope\":\"all_stored_children_of_explicit_Part_independent_of_selection\",\"time_effect_comparison\":\"exact_original_queued_native_payload_bits_not_scalar_associativity\",\"shared_policy\":\"refuse_source_aliases\",\"outside_policy\":\"refuse_outside_and_boundary_crossing\",\"nonempty_nested_expression\":\"unsupported_refused_before_submit\",\"automatic_retry\":false,\"saved\":false,\"error\":",verified?"true":"false",staged.factoryReturned?"true":"false",verified?"true":"false",read?"true":"false",owned?"true":"false",staged.requested,staged.accepted,staged.mappingDelta,staged.plan.commands.size());if(verified)fputs("null",f);else jsonString(f,!read?(pscAfter.error?pscAfter.error:"Stretch_after_capture_incomplete"):!owned?"Stretch_submitted_history_ownership_unknown":"Stretch_complete_payload_effect_or_transport_unverified");fputc('}',f);cleanup();
+ auto submitUs=elapsed();
+ bool read=capture(p,part,h,pscAfter);auto afterUs=elapsed();
+ stretch_command_plan::Check diagnostic;
+ bool effectOK=owned&&read&&effect(pscBefore,pscAfter,staged,&diagnostic);
+ bool verified=effectOK&&transportSame();preserve();r.entry=(uintptr_t)top;r.entryRef=entryRef;r.applied=owned;r.unowned=!owned;r.afterComplete=read;r.verified=verified;if(read)r.after=pscAfter;wcscpy_s(r.label,label);
+ fprintf(f,"\"stretch_us\":{\"before\":%lld,\"stage\":%lld,\"staged_check\":%lld,\"queue\":%lld,"
+           "\"queued_check\":%lld,\"submit\":%lld,\"after\":%lld,\"verify\":%lld},",
+         beforeUs,stageUs,stagedCheckUs,queueUs,queuedCheckUs,submitUs,afterUs,elapsed());
+ if(!verified){
+  fputs("\"stretch_check\":{\"failed\":",f);
+  jsonString(f,!owned?"ownership":!read?"after_capture":effectOK?"transport":diagnostic.failed);
+  if(diagnostic.index!=SIZE_MAX)fprintf(f,",\"index\":%zu",diagnostic.index);
+  if(diagnostic.target&&diagnostic.observed){
+   fprintf(f,",\"part\":%s,\"command_flags\":%u",diagnostic.target->part?"true":"false",diagnostic.flags);
+   auto values=[&](const char* key,const stretch_command_plan::Value& v){
+    fprintf(f,",\"%s\":{\"start\":%.17g,\"length\":%.17g,\"offset\":%.17g,\"factor\":%.17g}",key,v.start,v.length,v.offset,v.factor);
+   };
+   values("before",diagnostic.target->before);values("queued",diagnostic.target->accepted);values("after",diagnostic.observed->before);
+  }
+  fputs("},",f);
+ }
+ fprintf(f,"\"actual_child_timing_change_required\":false,\"queued_child_timing_changed\":%s,",staged.plan.musicChanged?"true":"false");
+ fprintf(f,"\"ok\":%s,\"submitted\":true,\"native_single_transaction\":true,\"original_MIDI_factory_called\":true,\"native_factory_returned\":%s,\"effect_verified\":%s,\"after_complete\":%s,\"undo_available\":%s,\"receipt_preserved\":true,\"requested_boundary_seconds\":%.17g,\"accepted_boundary_seconds\":%.17g,\"mapping_delta_seconds\":%.17g,\"mapping_source\":\"fresh_native_parent_FromScalar_ToScalar\",\"queued_command_count\":%zu,\"selection_scope\":\"all_stored_children_of_explicit_Part_independent_of_selection\",\"time_effect_comparison\":\"exact_original_queued_native_payload_bits_not_scalar_associativity\",\"shared_policy\":\"refuse_source_aliases\",\"outside_policy\":\"refuse_outside_and_boundary_crossing\",\"nonempty_nested_expression\":\"unsupported_refused_before_submit\",\"automatic_retry\":false,\"saved\":false,\"error\":",verified?"true":"false",staged.factoryReturned?"true":"false",verified?"true":"false",read?"true":"false",owned?"true":"false",staged.requested,staged.accepted,staged.mappingDelta,staged.plan.commands.size());if(verified)fputs("null",f);else jsonString(f,!read?(pscAfter.error?pscAfter.error:"Stretch_after_capture_incomplete"):!owned?"Stretch_submitted_history_ownership_unknown":"Stretch_complete_payload_effect_or_transport_unverified");fputc('}',f);cleanup();
 }

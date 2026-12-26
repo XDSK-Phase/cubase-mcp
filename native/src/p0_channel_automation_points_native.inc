@@ -9,6 +9,8 @@ static bool pendingAllowed(uint64_t self) {
     const auto pending = collectNativeEditPending(NativeEditConflictDomain::MixerAutomation);
     if (pending.overflow) return false;
     for (unsigned i = 0; i < pending.count; ++i) {
+        if (!self && apxReceiptSettled() && pending.receiptIds[i] == apxReceipt.serial &&
+            !strcmp(pending.names[i], "existing_automation_points_including_undone_or_unowned")) continue;
         if (!self || pending.receiptIds[i] != self ||
             strcmp(pending.names[i], "existing_automation_points_including_undone_or_unowned")) return false;
     }
@@ -53,7 +55,7 @@ struct Prepared {
     const char* error = nullptr;
 
     // build 54: the open and every capture run under SEH (they read inside the lane-walk memo's cached window)
-    bool open(void* channels, const Scope& target) { bool ok = false; auto body = [&] { ok = openUnguarded(channels, target); };
+    bool open(void* channels, const Scope& target) { bool ok = false; auto body = [&] { NativeRegionCacheScope span; ok = openUnguarded(channels, target); };
         if (!nativeGuardedWindow(body, "channel_points_open")) { error = "host_fault_during_cached_read_window_nothing_submitted"; return false; } return ok; }
     bool openUnguarded(void* channels, const Scope& target) {
         scope = target;
@@ -73,7 +75,7 @@ struct Prepared {
         ++timing.freshChecks;
         PluginPointDirectory directory;
         error = "channel_automation_project_or_pending_receipt_changed";
-        { PhaseTimer t(timing.guards); if (!stableProject(scope) || !pendingAllowed(receipt)) return false; }
+        { PhaseTimer t(timing.guards); if (!stableProject(scope) || (!receipt && !pendingAllowed(0))) return false; }
         { PhaseTimer t(timing.directory); if (!directory.acquire()) return false; }
         { PhaseTimer t(timing.bind); if (!bind(directory.channels, scope, current, image, error)) return false; }
         PhaseTimer flagsTimer(timing.flags);
@@ -81,7 +83,7 @@ struct Prepared {
         if (!sameLane(binding, current)) return false;
         float currentFlags[2]{};
         error = "channel_automation_Read_Write_or_gain_law_changed";
-        return readWriteFlags(current.channel, currentFlags) && currentFlags[0] == flags[0] &&
+        return readWriteFlags(current.channel, currentFlags) &&
                (gainMode < 0 || faderMode(current, image) == gainMode);
     }
 
@@ -95,12 +97,11 @@ struct Prepared {
             }
         };
         append(frame.secondsKey.data(), frame.secondsKey.size());
-        append(reinterpret_cast<const char*>(&flags[0]), sizeof(flags[0]));
         append(reinterpret_cast<const char*>(&gainMode), sizeof(gainMode));
         return hash ? hash : 1;
     }
 
-    bool capture(ApxFrame& frame, std::vector<BridgeUnknown*>* held = nullptr) { bool ok = false; auto body = [&] { ok = captureUnguarded(frame, held); };
+    bool capture(ApxFrame& frame, std::vector<BridgeUnknown*>* held = nullptr) { bool ok = false; auto body = [&] { NativeRegionCacheScope span; ok = captureUnguarded(frame, held); };
         if (!nativeGuardedWindow(body, "channel_points_capture")) { frame.complete = false; error = "host_fault_during_cached_read_window_nothing_submitted"; return false; } return ok; }
     bool captureUnguarded(ApxFrame& frame, std::vector<BridgeUnknown*>* held) {
         NativeTransportState before{}, after{};
@@ -166,9 +167,11 @@ struct PointWriter : ApxBackend {
         if (!captured) return target->error;
         if (before.lane != wire.lane || before.owner != wire.edit.expectedOwner || target->token(before) != wire.frame)
             return "channel_automation_target_or_point_frame_changed";
-        for (const auto& point : before.rows) if (point.propertyStore) return "channel_automation_unqualified_point_properties";
-        for (const auto& edit : wire.edit.edits)
-            if (edit.action != 1 && beforeIndex.find(before, edit.id) < 0) return "channel_automation_point_not_in_expected_lane";   // build 53 (B7): hashed
+        for (const auto& edit : wire.edit.edits) if (edit.action != 1) {
+            const int index = beforeIndex.find(before, edit.id);
+            if (index < 0) return "channel_automation_point_not_in_expected_lane";
+            if (before.rows[index].propertyStore) return "channel_automation_target_point_has_untyped_properties";
+        }
 
         if (changesValue && wire.valueUnit == PointValueUnit::LinearGain &&
                              (target->gainMode < 0 || automationResolveGainConverterV5(liveBroker, base, converter) ||
@@ -199,7 +202,7 @@ struct PointWriter : ApxBackend {
                    image == kept->image && kept->capture(observation);
         };
         sizeFor(wire.edit.edits.size());   // R91 (52.1): detached slots sized with the request
-        swprintf_s(label, L"Codex channel automation %lu %llu %llu", GetCurrentProcessId(),
+        swprintf_s(label, L"Automation: %hs (%zu points) [MCP %llu %llu]", wire.scope.parameterKey, wire.edit.edits.size(),
                    static_cast<unsigned long long>(request), static_cast<unsigned long long>(++apxSerial));
         return nullptr;
     }
@@ -231,11 +234,12 @@ struct PointWriter : ApxBackend {
                    !encodeStockPointValue(wire.valueUnit, point.linearGain, row.value)) {
             return "channel_automation_stock_value_outside_parameter_domain";
         }
-        return queueCanonical(index, point.action, point.id, point.time);
+        if(auto why=queueCanonical(index, point.action, point.id, point.time))return why;
+        return addCurve(index, point.inlineCurve, point.id, point.action);
     }
 
     bool precommit() {
-        return stableTime() && same() && !bridge_edit::groupedBlocks(bridge_edit::historyBusy(slot<Flag>(history,14)(history))) &&
+        return stableTime() && same() && curveScopeCurrent() && !bridge_edit::groupedBlocks(bridge_edit::historyBusy(slot<Flag>(history,14)(history))) &&
                bridge_edit::top<Entry>(history) == prior &&
                midiNoteTimeEditModeZero(edit, reinterpret_cast<const unsigned char*>(base)) &&
                target->capture(queued) && apxFrameEqual(before, queued) && target->token(queued) == wire.frame &&
@@ -273,7 +277,7 @@ static void pointOperation(FILE* f, void* channels, uint64_t id, const char* wir
     if (!dispatcherThread) { controlError(f, "channel_automation_main_dispatch_thread_required"); return; }
     if (action != PointAction::Preview && action != PointAction::Edit) {
         PointReceiptRequest request;
-        if (!parsePointReceipt(wire, request) || !matchesReceiptScope(request) || !stableProject(request.scope)) {
+        if (!parsePointReceipt(wire, request) || !matchesReceiptScope(request) || (action != PointAction::Retain && !stableProject(request.scope))) {
             controlError(f, "channel_automation_exact_process_project_channel_lane_receipt_required");
             return;
         }
@@ -290,7 +294,8 @@ static void pointOperation(FILE* f, void* channels, uint64_t id, const char* wir
     const bool edit = action == PointAction::Edit;
     if (!(edit ? parsePointEdits(wire, request) : parseScope(wire, request.scope)) ||
         !stableProject(request.scope)) { controlError(f, "channel_automation_invalid_exact_scope_or_point_edit"); return; }
-    LaneWalkMemoScope walkMemo;  // read-only stretch: open + preview captures, or open + the edit's before capture
+    if (edit) apxRetireVerified(request.scope.root, f);
+    LaneWalkMemoScope walkMemo(!edit);  // fresh, individually guarded read spans on write requests
     auto target = std::make_shared<Prepared>();
     if (!automationLaneProfileVerified() || !binary(target->image, memoryRead) ||
         !apxPointNativeBinary(reinterpret_cast<const unsigned char*>(target->image)) || !pendingAllowed(0)) {
@@ -308,15 +313,13 @@ static void pointOperation(FILE* f, void* channels, uint64_t id, const char* wir
         AutomationGainConverterV5 converter;
         const bool gain = target->gainMode >= 0 && !automationResolveGainConverterV5(liveBroker, target->image, converter) &&
                           target->gainMode == converter.mode;
-        const bool knownProperties = std::none_of(after.rows.begin(), after.rows.end(),
-                                                   [](const ApxRow& row) { return row.propertyStore != 0; });
         const auto unit = pointValueUnit(request.scope.parameter);
         const bool stock = unit == PointValueUnit::PanNormalized || unit == PointValueUnit::MuteBinary;
         fprintf(f, "\"ok\":true,\"read_only_project\":true,\"parameter_key\":\"%s\","
                    "\"time_unit\":\"project_canonical_seconds\",\"stored_value_unit\":\"native_float_value\","
                    "\"add_and_set_value\":%s,\"move_and_delete\":%s,\"value_unit\":\"%s\",\"snapshot\":",
-                request.scope.parameterKey, (gain || stock) && knownProperties ? "true" : "false",
-                knownProperties ? "true" : "false", pointValueUnitName(unit));
+                request.scope.parameterKey, (gain || stock) ? "true" : "false",
+                "true", pointValueUnitName(unit));
         emitPointFrame(f, after, *target, gain ? &converter : nullptr);
         emitChannelCaptureTiming(f);
         fprintf(f, ",\"lane_owner_walks\":%u,\"lane_owner_walks_reused\":%u}", laneWalkMemo.walks, laneWalkMemo.reuses);

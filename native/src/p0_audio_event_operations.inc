@@ -155,6 +155,7 @@ static void result(FILE* f, const Request& request, const char* error, bool subm
     if (settled) audio_event_geometry::emitSettledError(f, *settled, error ? error : "submitted_audio_delete_effect_or_history_unverified");
     else if (error) jsonString(f, error); else fputs("null", f);
     if (settled) audio_event_geometry::emitSettled(f, *settled);
+    if (observed) audio_event_geometry::emitNotCompared(f, observed->opaque);
     fputc('}', f);
 }
 
@@ -236,6 +237,9 @@ static void erase(FILE* f, unsigned long long requestId, const char* wire) {
     std::vector<RemoveCommand> commands;
     for (const auto& target : request.targets) {
         const auto audio = audio_event_geometry::find(*before, target.id);
+        if (audio && audio_event_payload::crossfadeLinked(audio->payload)) {
+            fail("linked_crossfade_partner_undo_not_verified"); return;
+        }
         auto resolved = std::make_unique<audio_context_probe::Target>();
         RemoveCommand command;
         if (!audio || audio_event_geometry::token(*audio) != target.stateToken ||

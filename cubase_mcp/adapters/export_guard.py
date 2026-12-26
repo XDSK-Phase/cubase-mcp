@@ -11,6 +11,14 @@ from ..core.mailbox import BridgeError
 
 
 def _pause(out: dict, reason: str) -> None:
+    if reason in ("transport_changed", "playback_unconfirmed"):
+        from ..core import cooperation
+        turn = cooperation.current()
+        if turn is not None and turn.watch:
+            # The file may be perfectly valid. Only give back the transport.
+            # This also covers a meter whose fallback starts a nested export.
+            turn.takeover = turn.takeover or "transport_changed_during_export"
+            turn.refresh = True
     note = out.setdefault("collaboration", {})
     note["pause"] = True
     reasons = note.setdefault("reasons", [])
@@ -78,13 +86,28 @@ def signal_report(out: dict, expect_sound: bool | None, *, expected_path: str | 
             _pause(out, "unexpected_silence")
 
 
+def _defer(turn, rid=None):
+    reason = "transport_precondition_changed"
+    if turn is not None:
+        out = turn.hand_back("audio_export_render", reason)
+    else:
+        out = dict(status="not_run", outcome="not_submitted", deferred_by_user_activity=True,
+                   collaboration={"tool": "audio_export_render", "reasons": [reason]},
+                   retryable=False, automatic_retry_allowed=False,
+                   error="Playback changed before export. No render submitted.")
+    if rid is not None:
+        out["guard_request_id"] = str(rid)
+    return out
+
+
 class _TakenOver(Exception):
     pass
 
 
 class _TransportSession:
     """Use the native transport adapter's own last read. Do not turn a late Record into Stop."""
-    def __init__(self, session, stopped_at: float | None = None):
+    def __init__(self, session, stopped_at: float | None = None, *, expect_playing=False):
+        self.expect_playing = expect_playing
         self.session = session
         self.stopped_at = stopped_at
         self.submitted = False
@@ -93,7 +116,7 @@ class _TransportSession:
         self.submitted |= bool(kwargs.get("writes"))
         frame = self.session.call(command, *args, **kwargs)
         if not self.submitted and command == "transport_status":
-            if frame.get("recording") is not False:
+            if frame.get("recording") is not False or (self.expect_playing and frame.get("playing") is not True):
                 raise _TakenOver
             if self.stopped_at is not None and (frame.get("playing") is not False
                                                or frame.get("position_seconds") != self.stopped_at):
@@ -126,14 +149,31 @@ class ExportGuard:
     transport: dict = field(default_factory=dict)
     stopped: bool = False
     transferred: bool = False
+    pause_observations: list = field(default_factory=list)
 
-    def prepare(self, session, project, checkpoint) -> None:
+    def prepare(self, session, project, checkpoint) -> dict | None:
         from ..facade import extended_transport, read_native_transport
+        from ..core import cooperation
+        from .transport_ops import scoped_playback
+
+        turn = cooperation.current()
+        watching = turn is not None and turn.watch and turn.transport_origin
+        anchor = turn.running_sample if watching else None
 
         try:
             self.transport = read_native_transport(session)
         except (BridgeError, KeyError, TypeError, AttributeError):
             return
+        if watching:
+            reason = turn.takeover
+            if not reason and turn.playing_at_entry is not None and turn.playing_at_entry != self.transport["playing"]:
+                reason = "playback_changed_during_batch"
+            if anchor and anchor[0] != project.id:
+                turn.changed_project()
+                reason = turn.takeover
+            if reason:
+                self.transferred = True
+                return turn.hand_back("audio_export_render", reason)
         if self.transport.get("recording"):
             self.transferred = True
             return
@@ -141,16 +181,76 @@ class ExportGuard:
             return
         try:
             with batch_scope.fresh_reads():
-                acted = extended_transport(_TransportSession(session), "stop", checkpoint=checkpoint,
-                                           expected_root=project.root, project=project)
+                if project.supports("set_transport_playback") and project.supports("inspect_transport_playback"):
+                    acted, _ = scoped_playback(session, project, "stop", checkpoint, pause_for_move=True,
+                                               meter_anchor=anchor[2] if anchor else None)
+                else:
+                    acted = extended_transport(_TransportSession(session, expect_playing=True), "stop",
+                                               checkpoint=checkpoint, expected_root=project.root, project=project)
         except _TakenOver:
             self.transferred = True
-            return
+            return _defer(turn)
+        except BridgeError as exc:
+            if exc.outcome == "not_submitted" and "transport_precondition_changed" in str(exc):
+                self.transferred = True
+                return _defer(turn, getattr(exc, "request_id", None))
+            if exc.outcome != "unknown":
+                raise
+            acted = {"action": "stop", "status": "unconfirmed", "result_unknown": True,
+                     "error": str(exc), "automatic_retry_allowed": False}
+            if exc.request_id is not None:
+                acted["request_id"] = str(exc.request_id)
+        if acted.get("deferred_by_user_activity"):
+            self.transferred = True
+            return acted
+        if acted.get("status") == "unchanged":
+            self.transferred = True
+            return _defer(turn, acted.get("request_id"))
         # Even a successful no-op gives us no ownership of playback.
         self.stopped = (acted.get("status") == "applied" and acted.get("playing") is False
                         and acted.get("recording") is False and acted.get("position_seconds") is not None)
         self.transferred = not self.stopped
         self.transport = acted
+        if not self.stopped or acted.get("result_unknown"):
+            # Stop has its own receipt. No WAV was submitted, and an uncertain
+            # transport call must not be sent again or poison unrelated edits.
+            out = dict(status="incomplete", outcome="not_submitted", export_submitted=False,
+                       playback_pause=dict(acted), retryable=False, automatic_retry_allowed=False,
+                       error="No render submitted. Stop was unconfirmed. Read the transport without replaying Stop.")
+            _pause(out, "playback_unconfirmed")
+            return out
+        if any(ch.get("automation_read") for ch in self.mixer.get("channels", ())):
+            # Stop can return to a different bar. Read-enabled controls then
+            # follow that bar, so compare the print against the stopped values.
+            # Never exempt a fader just because R is on. A subsequent change,
+            # even on that very fader, must still inhibit an automatic restart.
+            from ..facade import read_mixer_state
+            try:
+                with batch_scope.fresh_reads():
+                    paused = read_mixer_state(session, project)
+            except BridgeError:
+                # Keep the original comparison if a second census is unavailable.
+                return
+            if paused.get("complete") and self.mixer.get("complete"):
+                self._rebase(paused)
+
+    def _rebase(self, paused):
+        new = {row["id"]: row for row in paused["channels"]}
+        channels = []
+        for prior in self.mixer["channels"]:
+            row = new.get(prior["id"])
+            clean = (row is not None and prior.get("automation_read") is True and
+                     row.get("automation_read") is True and not prior.get("automation_write")
+                     and not row.get("automation_write") and
+                     all(prior.get(key) == row.get(key) for key in _FIELDS
+                         if key not in ("volume_db", "pan_normalized")))
+            delta = ({k: row[k] for k in ("volume_db", "pan_normalized")
+                      if k in row and k in prior and row[k] != prior[k]} if clean else {})
+            if delta:
+                self.pause_observations.append({"id": prior["id"],
+                    "before_after": {key: [prior[key], value] for key, value in delta.items()}})
+            channels.append({**prior, **delta} if delta else prior)
+        self.mixer = {**self.mixer, "channels": channels}
 
     def finish_late(self, out: dict, studio, project_id: str) -> None:
         """Only after the matching archived terminal receipt. Never restart playback after a handoff."""
@@ -176,6 +276,8 @@ class ExportGuard:
         from ..facade import extended_transport, mixer_raw_of, read_mixer_state, read_native_transport
         from ..core.mixer_temporary import observe
 
+        if self.pause_observations:
+            out["changes_at_stop"] = self.pause_observations
         if self.transferred:
             _pause(out, "recording_in_progress" if self.transport.get("recording") else "transport_changed")
         if out.get("status") == "running" or out.get("terminal") is False:
@@ -184,6 +286,7 @@ class ExportGuard:
                 out["playback_note"] = "Stopped for export. No deferred restart after handoff to mixdown_poll."
             return
         if self.stopped:
+            out["playback_pause"] = dict(self.transport)
             out["stopped_for_export_and_resumed_playback"] = False
         if out.get("active_project_unchanged") is False:
             _pause(out, "project_unconfirmed")
@@ -201,7 +304,11 @@ class ExportGuard:
             batch_scope.prefetch(session, "inspect_mixer_channel_state", "transport_status")
             mixer = read_mixer_state(session, project)
             observe(studio, project, mixer, mixer_raw_of(mixer))
-            now = read_native_transport(session)
+            # Both snapshots came from this finish() exchange. Do not
+            # discard the freshly prefetched transport and read it again.
+            snapshot = batch_scope.cached_read("transport_status")
+            now = (read_native_transport(session, frame=snapshot) if snapshot is not None
+                   else read_native_transport(session))
             delta = _changed_controls(self.mixer, mixer)
             if delta:
                 _pause(out, "mixer_changed")
@@ -218,13 +325,31 @@ class ExportGuard:
             if self.stopped and not late and not out.get("collaboration", {}).get("pause"):
                 with batch_scope.fresh_reads():
                     resume_session = _TransportSession(session, self.transport["position_seconds"])
-                    resume = extended_transport(resume_session, "play", checkpoint=checkpoint,
-                                                expected_root=project.root, project=project)
-                if resume.get("status") == "applied" and resume.get("playing") is True:
+                    if project.supports("set_transport_playback") and project.supports("inspect_transport_playback"):
+                        from .transport_ops import scoped_playback
+                        resume, _ = scoped_playback(resume_session, project, "play", checkpoint,
+                                                    resume_at=self.transport["position_seconds"])
+                    else:
+                        resume = extended_transport(resume_session, "play", checkpoint=checkpoint,
+                                                    expected_root=project.root, project=project)
+                out["playback_resume"] = dict(resume)
+                if (resume.get("status") == "applied" and resume.get("playing") is True
+                        and not resume.get("result_unknown")):
                     out["stopped_for_export_and_resumed_playback"] = True
                 else:
                     _pause(out, "playback_unconfirmed")
         except _TakenOver:
             _pause(out, "transport_changed")
         except (MemoryError, OSError, RuntimeError, ValueError, AttributeError, KeyError, TypeError) as exc:
-            _observation_error(out, exc, resume_attempted=resume_session is not None and resume_session.submitted)
+            attempted = resume_session is not None and resume_session.submitted
+            if attempted:
+                refused = isinstance(exc, BridgeError) and exc.outcome == "not_submitted"
+                child = dict(action="play", status="not_submitted" if refused else "unconfirmed",
+                             result_unknown=not refused, error=str(exc), automatic_retry_allowed=False)
+                if getattr(exc, "request_id", None) is not None:
+                    child["request_id"] = str(exc.request_id)
+                out["playback_resume"] = child
+                if refused:
+                    _pause(out, "transport_changed")
+                    return
+            _observation_error(out, exc, resume_attempted=attempted)

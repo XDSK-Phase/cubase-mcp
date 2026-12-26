@@ -253,7 +253,16 @@ def _read_and_validate_wav(p: Path, receipt: dict[str, Any]) -> dict[str, Any]:
         "bytes": len(data),
         **info,
     }
-    from ..core.wav_timbre import analyze_wav_timbre
+    # Reuse exactly the bytes already verified and hashed. Do not reopen a
+    # possibly replaced file or use a sparse preview to judge headroom.
+    from ..core.wav_timbre import analyze_wav_timbre, parse_wav_header
+    from ..core.wav_levels import export_levels
+    header = parse_wav_header(data)
+    if header is not None:
+        try:
+            out.update(export_levels(data, header))
+        except (ImportError, ValueError, MemoryError, ArithmeticError):
+            out["levels_unavailable"] = True
     timbre = analyze_wav_timbre(data)
     if timbre is not None:
         out["timbre"] = timbre

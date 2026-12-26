@@ -127,13 +127,20 @@ def read_part_note_expression(session: MailboxSession, part: Part) -> dict:
             reply.get("error") or "Cubase could not read Note Expression data for this MIDI Part.",
             request_id=reply.get("id"),
         )
+    # Cubase's census counts stream containers as well as value-bearing leaves.
+    # Keep the original index space for subsequent edits and point_id references.
+    points = reply.get("points") or []
     return {
         "part_id": part.id,
         "note_count": int(reply.get("note_count") or 0),
+        "container_count": sum(p.get("node_kind") == "container" for p in points),
+        "value_point_count": sum(p.get("node_kind") == "value_event" and p.get("complete") is True
+                                 and type(p.get("normalized_value")) in (int, float)
+                                 and math.isfinite(p["normalized_value"]) for p in points),
         "point_count": int(reply.get("observed_expression_point_count") or 0),
         "complete": reply.get("known_native_storage_complete") is True,
         "notes": reply.get("notes") or [],
-        "points": reply.get("points") or [],
+        "points": points,
     }
 
 

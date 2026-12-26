@@ -161,7 +161,7 @@ def _block_powers(sq, rate: int) -> list[float]:
 
 
 def integrated_loudness(rate: int, channels: list) -> float | None:
-    """BS.1770-4 gated integrated loudness in LUFS; None when every block is below the absolute gate (silence)."""
+    """BS.1770-4 gated integrated loudness in LUFS; None when no complete block survives gating."""
     weights = [1.0, 1.0, 1.0, 1.41, 1.41][:len(channels)] + [1.0] * max(0, len(channels) - 5)
     per_channel = []
     for ch in channels:
@@ -247,6 +247,9 @@ def _stream(f: BinaryIO, rate: int, channels: int, tag: int, width: int, frames:
         if len(raw) != count:
             raise ValueError("WAV file changed or became unreadable during measurement.")
         decoded = _decode(raw, channels, tag, width)
+        if tag == 3 and any(not (_np.isfinite(x).all() if _np is not None
+                                 else all(map(math.isfinite, x))) for x in decoded):
+            raise ValueError("WAV contains non-finite float samples. Loudness cannot be measured.")
         # Starts are in [base, base+n) and ends in (base, base+n]. Keep the
         # two rounded lengths independent, e.g. at 11025 Hz block != 4 * step.
         offsets = range((-base) % step, n, step)
@@ -288,6 +291,8 @@ def _stream(f: BinaryIO, rate: int, channels: int, tag: int, width: int, frames:
 def analyze_wav(path: Path) -> dict[str, Any]:
     with Path(path).open("rb") as f:
         rate, channels, tag, width, frames = _header(f, path)
+        if frames < 1:
+            raise ValueError("WAV has no complete audio frames to measure.")
         lufs, tp, sample_peak = _stream(f, rate, channels, tag, width, frames)
     method = f"{_OVERSAMPLE}x_oversampled" if _np is not None else "sample_peak"
 
@@ -302,5 +307,8 @@ def analyze_wav(path: Path) -> dict[str, Any]:
         "sample_rate": rate,
         "channels": channels,
         "standard": "ITU-R BS.1770-4 (K-weighted, gated -70 LUFS / -10 LU)",
-        **({"silent": True} if lufs is None else {}),
+        "silent": sample_peak == 0.0,
+        **({"loudness_unavailable": ("insufficient_duration" if frames < round(0.4 * rate)
+                                      else "digital_silence" if sample_peak == 0.0
+                                      else "below_absolute_gate")} if lufs is None else {}),
     }

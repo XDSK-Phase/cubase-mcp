@@ -5,7 +5,8 @@
 // function /O2 was free to materialise it as scattered immediates, which made the
 // built DLL impossible to audit by byte search.  Semantics are unchanged.
 static const unsigned char gPinnedHostDigest[32]={0x8d,0xa1,0xef,0x82,0xab,0x0d,0x00,0x5c,0xa8,0x75,0x68,0x30,0x82,0x12,0x62,0x9e,0xb5,0x5f,0xa4,0xa0,0xae,0x01,0xef,0x0a,0xef,0xc7,0x20,0xec,0xcf,0x37,0x37,0x63};
-static bool supportedHostBinary(){
+static bool matchHostDigestOnce(bool& measured){
+    measured=false;
 #ifdef CUBASE_BRIDGE_TEST
     return true;
 #else
@@ -17,9 +18,20 @@ static bool supportedHostBinary(){
     if(GetFileInformationByHandle(file,&before)&&BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,nullptr,0)>=0&&BCryptCreateHash(alg,&hash,nullptr,0,nullptr,0,0)>=0){
         ok=true;
         while(true){if(!ReadFile(file,buffer,sizeof(buffer),&count,nullptr)){ok=false;break;}if(!count)break;if(BCryptHashData(hash,buffer,count,0)<0){ok=false;break;}}
-        if(ok)ok=BCryptFinishHash(hash,digest,32,0)>=0&&memcmp(digest,gPinnedHostDigest,32)==0;
+        if(ok)ok=BCryptFinishHash(hash,digest,32,0)>=0;
         if(ok)ok=GetFileInformationByHandle(file,&after)&&before.nFileSizeHigh==after.nFileSizeHigh&&before.nFileSizeLow==after.nFileSizeLow&&CompareFileTime(&before.ftLastWriteTime,&after.ftLastWriteTime)==0;
     }
-    if(hash)BCryptDestroyHash(hash);if(alg)BCryptCloseAlgorithmProvider(alg,0);CloseHandle(file);return ok;
+    if(hash)BCryptDestroyHash(hash);if(alg)BCryptCloseAlgorithmProvider(alg,0);CloseHandle(file);
+    measured=ok;
+    return measured&&memcmp(digest,gPinnedHostDigest,32)==0;
 #endif
+}
+static bool supportedHostBinary(){
+    for(int attempt=0;attempt<4;++attempt){
+        bool measured=false;
+        if(matchHostDigestOnce(measured))return true;
+        if(measured||attempt==3)return false;
+        Sleep(attempt==0?25:(attempt==1?100:400));
+    }
+    return false;
 }

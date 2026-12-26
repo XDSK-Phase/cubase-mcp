@@ -28,7 +28,8 @@ def _params(mailbox, source):
     if mailbox := mailbox or os.getenv("CUBASE_BRIDGE_ROOT"):
         args.extend(["--mailbox", str(Path(mailbox).resolve())])
     env = {k: os.environ[k] for k in (
-        "LOCALAPPDATA", "APPDATA", "SYSTEMROOT", "WINDIR", "USERPROFILE", "CUBASE_MCP_EMPTY_TEMPLATE"
+        "LOCALAPPDATA", "APPDATA", "SYSTEMROOT", "WINDIR", "USERPROFILE", "CUBASE_MCP_EMPTY_TEMPLATE",
+        "CUBASE_MCP_TRACE_DIR"
     ) if k in os.environ}
     if not (root / "cubase_mcp/__main__.py").is_file():
         args.insert(0, "-P")  # installed package, no import from the caller's cwd

@@ -33,7 +33,7 @@ _ID = re.compile(r"[1-9a-f][0-9a-f]{0,15}")
 _POS = re.compile(r"(?:t:\d+|b:\d+\.\d+(?:\.\d+)?|s:\d+(?:\.\d+)?(?:e[-+]?\d+)?)")
 _LEN = re.compile(r"(?:t:[1-9]\d*|s:\d+(?:\.\d+)?(?:e[-+]?\d+)?)")
 Kind = Literal["ins_note", "ins_cc", "ins_program", "ins_pressure", "ins_pitch_bend", "ins_poly_pressure",
-               "del", "move", "len", "vel", "val", "num", "ch", "rel"]
+               "del", "move", "len", "vel", "val", "num", "ch", "rel", "curve"]
 # build 53 (A4): family inserts on the engine. ins,program|pressure,<pos>,<0..127>[,ch]; ins,pitch_bend,<pos>,
 # <0..16383>[,ch]; ins,poly_pressure,<pos>,<key>,<0..127>[,ch]
 FAMILY_INSERTS = {"ins_program": ("program", 127), "ins_pressure": ("pressure", 127),
@@ -58,6 +58,10 @@ class Row:
     b: int | None = None            # insert: velocity (note) or value (cc)
     channel0: int | None = None     # insert: 0..15
     release: int | None = None      # insert note: 0..127
+
+    family: str | None = None
+    curve: str | None = None
+    xyw: tuple[float, float, float] | None = None
 
     def wire(self) -> str:
         def small(v, lo, hi, name):
@@ -100,6 +104,16 @@ class Row:
             return ",".join(out)
         if not isinstance(self.event_id, str) or not _ID.fullmatch(self.event_id):
             raise ValueError(f"Invalid MIDI event id {self.event_id!r}.")
+        if self.kind == "curve":
+            if self.family not in ("cc", "pitch_bend", "pressure", "poly_pressure"):
+                raise ValueError("Only CC, pitch bend and pressure points carry curves.")
+            text = f"curve,{self.event_id},{self.family},{self.curve}"
+            if self.curve == "bezier" and self.xyw is not None and len(self.xyw) == 3 and all(
+                    math.isfinite(x) and abs(x) <= 3.4028234663852886e38 for x in self.xyw):
+                return text + "," + ",".join(format(x,".9g") for x in self.xyw)
+            if self.curve in ("linear", "hold") and self.xyw is None:
+                return text
+            raise ValueError("Use linear, hold, or bezier with finite native (x,y,w).")
         if self.kind == "del":
             return f"del,{self.event_id}"
         if self.kind == "move":
@@ -112,18 +126,27 @@ class Row:
         return f"{self.kind},{self.event_id},{small(self.a, lo, hi, name)}"
 
 
-def request_wire(part: "Part", rows: Sequence[Row]) -> str:
+def request_wire(part: "Part", rows: Sequence[Row], *, lane_revision=None) -> str:
     if not rows:
         raise ValueError("At least one row is required.")
     path = str(getattr(part, "path", "") or "")
     section = f":part_path={path}" if re.fullmatch(r"\d+(?:\.\d+)*", path) else ""
+    if lane_revision is not None:
+        if not isinstance(lane_revision,str) or not _ID.fullmatch(lane_revision):
+            raise ValueError("Invalid lane revision.")
+        section += ":lane_rev=" + lane_revision
     return f"{EDIT_OP}:part_id={part.ref}{section}:rows={'|'.join(r.wire() for r in rows)}"
 
 
 def _verified(reply: dict, rows: Sequence[Row]) -> bool:
     if reply.get("ok") is not True or reply.get("submitted") is not True or reply.get("effect_verified") is not True:
         return False
-    if reply.get("history_entries") not in (None, 1) or reply.get("stored_ticks_exact") is False:
+    # A recording take or an ambient transaction owns its history. No private receipt.
+    from .transaction import take_applied
+    if reply.get("recording_take") is True and not take_applied(reply):
+        return False
+    grouped = reply.get("recording_take") is True or reply.get("joined_transaction") is True
+    if reply.get("history_entries") not in ((None, 0) if grouped else (None, 1)):
         return False
     inserts = sum(1 for r in rows if r.kind in INSERT_KINDS)
     new_ids = reply.get("new_event_ids")
@@ -131,32 +154,59 @@ def _verified(reply: dict, rows: Sequence[Row]) -> bool:
 
 
 def edit_part_events(session: MailboxSession, part: "Part", rows: Sequence[Row],
-                     checkpoint: Callable[[], None] | None = None) -> dict:
+                     checkpoint: Callable[[], None] | None = None, *, lane_revision=None, chain_inserts=False) -> dict:
     """Apply `rows` in requests of the proven size; each request is verified, then its receipt is released.
     A failed request stops the call; requests before it stay applied and are reported."""
     # Build 52: ONE request for the whole edit (contract-tested to 10,000 rows; no per-row fallback). Build 51: 64.
     size = midi_caps.ENGINE_ROWS if midi_caps.engine52(part.project) else midi_caps.batch_cap(part.project, ROWS_PER_REQUEST, EDIT_OP)
     result: dict = {"part_id": part.id, "status": "applied", "requests": [], "new_event_ids": [], "rows": len(rows),
                     "native_path": EDIT_OP}
+    # A linear copy may span several existing engine batches. Continue only
+    # from the revision that the previous verified insert actually returned.
+    chain = chain_inserts and lane_revision is not None and all(r.kind in INSERT_KINDS for r in rows)
+    if lane_revision is not None and len(rows) > size and not chain:
+        raise ValueError("This lane edit requires a single native request. Reduce the range or split explicitly.")
     for start in range(0, len(rows), size):
         chunk = list(rows[start:start + size])
         if checkpoint is not None:
             checkpoint()
-        reply = session.call(request_wire(part, chunk), writes=True, checkpoint=checkpoint)
+        reply = session.call(request_wire(part, chunk, lane_revision=lane_revision), writes=True, checkpoint=checkpoint)
         rid = str(reply.get("id")) if reply.get("id") is not None else None
         take = reply.get("recording_take") is True
+        if reply.get("child_time_kind") == 1:
+            result.update(child_time_kind=1, native_time_unit="seconds")
+            if reply.get("verification_domain"):
+                result["verification_domain"] = reply["verification_domain"]
+            if reply.get("projected_ticks_exact") is False:
+                result.update(projected_ticks_exact=False, tick_tolerance=1e-6)
         if not _verified(reply, chunk):
             outcome = "not_submitted" if reply.get("submitted") is False else (
-                "restored" if reply.get("restored_before_state") is True or reply.get("rolled_back") is True else "unknown")
+                "restored" if reply.get("restored_before_state") is True else "unknown")
             result.update(status="incomplete" if result["requests"] else "refused", request_id=rid,
                           failed_batch_outcome=outcome, error=reply.get("error") or reply.get("verification_error")
                           or "Cubase did not verify the MIDI edit.")
             return result
-        result["new_event_ids"] += [str(x) for x in reply.get("new_event_ids") or []]
+        inserted = reply.get("new_event_ids") or []
+        ordered = reply.get("input_order_event_ids")
+        if inserted and isinstance(ordered, list) and len(ordered) == len(inserted) == len(set(inserted)) and set(ordered) == set(inserted):
+            inserted = ordered
+            result.setdefault("input_order_event_ids", []).extend(ordered)
+        result["new_event_ids"] += [str(x) for x in inserted]
+        if reply.get("lane_revision"):
+            result["lane_revision"] = reply["lane_revision"]
+        if reply.get("stored_ticks_exact") is False:
+            # Native verify accepted <= kTickNoise. Preserve the qualification and never replay.
+            result["stored_ticks_exact"] = False
+            result["tick_tolerance"] = 1e-6
         entry = {"edit_request_id": rid, "rows": len(chunk)}
-        if take:
-            entry["recording_take"] = True   # no receipt during a take
+        if take or reply.get("joined_transaction") is True:
+            entry["recording_take" if take else "joined_transaction"] = True
+            result.setdefault("undo_steps", 0)
+            if take:
+                from .transaction import TAKE_NOTE
+                result["recording_note"] = TAKE_NOTE
         else:
+            result["undo_steps"] = result.get("undo_steps", 0) + 1
             try:
                 kept = session.call(RETAIN_OP, writes=True)
             except BridgeError as exc:
@@ -168,6 +218,9 @@ def edit_part_events(session: MailboxSession, part: "Part", rows: Sequence[Row],
                 result["requests"].append(entry)
                 return result
             entry["retain_request_id"] = str(kept.get("id")) if kept.get("id") is not None else None
+            if rid and kept.get("retained") is True and getattr(session, "history_index", None):
+                from .transaction import current
+                session.history_index.retain(rid, kept, current())
             if kept.get("ok") is not True:
                 result.update(status="incomplete", request_id=rid, failed_batch_outcome="applied_pending",
                               error=kept.get("error")
@@ -175,6 +228,14 @@ def edit_part_events(session: MailboxSession, part: "Part", rows: Sequence[Row],
                 result["requests"].append(entry)
                 return result
         result["requests"].append(entry)
+        if chain and start + len(chunk) < len(rows):
+            next_revision = reply.get("lane_revision")
+            if not isinstance(next_revision, str) or not _ID.fullmatch(next_revision):
+                result.update(status="incomplete", request_id=rid, failed_batch_outcome="not_submitted",
+                              error="The previous batch was applied but its lane revision was unavailable. "
+                                    "No following batch was sent.", automatic_retry_allowed=False)
+                return result
+            lane_revision = next_revision
     return result
 
 

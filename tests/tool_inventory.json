@@ -1,0 +1,4325 @@
+{
+  "tools": {
+    "arrangement_read": {
+      "owner": "project",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {
+        "limit": "integer",
+        "offset": "integer",
+        "tracks": "array",
+        "tracks[]": "string"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "audio_event_edit": {
+      "owner": "audio",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "action": "string!",
+        "event": "array|string!",
+        "event[]": "string",
+        "fade_in_seconds": "number",
+        "fade_out_seconds": "number",
+        "gain_db": "number",
+        "muted": "boolean",
+        "position": "array|object|string",
+        "position.bar": "integer!",
+        "position.beat": "integer",
+        "position.project_seconds": "number!",
+        "position.project_tick": "number!",
+        "position.sixteenth": "integer",
+        "position.tick": "integer",
+        "position[]": "string",
+        "repeat": "object",
+        "repeat.count": "integer",
+        "repeat.every": "number|string!",
+        "repeat.until": "string",
+        "right_event": "string"
+      },
+      "choices": {
+        "action": [
+          "crossfade",
+          "duplicate",
+          "move",
+          "remove_crossfade",
+          "set_fades",
+          "set_properties",
+          "split",
+          "trim_left",
+          "trim_right"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "position.project_tick": "integer|number!",
+        "position[]": "object|string",
+        "position[].bar": "integer!",
+        "position[].beat": "integer",
+        "position[].project_seconds": "number!",
+        "position[].project_tick": "integer|number!",
+        "position[].sixteenth": "integer",
+        "position[].tick": "integer"
+      },
+      "tool_aliases": {
+        "audio_event_duplicate": "duplicate",
+        "audio_event_split": "split",
+        "audio_event_move": "move",
+        "audio_event_fades": "set_fades",
+        "audio_event_properties": "set_properties",
+        "audio_crossfade": "crossfade"
+      },
+      "arg_aliases": {
+        "start": [
+          "position",
+          null
+        ],
+        "positions": [
+          "position",
+          null
+        ]
+      }
+    },
+    "audio_event_read": {
+      "owner": "audio",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {
+        "event": "string!"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "audio_events_delete": {
+      "owner": "audio",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "destructive",
+      "fields": {
+        "events": "array!",
+        "events[]": "string"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "audio_export_render": {
+      "owner": "audio",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "action": "string!",
+        "auto_retain": "boolean",
+        "auto_verify": "boolean",
+        "bit_depth": "integer|string",
+        "channel": "string",
+        "channel_limit": "integer",
+        "channels": "array|string",
+        "channels[]": "string",
+        "directory": "string",
+        "end": "string",
+        "expect_sound": "boolean",
+        "file_stem": "string",
+        "job_id": "integer",
+        "length_seconds": "number",
+        "mute_source_events": "boolean",
+        "project_id": "string",
+        "receipt": "integer",
+        "render_type": "string",
+        "sample_rate": "integer",
+        "start": "string",
+        "start_seconds": "number",
+        "status_token": "string",
+        "track": "string"
+      },
+      "choices": {
+        "action": [
+          "mixdown_cancel",
+          "mixdown_poll",
+          "mixdown_start",
+          "mixdown_status",
+          "render_in_place",
+          "render_in_place_undo"
+        ],
+        "bit_depth": [
+          "16",
+          "24",
+          "32",
+          "32f",
+          "64f"
+        ],
+        "render_type": [
+          "channel_settings",
+          "complete_signal_path",
+          "complete_signal_path_master_fx",
+          "dry"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "end": "object|string",
+        "end.bar": "integer!",
+        "end.beat": "integer",
+        "end.project_seconds": "number!",
+        "end.project_tick": "integer|number!",
+        "end.sixteenth": "integer",
+        "end.tick": "integer",
+        "start": "object|string",
+        "start.bar": "integer!",
+        "start.beat": "integer",
+        "start.project_seconds": "number!",
+        "start.project_tick": "integer|number!",
+        "start.sixteenth": "integer",
+        "start.tick": "integer"
+      }
+    },
+    "audio_import": {
+      "owner": "audio",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [],
+      "access": "write",
+      "fields": {
+        "convert_bit_depth": "boolean",
+        "convert_sample_rate": "boolean",
+        "copy_to_project_audio": "boolean",
+        "media_id": "string",
+        "position": "string",
+        "source_path": "string",
+        "track": "string"
+      },
+      "choices": {},
+      "batch": true,
+      "accepted_fields": {
+        "position": "object|string",
+        "position.bar": "integer!",
+        "position.beat": "integer",
+        "position.project_seconds": "number!",
+        "position.project_tick": "integer|number!",
+        "position.sixteenth": "integer",
+        "position.tick": "integer"
+      },
+      "arg_aliases": {
+        "sound_id": [
+          "media_id",
+          null
+        ],
+        "file_path": [
+          "source_path",
+          null
+        ],
+        "path": [
+          "source_path",
+          null
+        ]
+      }
+    },
+    "automation_edit": {
+      "owner": "automation",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "action": "string!",
+        "bezier_xyw": "array",
+        "bezier_xyw[]": "number",
+        "boundary": "string",
+        "channel": "string",
+        "curve_shape": "string",
+        "db": "number|string",
+        "delta": "number",
+        "detail": "boolean",
+        "edits": "array",
+        "edits[]": "object",
+        "edits[].bezier_xyw": "array",
+        "edits[].bezier_xyw[]": "number",
+        "edits[].curve_shape": "string",
+        "edits[].db": "number|string",
+        "edits[].id": "string",
+        "edits[].linear_gain": "number",
+        "edits[].normalized": "number",
+        "edits[].option": "string",
+        "edits[].point_id": "string",
+        "edits[].position": "integer|number|object|string",
+        "edits[].project_seconds": "number",
+        "edits[].project_tick": "number",
+        "end": "number|string",
+        "expected_revision": "string",
+        "follow": "object",
+        "follow.notes": "boolean",
+        "follow.pitch": "integer|string",
+        "follow.track": "string!",
+        "linear_gain": "number",
+        "normalized": "number",
+        "parameter_id": "integer|string",
+        "parameter_key": "string",
+        "plugin_id": "string",
+        "point_id": "string",
+        "point_ids": "array",
+        "point_ids[]": "string",
+        "points": "array",
+        "points[]": "object",
+        "points[].bezier_xyw": "array",
+        "points[].bezier_xyw[]": "number",
+        "points[].curve_shape": "string",
+        "points[].db": "number|string",
+        "points[].linear_gain": "number",
+        "points[].normalized": "number",
+        "points[].offset": "number|string",
+        "points[].option": "string",
+        "points[].position": "number|string",
+        "points[].project_seconds": "number",
+        "points[].project_tick": "number",
+        "position": "number|string",
+        "project_seconds": "number",
+        "project_tick": "number",
+        "receipt": "string",
+        "repeat": "object",
+        "repeat.count": "integer",
+        "repeat.every": "number|string!",
+        "repeat.until": "number|string",
+        "replace": "boolean",
+        "scale": "number",
+        "send_number": "integer",
+        "shift_seconds": "number",
+        "shift_ticks": "number",
+        "step_mode": "string",
+        "target": "string"
+      },
+      "choices": {
+        "action": [
+          "add_points",
+          "delete_points",
+          "edit_point",
+          "edit_points",
+          "ensure_lane",
+          "offset_points",
+          "set_curve"
+        ],
+        "boundary": [
+          "points_only",
+          "preserve"
+        ],
+        "curve_shape": [
+          "bezier",
+          "hold",
+          "linear",
+          "ramp",
+          "step"
+        ],
+        "db": [
+          "negative_infinity"
+        ],
+        "edits[].curve_shape": [
+          "bezier",
+          "hold",
+          "linear",
+          "ramp",
+          "step"
+        ],
+        "edits[].db": [
+          "negative_infinity"
+        ],
+        "parameter_key": [
+          "mute",
+          "pan",
+          "send0_level",
+          "send1_level",
+          "send2_level",
+          "send3_level",
+          "send4_level",
+          "send5_level",
+          "send6_level",
+          "send7_level",
+          "volume"
+        ],
+        "points[].curve_shape": [
+          "bezier",
+          "hold",
+          "linear",
+          "ramp",
+          "step"
+        ],
+        "points[].db": [
+          "negative_infinity"
+        ],
+        "receipt": [
+          "changes",
+          "full",
+          "ids",
+          "summary"
+        ],
+        "step_mode": [
+          "native",
+          "persistent"
+        ],
+        "target": [
+          "channel_lane",
+          "channel_volume",
+          "plugin_parameter"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "edits[].project_tick": "integer|number",
+        "end": "number|object|string",
+        "end.bar": "integer!",
+        "end.beat": "integer",
+        "end.project_seconds": "number!",
+        "end.project_tick": "integer|number!",
+        "end.sixteenth": "integer",
+        "end.tick": "integer",
+        "points[].position": "number|object|string",
+        "points[].position.bar": "integer!",
+        "points[].position.beat": "integer",
+        "points[].position.project_seconds": "number!",
+        "points[].position.project_tick": "integer|number!",
+        "points[].position.sixteenth": "integer",
+        "points[].position.tick": "integer",
+        "points[].project_tick": "integer|number",
+        "position": "number|object|string",
+        "position.bar": "integer!",
+        "position.beat": "integer",
+        "position.project_seconds": "number!",
+        "position.project_tick": "integer|number!",
+        "position.sixteenth": "integer",
+        "position.tick": "integer",
+        "project_tick": "integer|number",
+        "repeat.until": "number|object|string",
+        "repeat.until.bar": "integer!",
+        "repeat.until.beat": "integer",
+        "repeat.until.project_seconds": "number!",
+        "repeat.until.project_tick": "integer|number!",
+        "repeat.until.sixteenth": "integer",
+        "repeat.until.tick": "integer"
+      }
+    },
+    "automation_read": {
+      "owner": "automation",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {
+        "channel": "string",
+        "detail": "boolean",
+        "end": "number|string",
+        "limit": "integer",
+        "offset": "integer",
+        "parameter_id": "integer|string",
+        "parameter_key": "string",
+        "plugin_id": "string",
+        "send_number": "integer",
+        "start": "number|string",
+        "target": "string"
+      },
+      "choices": {
+        "parameter_key": [
+          "mute",
+          "pan",
+          "send0_level",
+          "send1_level",
+          "send2_level",
+          "send3_level",
+          "send4_level",
+          "send5_level",
+          "send6_level",
+          "send7_level",
+          "volume"
+        ],
+        "target": [
+          "channel_keys",
+          "channel_lane",
+          "channel_volume",
+          "plugin_parameter"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "end": "number|object|string",
+        "end.bar": "integer!",
+        "end.beat": "integer",
+        "end.project_seconds": "number!",
+        "end.project_tick": "integer|number!",
+        "end.sixteenth": "integer",
+        "end.tick": "integer",
+        "start": "number|object|string",
+        "start.bar": "integer!",
+        "start.beat": "integer",
+        "start.project_seconds": "number!",
+        "start.project_tick": "integer|number!",
+        "start.sixteenth": "integer",
+        "start.tick": "integer"
+      }
+    },
+    "channel_strip_edit": {
+      "owner": "mixer",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "action": "string!",
+        "allow_foreground_ui": "boolean",
+        "channel": "string!",
+        "module": "integer|string",
+        "parameters": "array",
+        "parameters[]": "object",
+        "parameters[].mode": "string",
+        "parameters[].parameter_id": "integer!",
+        "parameters[].value": "number!",
+        "slot_index": "integer!"
+      },
+      "choices": {
+        "action": [
+          "clear_module",
+          "load_empty_module",
+          "replace_module",
+          "set_parameters"
+        ],
+        "parameters[].mode": [
+          "normalized",
+          "plain"
+        ]
+      },
+      "batch": true
+    },
+    "channel_strip_read": {
+      "owner": "mixer",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {
+        "channel": "string!",
+        "include_options": "boolean",
+        "include_parameters": "boolean",
+        "max_parameters": "integer",
+        "param_query": "string",
+        "slot_index": "integer"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "cubase_batch": {
+      "owner": "client",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "destructive",
+      "fields": {
+        "code": "string",
+        "receipt": "string",
+        "steps": "array",
+        "steps[]": "object",
+        "steps[].always": "boolean",
+        "steps[].args": "object",
+        "steps[].fields": "array",
+        "steps[].fields[]": "string",
+        "steps[].for_each": "object",
+        "steps[].id": "string",
+        "steps[].tool": "string!",
+        "stop_on_error": "boolean",
+        "validate_only": "boolean"
+      },
+      "choices": {
+        "receipt": [
+          "full",
+          "ids",
+          "summary"
+        ]
+      },
+      "batch": false
+    },
+    "cubase_command": {
+      "owner": "ui",
+      "status": "declared",
+      "profiles": [
+        "maintenance"
+      ],
+      "background": [
+        "maintenance"
+      ],
+      "access": "destructive",
+      "fields": {
+        "action": "string!",
+        "allow_unverified": "boolean",
+        "answer": "string",
+        "category": "string",
+        "command": "string",
+        "window": "string"
+      },
+      "choices": {
+        "action": [
+          "answer",
+          "list",
+          "run",
+          "state"
+        ]
+      },
+      "batch": false
+    },
+    "cubase_launch": {
+      "owner": "project",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "idempotent",
+      "fields": {
+        "executable_path": "string",
+        "project_path": "string",
+        "timeout_seconds": "number",
+        "wait_for_bridge": "boolean"
+      },
+      "choices": {},
+      "batch": false
+    },
+    "cubase_status": {
+      "owner": "project",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {},
+      "choices": {},
+      "batch": true
+    },
+    "cubase_ui": {
+      "owner": "ui",
+      "status": "declared",
+      "profiles": [
+        "maintenance"
+      ],
+      "background": [
+        "maintenance"
+      ],
+      "access": "destructive",
+      "fields": {
+        "action": "string!",
+        "allow_input": "boolean",
+        "answer": "string",
+        "include_hidden": "boolean",
+        "input_kind": "string",
+        "path": "string",
+        "rule": "string",
+        "window": "string",
+        "x": "integer",
+        "y": "integer"
+      },
+      "choices": {
+        "action": [
+          "answer_dialog",
+          "close_window",
+          "dialogs",
+          "post_input",
+          "status",
+          "windows"
+        ],
+        "input_kind": [
+          "char",
+          "click",
+          "key"
+        ]
+      },
+      "batch": false
+    },
+    "cubase_window_capture": {
+      "owner": "ui",
+      "status": "declared",
+      "profiles": [
+        "maintenance"
+      ],
+      "background": [
+        "maintenance"
+      ],
+      "access": "destructive",
+      "fields": {
+        "max_side": "integer",
+        "path": "string",
+        "title_contains": "string",
+        "window": "string"
+      },
+      "choices": {},
+      "batch": false
+    },
+    "expression_map": {
+      "owner": "midi",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "action": "string",
+        "edits": "array",
+        "edits[]": "object",
+        "edits[].attack_compensation_ms": "integer",
+        "edits[].separation_ms": "integer",
+        "edits[].slot": "array|integer|string!",
+        "edits[].slot[]": "integer|string",
+        "edits[].target_advance_ms": "integer",
+        "file_path": "string",
+        "in_place": "boolean",
+        "note_shift_ms": "number",
+        "output_path": "string",
+        "slots": "array|integer|string",
+        "slots[]": "integer|string",
+        "source_sha256": "string",
+        "track_delay_ms": "number"
+      },
+      "choices": {
+        "action": [
+          "edit",
+          "open_setup",
+          "preview",
+          "read",
+          "setup_state"
+        ]
+      },
+      "batch": true
+    },
+    "instrument_preset_load": {
+      "owner": "presets",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "action": "string",
+        "foreground": "string",
+        "keep_browser_open": "boolean",
+        "name": "string",
+        "position": "string",
+        "preset_path": "string",
+        "sound_id": "string",
+        "track": "string"
+      },
+      "choices": {
+        "action": [
+          "close_browser",
+          "finish_load",
+          "load",
+          "restore_snapshot",
+          "save_snapshot"
+        ],
+        "foreground": [
+          "allow",
+          "auto",
+          "refuse"
+        ]
+      },
+      "batch": true
+    },
+    "kontakt_rack": {
+      "owner": "presets",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "action": "string",
+        "auto_load_parent": "boolean",
+        "configure_track_channel": "boolean",
+        "control_kind": "string",
+        "control_name": "string",
+        "host_automation_id": "integer",
+        "include_unbound": "boolean",
+        "key_range": "object",
+        "key_range{}": "integer",
+        "library": "string",
+        "midi_cc": "integer",
+        "midi_channel": "integer|string",
+        "mode": "string",
+        "name": "string",
+        "output": "string",
+        "param_limit": "integer",
+        "param_offset": "integer",
+        "preset_path": "string",
+        "query": "string",
+        "read_panel": "boolean",
+        "read_state": "boolean",
+        "record_observed": "boolean",
+        "replace_existing": "boolean",
+        "routes": "array",
+        "routes[]": "object",
+        "slot": "integer|string",
+        "sound_id": "string",
+        "track": "array|string",
+        "track[]": "string",
+        "tracks": "array",
+        "tracks[]": "string"
+      },
+      "choices": {
+        "action": [
+          "controls",
+          "inspect",
+          "load_multi",
+          "load_slot",
+          "load_snapshot",
+          "map_control",
+          "set_routing",
+          "unmap_control"
+        ],
+        "control_kind": [
+          "all",
+          "host",
+          "keyswitch",
+          "midi_cc"
+        ],
+        "midi_channel": [
+          "Omni",
+          "omni"
+        ],
+        "mode": [
+          "append_multi",
+          "append_slot",
+          "replace_multi",
+          "replace_slot",
+          "single_slot"
+        ]
+      },
+      "batch": true
+    },
+    "markers_edit": {
+      "owner": "transport",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "action": "string!",
+        "description": "string",
+        "end": "string",
+        "marker": "integer|string",
+        "marker_type": "string",
+        "start": "string",
+        "track": "string"
+      },
+      "choices": {
+        "action": [
+          "create",
+          "delete",
+          "edit",
+          "read"
+        ],
+        "marker_type": [
+          "cycle",
+          "position"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "end": "object|string",
+        "end.bar": "integer!",
+        "end.beat": "integer",
+        "end.project_seconds": "number!",
+        "end.project_tick": "integer|number!",
+        "end.sixteenth": "integer",
+        "end.tick": "integer",
+        "start": "object|string",
+        "start.bar": "integer!",
+        "start.beat": "integer",
+        "start.project_seconds": "number!",
+        "start.project_tick": "integer|number!",
+        "start.sixteenth": "integer",
+        "start.tick": "integer"
+      }
+    },
+    "media_preview": {
+      "owner": "media",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "idempotent",
+      "fields": {
+        "action": "string!",
+        "media_id": "string"
+      },
+      "choices": {
+        "action": [
+          "start",
+          "stop"
+        ]
+      },
+      "batch": true,
+      "arg_aliases": {
+        "sound_id": [
+          "media_id",
+          null
+        ]
+      }
+    },
+    "media_search": {
+      "owner": "media",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {
+        "cursor": "string",
+        "folder": "string",
+        "key": "string",
+        "kind": "string",
+        "limit": "integer",
+        "max_bpm": "number",
+        "min_bpm": "number",
+        "offset": "integer",
+        "plugin": "string",
+        "query": "string",
+        "refresh": "boolean",
+        "sound_types": "array",
+        "sound_types[]": "string"
+      },
+      "choices": {
+        "kind": [
+          "loop",
+          "one_shot"
+        ],
+        "sound_types[]": [
+          "kit",
+          "midi",
+          "patch",
+          "preset",
+          "sample"
+        ]
+      },
+      "batch": true
+    },
+    "mediabay_cache_search": {
+      "owner": "media",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {
+        "category": "string",
+        "limit": "integer",
+        "max_bpm": "number",
+        "media_type": "string",
+        "min_bpm": "number",
+        "offset": "integer",
+        "plugin_name": "string",
+        "query": "string",
+        "style": "string"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "midi_add_controls": {
+      "owner": "midi",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "controls": "array!",
+        "controls[]": "object",
+        "controls[].bezier_xyw": "array",
+        "controls[].bezier_xyw[]": "number",
+        "controls[].channel": "integer",
+        "controls[].controller": "integer!",
+        "controls[].curve": "string",
+        "controls[].curve_shape": "string",
+        "controls[].position": "number|string!",
+        "controls[].value": "integer!",
+        "default_channel": "integer",
+        "part": "string",
+        "part_at": "number|string",
+        "receipt": "string",
+        "repeat": "object",
+        "repeat.count": "integer",
+        "repeat.every": "number|string!",
+        "repeat.until": "number|string",
+        "replace": "object",
+        "replace.end": "number|string!",
+        "replace.start": "number|string!",
+        "track": "string"
+      },
+      "choices": {
+        "controls[].curve": [
+          "bezier",
+          "hold",
+          "linear"
+        ],
+        "controls[].curve_shape": [
+          "bezier",
+          "hold",
+          "linear"
+        ],
+        "receipt": [
+          "full",
+          "ids",
+          "summary"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "controls[].position": "number|object|string!",
+        "controls[].position.bar": "integer!",
+        "controls[].position.beat": "integer",
+        "controls[].position.project_seconds": "number!",
+        "controls[].position.project_tick": "integer|number!",
+        "controls[].position.sixteenth": "integer",
+        "controls[].position.tick": "integer",
+        "part_at": "number|object|string",
+        "part_at.bar": "integer!",
+        "part_at.beat": "integer",
+        "part_at.project_seconds": "number!",
+        "part_at.project_tick": "integer|number!",
+        "part_at.sixteenth": "integer",
+        "part_at.tick": "integer",
+        "repeat.until": "number|object|string",
+        "repeat.until.bar": "integer!",
+        "repeat.until.beat": "integer",
+        "repeat.until.project_seconds": "number!",
+        "repeat.until.project_tick": "integer|number!",
+        "repeat.until.sixteenth": "integer",
+        "repeat.until.tick": "integer",
+        "replace.end": "number|object|string!",
+        "replace.end.bar": "integer!",
+        "replace.end.beat": "integer",
+        "replace.end.project_seconds": "number!",
+        "replace.end.project_tick": "integer|number!",
+        "replace.end.sixteenth": "integer",
+        "replace.end.tick": "integer",
+        "replace.start": "number|object|string!",
+        "replace.start.bar": "integer!",
+        "replace.start.beat": "integer",
+        "replace.start.project_seconds": "number!",
+        "replace.start.project_tick": "integer|number!",
+        "replace.start.sixteenth": "integer",
+        "replace.start.tick": "integer"
+      }
+    },
+    "midi_add_lane_points": {
+      "owner": "midi",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "default_channel": "integer",
+        "part": "string",
+        "part_at": "number|string",
+        "points": "array!",
+        "points[]": "object",
+        "points[].bezier_xyw": "array",
+        "points[].bezier_xyw[]": "number",
+        "points[].channel": "integer",
+        "points[].curve": "string",
+        "points[].curve_shape": "string",
+        "points[].kind": "string!",
+        "points[].note_number": "integer|string",
+        "points[].position": "number|string!",
+        "points[].pressure": "integer",
+        "points[].program_number": "integer",
+        "points[].signed_value": "integer",
+        "points[].value": "integer",
+        "receipt": "string",
+        "repeat": "object",
+        "repeat.count": "integer",
+        "repeat.every": "number|string!",
+        "repeat.until": "number|string",
+        "replace": "object",
+        "replace.end": "number|string!",
+        "replace.start": "number|string!",
+        "track": "string"
+      },
+      "choices": {
+        "points[].curve": [
+          "bezier",
+          "hold",
+          "linear"
+        ],
+        "points[].curve_shape": [
+          "bezier",
+          "hold",
+          "linear"
+        ],
+        "points[].kind": [
+          "channel_pressure",
+          "pitch_bend",
+          "poly_pressure",
+          "program_change"
+        ],
+        "receipt": [
+          "full",
+          "ids",
+          "summary"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "part_at": "number|object|string",
+        "part_at.bar": "integer!",
+        "part_at.beat": "integer",
+        "part_at.project_seconds": "number!",
+        "part_at.project_tick": "integer|number!",
+        "part_at.sixteenth": "integer",
+        "part_at.tick": "integer",
+        "points[].position": "number|object|string!",
+        "points[].position.bar": "integer!",
+        "points[].position.beat": "integer",
+        "points[].position.project_seconds": "number!",
+        "points[].position.project_tick": "integer|number!",
+        "points[].position.sixteenth": "integer",
+        "points[].position.tick": "integer",
+        "repeat.until": "number|object|string",
+        "repeat.until.bar": "integer!",
+        "repeat.until.beat": "integer",
+        "repeat.until.project_seconds": "number!",
+        "repeat.until.project_tick": "integer|number!",
+        "repeat.until.sixteenth": "integer",
+        "repeat.until.tick": "integer",
+        "replace.end": "number|object|string!",
+        "replace.end.bar": "integer!",
+        "replace.end.beat": "integer",
+        "replace.end.project_seconds": "number!",
+        "replace.end.project_tick": "integer|number!",
+        "replace.end.sixteenth": "integer",
+        "replace.end.tick": "integer",
+        "replace.start": "number|object|string!",
+        "replace.start.bar": "integer!",
+        "replace.start.beat": "integer",
+        "replace.start.project_seconds": "number!",
+        "replace.start.project_tick": "integer|number!",
+        "replace.start.sixteenth": "integer",
+        "replace.start.tick": "integer"
+      }
+    },
+    "midi_add_notes": {
+      "owner": "midi",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "default_channel": "integer",
+        "default_velocity": "integer",
+        "notes": "array!",
+        "notes[]": "object",
+        "notes[].channel": "integer",
+        "notes[].duration": "integer|number|string",
+        "notes[].duration_beats": "number",
+        "notes[].duration_ticks": "number",
+        "notes[].end": "string",
+        "notes[].pitch": "integer|string!",
+        "notes[].release_velocity": "integer",
+        "notes[].start": "string!",
+        "notes[].velocity": "integer",
+        "part": "string",
+        "part_at": "number|string",
+        "receipt": "string",
+        "repeat": "object",
+        "repeat.count": "integer",
+        "repeat.every": "number|string!",
+        "repeat.until": "string",
+        "track": "string"
+      },
+      "choices": {
+        "receipt": [
+          "full",
+          "ids",
+          "summary"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "notes[].duration_ticks": "integer|number",
+        "notes[].end": "object|string",
+        "notes[].end.bar": "integer!",
+        "notes[].end.beat": "integer",
+        "notes[].end.project_tick": "integer|number!",
+        "notes[].end.sixteenth": "integer",
+        "notes[].end.tick": "integer",
+        "notes[].start": "object|string!",
+        "notes[].start.bar": "integer!",
+        "notes[].start.beat": "integer",
+        "notes[].start.project_tick": "integer|number!",
+        "notes[].start.sixteenth": "integer",
+        "notes[].start.tick": "integer",
+        "part_at": "number|object|string",
+        "part_at.bar": "integer!",
+        "part_at.beat": "integer",
+        "part_at.project_seconds": "number!",
+        "part_at.project_tick": "integer|number!",
+        "part_at.sixteenth": "integer",
+        "part_at.tick": "integer"
+      }
+    },
+    "midi_compose": {
+      "owner": "midi",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "beats_per_chord": "number",
+        "channel": "integer",
+        "chords": "array!",
+        "chords[]": "string",
+        "color_index": "integer",
+        "create_track_if_missing": "boolean",
+        "dry_run": "boolean",
+        "gate": "number",
+        "humanize_timing_beats": "number",
+        "humanize_velocity": "integer",
+        "key": "string",
+        "octave": "integer",
+        "part": "string",
+        "part_name": "string",
+        "pattern": "string",
+        "seed": "integer",
+        "start": "string",
+        "swing": "number",
+        "track": "string",
+        "velocity": "array|integer",
+        "velocity[]": "integer",
+        "velocity_contour": "string",
+        "voice_lead": "boolean"
+      },
+      "choices": {
+        "pattern": [
+          "arp_down",
+          "arp_up",
+          "arp_updown",
+          "bass_octave",
+          "bass_root",
+          "bass_walking",
+          "block",
+          "comp_syncopated",
+          "drum_boom_bap",
+          "drum_four_on_floor",
+          "drum_halftime",
+          "drum_pop_rock",
+          "drum_trap",
+          "melody_motif",
+          "ostinato_16th",
+          "ostinato_8th",
+          "piano_ballad"
+        ],
+        "velocity_contour": [
+          "accent_downbeat",
+          "arch",
+          "crescendo",
+          "decrescendo",
+          "flat"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "start": "object|string",
+        "start.bar": "integer!",
+        "start.beat": "integer",
+        "start.project_tick": "integer|number!",
+        "start.sixteenth": "integer",
+        "start.tick": "integer"
+      }
+    },
+    "midi_delete_events": {
+      "owner": "midi",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "destructive",
+      "fields": {
+        "channel": "integer",
+        "controller": "integer",
+        "end": "number|string",
+        "event_ids": "array",
+        "event_ids[]": "string",
+        "part": "string",
+        "part_at": "number|string",
+        "start": "number|string",
+        "track": "string"
+      },
+      "choices": {},
+      "batch": true,
+      "accepted_fields": {
+        "end": "number|object|string",
+        "end.bar": "integer!",
+        "end.beat": "integer",
+        "end.project_seconds": "number!",
+        "end.project_tick": "integer|number!",
+        "end.sixteenth": "integer",
+        "end.tick": "integer",
+        "part_at": "number|object|string",
+        "part_at.bar": "integer!",
+        "part_at.beat": "integer",
+        "part_at.project_seconds": "number!",
+        "part_at.project_tick": "integer|number!",
+        "part_at.sixteenth": "integer",
+        "part_at.tick": "integer",
+        "start": "number|object|string",
+        "start.bar": "integer!",
+        "start.beat": "integer",
+        "start.project_seconds": "number!",
+        "start.project_tick": "integer|number!",
+        "start.sixteenth": "integer",
+        "start.tick": "integer"
+      }
+    },
+    "midi_edit_controls": {
+      "owner": "midi",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "channel": "integer",
+        "controller": "integer",
+        "delta": "number",
+        "edits": "array",
+        "edits[]": "object",
+        "edits[].bezier_xyw": "array",
+        "edits[].bezier_xyw[]": "number",
+        "edits[].curve": "string",
+        "edits[].curve_shape": "string",
+        "edits[].expected_project_tick": "number",
+        "edits[].expected_value": "integer",
+        "edits[].id": "string!",
+        "edits[].position": "number|string",
+        "edits[].value": "integer",
+        "end": "number|string",
+        "part": "string",
+        "part_at": "number|string",
+        "scale": "number",
+        "start": "number|string",
+        "thin": "number",
+        "track": "string"
+      },
+      "choices": {
+        "edits[].curve": [
+          "bezier",
+          "hold",
+          "linear"
+        ],
+        "edits[].curve_shape": [
+          "bezier",
+          "hold",
+          "linear"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "edits[].expected_project_tick": "integer|number",
+        "edits[].position": "number|object|string",
+        "edits[].position.bar": "integer!",
+        "edits[].position.beat": "integer",
+        "edits[].position.project_seconds": "number!",
+        "edits[].position.project_tick": "integer|number!",
+        "edits[].position.sixteenth": "integer",
+        "edits[].position.tick": "integer",
+        "end": "number|object|string",
+        "end.bar": "integer!",
+        "end.beat": "integer",
+        "end.project_seconds": "number!",
+        "end.project_tick": "integer|number!",
+        "end.sixteenth": "integer",
+        "end.tick": "integer",
+        "part_at": "number|object|string",
+        "part_at.bar": "integer!",
+        "part_at.beat": "integer",
+        "part_at.project_seconds": "number!",
+        "part_at.project_tick": "integer|number!",
+        "part_at.sixteenth": "integer",
+        "part_at.tick": "integer",
+        "start": "number|object|string",
+        "start.bar": "integer!",
+        "start.beat": "integer",
+        "start.project_seconds": "number!",
+        "start.project_tick": "integer|number!",
+        "start.sixteenth": "integer",
+        "start.tick": "integer"
+      }
+    },
+    "midi_edit_lane_points": {
+      "owner": "midi",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "edits": "array!",
+        "edits[]": "object",
+        "edits[].bezier_xyw": "array",
+        "edits[].bezier_xyw[]": "number",
+        "edits[].channel": "integer",
+        "edits[].curve": "string",
+        "edits[].curve_shape": "string",
+        "edits[].id": "string!",
+        "edits[].note_number": "integer|string",
+        "edits[].position": "number|string",
+        "edits[].signed_pitch_bend": "integer",
+        "edits[].sysex_hex": "string",
+        "edits[].value": "integer",
+        "part": "string",
+        "part_at": "number|string",
+        "track": "string"
+      },
+      "choices": {
+        "edits[].curve": [
+          "bezier",
+          "hold",
+          "linear"
+        ],
+        "edits[].curve_shape": [
+          "bezier",
+          "hold",
+          "linear"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "edits[].position": "number|object|string",
+        "edits[].position.bar": "integer!",
+        "edits[].position.beat": "integer",
+        "edits[].position.project_seconds": "number!",
+        "edits[].position.project_tick": "integer|number!",
+        "edits[].position.sixteenth": "integer",
+        "edits[].position.tick": "integer",
+        "part_at": "number|object|string",
+        "part_at.bar": "integer!",
+        "part_at.beat": "integer",
+        "part_at.project_seconds": "number!",
+        "part_at.project_tick": "integer|number!",
+        "part_at.sixteenth": "integer",
+        "part_at.tick": "integer"
+      }
+    },
+    "midi_edit_notes": {
+      "owner": "midi",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "edits": "array!",
+        "edits[]": "object",
+        "edits[].duration": "integer|number|string",
+        "edits[].duration_beats": "number",
+        "edits[].duration_ticks": "number",
+        "edits[].end": "string",
+        "edits[].expected_pitch": "integer",
+        "edits[].expected_velocity": "integer",
+        "edits[].id": "string!",
+        "edits[].muted": "boolean",
+        "edits[].pitch": "integer|string",
+        "edits[].release_velocity": "integer",
+        "edits[].start": "string",
+        "edits[].velocity": "integer",
+        "part": "string",
+        "part_at": "number|string",
+        "track": "string"
+      },
+      "choices": {},
+      "batch": true,
+      "accepted_fields": {
+        "edits[].duration_ticks": "integer|number",
+        "edits[].end": "object|string",
+        "edits[].end.bar": "integer!",
+        "edits[].end.beat": "integer",
+        "edits[].end.project_tick": "integer|number!",
+        "edits[].end.sixteenth": "integer",
+        "edits[].end.tick": "integer",
+        "edits[].start": "object|string",
+        "edits[].start.bar": "integer!",
+        "edits[].start.beat": "integer",
+        "edits[].start.project_tick": "integer|number!",
+        "edits[].start.sixteenth": "integer",
+        "edits[].start.tick": "integer",
+        "part_at": "number|object|string",
+        "part_at.bar": "integer!",
+        "part_at.beat": "integer",
+        "part_at.project_seconds": "number!",
+        "part_at.project_tick": "integer|number!",
+        "part_at.sixteenth": "integer",
+        "part_at.tick": "integer"
+      }
+    },
+    "midi_file_io": {
+      "owner": "midi",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "action": "string!",
+        "file_path": "string!",
+        "part": "string",
+        "position": "string",
+        "source_track": "integer"
+      },
+      "choices": {
+        "action": [
+          "export_part",
+          "import_into_part"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "position": "object|string",
+        "position.bar": "integer!",
+        "position.beat": "integer",
+        "position.project_tick": "integer|number!",
+        "position.sixteenth": "integer",
+        "position.tick": "integer"
+      }
+    },
+    "midi_read_controls": {
+      "owner": "midi",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {
+        "channel": "integer",
+        "controller": "integer",
+        "end": "number|string",
+        "limit": "integer",
+        "offset": "integer",
+        "part": "string",
+        "part_at": "number|string",
+        "scope": "string",
+        "start": "number|string",
+        "track": "string"
+      },
+      "choices": {
+        "scope": [
+          "editor_selection",
+          "part"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "end": "number|object|string",
+        "end.bar": "integer!",
+        "end.beat": "integer",
+        "end.project_seconds": "number!",
+        "end.project_tick": "integer|number!",
+        "end.sixteenth": "integer",
+        "end.tick": "integer",
+        "part_at": "number|object|string",
+        "part_at.bar": "integer!",
+        "part_at.beat": "integer",
+        "part_at.project_seconds": "number!",
+        "part_at.project_tick": "integer|number!",
+        "part_at.sixteenth": "integer",
+        "part_at.tick": "integer",
+        "start": "number|object|string",
+        "start.bar": "integer!",
+        "start.beat": "integer",
+        "start.project_seconds": "number!",
+        "start.project_tick": "integer|number!",
+        "start.sixteenth": "integer",
+        "start.tick": "integer"
+      }
+    },
+    "midi_read_lanes": {
+      "owner": "midi",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {
+        "channel": "integer",
+        "end": "number|string",
+        "kind": "string",
+        "limit": "integer",
+        "offset": "integer",
+        "part": "string",
+        "part_at": "number|string",
+        "scope": "string",
+        "start": "number|string",
+        "track": "string"
+      },
+      "choices": {
+        "kind": [
+          "channel_pressure",
+          "pitch_bend",
+          "poly_pressure",
+          "program_change",
+          "sysex"
+        ],
+        "scope": [
+          "editor_selection",
+          "part"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "end": "number|object|string",
+        "end.bar": "integer!",
+        "end.beat": "integer",
+        "end.project_seconds": "number!",
+        "end.project_tick": "integer|number!",
+        "end.sixteenth": "integer",
+        "end.tick": "integer",
+        "part_at": "number|object|string",
+        "part_at.bar": "integer!",
+        "part_at.beat": "integer",
+        "part_at.project_seconds": "number!",
+        "part_at.project_tick": "integer|number!",
+        "part_at.sixteenth": "integer",
+        "part_at.tick": "integer",
+        "start": "number|object|string",
+        "start.bar": "integer!",
+        "start.beat": "integer",
+        "start.project_seconds": "number!",
+        "start.project_tick": "integer|number!",
+        "start.sixteenth": "integer",
+        "start.tick": "integer"
+      }
+    },
+    "midi_read_notes": {
+      "owner": "midi",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {
+        "end": "string",
+        "include_mute": "boolean",
+        "limit": "integer",
+        "offset": "integer",
+        "part": "string",
+        "part_at": "number|string",
+        "scope": "string",
+        "start": "string",
+        "track": "string"
+      },
+      "choices": {
+        "scope": [
+          "editor_selection",
+          "part"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "end": "object|string",
+        "end.bar": "integer!",
+        "end.beat": "integer",
+        "end.project_tick": "integer|number!",
+        "end.sixteenth": "integer",
+        "end.tick": "integer",
+        "part_at": "number|object|string",
+        "part_at.bar": "integer!",
+        "part_at.beat": "integer",
+        "part_at.project_seconds": "number!",
+        "part_at.project_tick": "integer|number!",
+        "part_at.sixteenth": "integer",
+        "part_at.tick": "integer",
+        "start": "object|string",
+        "start.bar": "integer!",
+        "start.beat": "integer",
+        "start.project_tick": "integer|number!",
+        "start.sixteenth": "integer",
+        "start.tick": "integer"
+      }
+    },
+    "midi_routing_read": {
+      "owner": "routing",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {
+        "mode": "string",
+        "track": "array|string!",
+        "track[]": "string"
+      },
+      "choices": {
+        "mode": [
+          "mme",
+          "vst_instrument"
+        ]
+      },
+      "batch": true
+    },
+    "midi_routing_set": {
+      "owner": "routing",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "destinations": "array",
+        "destinations[]": "string",
+        "input_port": "string",
+        "mode": "string",
+        "output_channel": "integer|string",
+        "track": "array|string!",
+        "track[]": "string"
+      },
+      "choices": {
+        "mode": [
+          "mme",
+          "vst_instrument"
+        ],
+        "output_channel": [
+          "Any",
+          "any"
+        ]
+      },
+      "batch": true
+    },
+    "midi_set_event_channels": {
+      "owner": "midi",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "edits": "array!",
+        "edits[]": "object",
+        "edits[].channel": "integer!",
+        "edits[].expected_channel": "integer!",
+        "edits[].id": "string!",
+        "part": "string"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "midi_transform_notes": {
+      "owner": "midi",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "action": "string!",
+        "duration_beats": "number",
+        "end": "string",
+        "end_velocity": "integer",
+        "event_ids": "array",
+        "event_ids[]": "string",
+        "factor": "number",
+        "gap_ticks": "integer",
+        "grid_division": "string",
+        "offset": "integer",
+        "part": "string",
+        "quantize_ends": "boolean",
+        "scale": "string",
+        "seed": "integer",
+        "semitones": "integer",
+        "start": "string",
+        "start_velocity": "integer",
+        "strength": "number",
+        "swing": "number",
+        "timing_ticks": "integer",
+        "velocity_range": "integer"
+      },
+      "choices": {
+        "action": [
+          "fixed_length",
+          "humanize",
+          "legato",
+          "quantize",
+          "scale_length",
+          "transpose",
+          "velocity_ramp",
+          "velocity_scale"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "end": "object|string",
+        "end.bar": "integer!",
+        "end.beat": "integer",
+        "end.project_tick": "integer|number!",
+        "end.sixteenth": "integer",
+        "end.tick": "integer",
+        "start": "object|string",
+        "start.bar": "integer!",
+        "start.beat": "integer",
+        "start.project_tick": "integer|number!",
+        "start.sixteenth": "integer",
+        "start.tick": "integer"
+      }
+    },
+    "mixer_edit": {
+      "owner": "mixer",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "action": "string",
+        "edits": "array",
+        "edits[]": "object",
+        "edits[].automation_read": "boolean",
+        "edits[].automation_write": "boolean",
+        "edits[].channel": "string!",
+        "edits[].monitor": "boolean",
+        "edits[].mute": "boolean",
+        "edits[].pan": "number",
+        "edits[].phase_invert": "boolean",
+        "edits[].pre_gain": "number",
+        "edits[].pre_high_cut": "number|string",
+        "edits[].pre_high_cut_on": "boolean",
+        "edits[].pre_low_cut": "number|string",
+        "edits[].pre_low_cut_on": "boolean",
+        "edits[].record_enable": "boolean",
+        "edits[].solo": "boolean",
+        "edits[].solo_linked_effects": "string",
+        "edits[].volume_db": "number",
+        "preview": "boolean",
+        "restore_token": "string",
+        "temporary": "boolean"
+      },
+      "choices": {
+        "action": [
+          "unmute_all",
+          "unsolo_all"
+        ],
+        "edits[].solo_linked_effects": [
+          "mute",
+          "mute_and_solo"
+        ]
+      },
+      "batch": true
+    },
+    "mixer_meters_read": {
+      "owner": "mixer",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "channel": "string",
+        "compact": "boolean",
+        "limit": "integer",
+        "offline_fallback": "boolean",
+        "offset": "integer",
+        "play_from": "string",
+        "play_seconds": "number",
+        "sample_interval_ms": "integer",
+        "samples": "integer",
+        "scope": "string",
+        "target_profile": "string"
+      },
+      "choices": {
+        "scope": [
+          "both",
+          "channels",
+          "master_loudness",
+          "range_loudness"
+        ],
+        "target_profile": [
+          "apple_music",
+          "club",
+          "ebu_r128",
+          "film",
+          "spotify",
+          "streaming",
+          "tracking_headroom",
+          "youtube"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "play_from": "object|string",
+        "play_from.bar": "integer!",
+        "play_from.beat": "integer",
+        "play_from.project_seconds": "number!",
+        "play_from.project_tick": "integer|number!",
+        "play_from.sixteenth": "integer",
+        "play_from.tick": "integer"
+      }
+    },
+    "mixer_read": {
+      "owner": "mixer",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {
+        "channel": "string",
+        "fields": "array",
+        "fields[]": "string"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "mixer_send_edit": {
+      "owner": "mixer",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "idempotent",
+      "fields": {
+        "channel": "string!",
+        "enabled": "boolean",
+        "level_db": "number",
+        "pan": "number",
+        "pre_fader": "boolean",
+        "send_number": "integer!"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "note_expression_edit": {
+      "owner": "midi",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "action": "string!",
+        "delete_point_ids": "array",
+        "delete_point_ids[]": "string",
+        "edits": "array",
+        "edits[]": "object",
+        "edits[].normalized": "number",
+        "edits[].note_id": "string!",
+        "edits[].parameter_id": "integer!",
+        "edits[].point_id": "string!",
+        "edits[].position": "string",
+        "note_id": "string",
+        "parameter_id": "integer",
+        "part": "string",
+        "points": "array",
+        "points[]": "object",
+        "points[].normalized": "number!",
+        "points[].parameter_id": "integer",
+        "points[].position": "string!"
+      },
+      "choices": {
+        "action": [
+          "add_parameter",
+          "add_points",
+          "delete_points",
+          "edit_points",
+          "initialize"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "edits[].position": "object|string",
+        "edits[].position.bar": "integer!",
+        "edits[].position.beat": "integer",
+        "edits[].position.project_tick": "integer|number!",
+        "edits[].position.sixteenth": "integer",
+        "edits[].position.tick": "integer",
+        "points[].position": "object|string!",
+        "points[].position.bar": "integer!",
+        "points[].position.beat": "integer",
+        "points[].position.project_tick": "integer|number!",
+        "points[].position.sixteenth": "integer",
+        "points[].position.tick": "integer"
+      }
+    },
+    "note_expression_read": {
+      "owner": "midi",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {
+        "bus_index": "integer",
+        "channel": "string",
+        "include_catalog": "boolean",
+        "midi_channel": "integer",
+        "part": "string"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "part_create": {
+      "owner": "parts",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "allow_overlap": "boolean",
+        "end": "string!",
+        "name": "string!",
+        "start": "string!",
+        "track": "string"
+      },
+      "choices": {},
+      "batch": true,
+      "accepted_fields": {
+        "end": "object|string!",
+        "end.bar": "integer!",
+        "end.beat": "integer",
+        "end.project_seconds": "number!",
+        "end.project_tick": "integer|number!",
+        "end.sixteenth": "integer",
+        "end.tick": "integer",
+        "start": "object|string!",
+        "start.bar": "integer!",
+        "start.beat": "integer",
+        "start.project_seconds": "number!",
+        "start.project_tick": "integer|number!",
+        "start.sixteenth": "integer",
+        "start.tick": "integer"
+      }
+    },
+    "part_duplicate": {
+      "owner": "parts",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "allow_overlap": "boolean",
+        "include_controls": "boolean",
+        "name": "string",
+        "repeat": "object",
+        "repeat.count": "integer",
+        "repeat.every": "number|string!",
+        "repeat.until": "string",
+        "source_part": "string",
+        "start": "array|object|string",
+        "start.bar": "integer!",
+        "start.beat": "integer",
+        "start.project_tick": "number!",
+        "start.sixteenth": "integer",
+        "start.tick": "integer",
+        "start[]": "string",
+        "target_track": "string"
+      },
+      "choices": {},
+      "batch": true,
+      "accepted_fields": {
+        "start.project_tick": "integer|number!",
+        "start[]": "object|string",
+        "start[].bar": "integer!",
+        "start[].beat": "integer",
+        "start[].project_tick": "integer|number!",
+        "start[].sixteenth": "integer",
+        "start[].tick": "integer"
+      }
+    },
+    "part_edit": {
+      "owner": "parts",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "action": "string!",
+        "crossing_note_policy": "string",
+        "part": "string",
+        "position": "number|object|string!",
+        "position.bar": "integer!",
+        "position.beat": "integer",
+        "position.project_seconds": "number!",
+        "position.project_tick": "number!",
+        "position.sixteenth": "integer",
+        "position.tick": "integer"
+      },
+      "choices": {
+        "action": [
+          "move",
+          "resize_left",
+          "resize_right",
+          "slip",
+          "split",
+          "stretch_left",
+          "stretch_right"
+        ],
+        "crossing_note_policy": [
+          "keep_left",
+          "split"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "position.project_tick": "integer|number!"
+      }
+    },
+    "parts_batch_move": {
+      "owner": "parts",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "delta_beats": "number",
+        "delta_seconds": "number",
+        "mode": "string",
+        "parts": "array!",
+        "parts[]": "string"
+      },
+      "choices": {
+        "mode": [
+          "move",
+          "slip"
+        ]
+      },
+      "batch": true
+    },
+    "parts_delete": {
+      "owner": "parts",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "destructive",
+      "fields": {
+        "include_contents": "boolean",
+        "parts": "array!",
+        "parts[]": "string"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "parts_glue": {
+      "owner": "parts",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "parts": "array!",
+        "parts[]": "string"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "plugin_load": {
+      "owner": "plugins",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [],
+      "access": "write",
+      "fields": {
+        "channel": "string!",
+        "keep_previous": "boolean",
+        "kind": "string!",
+        "plugin": "string!",
+        "slot_index": "integer",
+        "suppress_editor_window": "boolean"
+      },
+      "choices": {
+        "kind": [
+          "effect",
+          "instrument"
+        ]
+      },
+      "batch": true
+    },
+    "plugin_parameters_read": {
+      "owner": "plugins",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {
+        "automatable_only": "boolean",
+        "include_hidden": "boolean",
+        "limit": "integer",
+        "offset": "integer",
+        "plugin_id": "string!",
+        "query": "string"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "plugin_parameters_set": {
+      "owner": "plugins",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "parameters": "array!",
+        "parameters[]": "object",
+        "parameters[].delta": "string",
+        "parameters[].display": "integer|number|string",
+        "parameters[].factor": "number",
+        "parameters[].match": "string",
+        "parameters[].max_error": "string",
+        "parameters[].normalized": "number",
+        "parameters[].parameter_id": "integer|string",
+        "parameters[].steps": "integer",
+        "parameters[].to": "string",
+        "plugin_id": "string!"
+      },
+      "choices": {
+        "parameters[].match": [
+          "exact",
+          "nearest"
+        ],
+        "parameters[].to": [
+          "default",
+          "max",
+          "min"
+        ]
+      },
+      "batch": true
+    },
+    "plugin_remove": {
+      "owner": "plugins",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "destructive",
+      "fields": {
+        "allow_foreground_ui": "boolean",
+        "channel": "string!",
+        "expected_plugin_id": "string",
+        "kind": "string",
+        "slot_index": "integer"
+      },
+      "choices": {
+        "kind": [
+          "effect",
+          "instrument"
+        ]
+      },
+      "batch": true
+    },
+    "plugin_slot_control": {
+      "owner": "plugins",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "action": "string!",
+        "bypassed": "boolean",
+        "channel": "string!",
+        "expected_instances": "array",
+        "expected_instances[]": "string",
+        "original_instances": "array",
+        "original_instances[]": "string",
+        "power": "boolean",
+        "preset_path": "string",
+        "section": "string",
+        "slot_index": "integer!",
+        "target_slot_index": "integer"
+      },
+      "choices": {
+        "action": [
+          "apply_preset",
+          "inspect_controls",
+          "inspect_power",
+          "inspect_preset",
+          "move",
+          "move_to_empty",
+          "reorder",
+          "restore_order",
+          "set_bypass",
+          "set_power"
+        ],
+        "section": [
+          "Inserts",
+          "Instrument",
+          "Strips"
+        ]
+      },
+      "batch": true,
+      "arg_aliases": {
+        "kind": [
+          "section",
+          {
+            "instrument": "Instrument",
+            "instruments": "Instrument",
+            "vsti": "Instrument",
+            "effect": "Inserts",
+            "effects": "Inserts",
+            "insert": "Inserts",
+            "inserts": "Inserts",
+            "strip": "Strips",
+            "strips": "Strips",
+            "channel_strip": "Strips",
+            "channel strip": "Strips"
+          }
+        ]
+      }
+    },
+    "plugins_read_slots": {
+      "owner": "plugins",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {
+        "channel": "string",
+        "kind": "string"
+      },
+      "choices": {
+        "kind": [
+          "both",
+          "inserts",
+          "instruments"
+        ]
+      },
+      "batch": true
+    },
+    "plugins_search": {
+      "owner": "plugins",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {
+        "kind": "string",
+        "limit": "integer",
+        "offset": "integer",
+        "query": "string"
+      },
+      "choices": {
+        "kind": [
+          "both",
+          "effect",
+          "instrument"
+        ]
+      },
+      "batch": true
+    },
+    "project_close": {
+      "owner": "project",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "destructive",
+      "fields": {
+        "quit_cubase": "boolean",
+        "target_root": "string",
+        "unsaved": "string"
+      },
+      "choices": {
+        "unsaved": [
+          "discard",
+          "refuse",
+          "save"
+        ]
+      },
+      "batch": true
+    },
+    "project_create": {
+      "owner": "project",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "bpm": "number",
+        "detail": "boolean",
+        "directory": "string",
+        "list_templates": "boolean",
+        "name": "string",
+        "path": "string",
+        "save_after_setup": "boolean",
+        "template": "string",
+        "template_path": "string",
+        "tracks": "array",
+        "tracks[]": "object",
+        "tracks[].channel_configuration": "string",
+        "tracks[].kind": "string!",
+        "tracks[].name": "string!"
+      },
+      "choices": {
+        "tracks[].channel_configuration": [
+          "mono",
+          "stereo"
+        ],
+        "tracks[].kind": [
+          "audio",
+          "folder",
+          "fx",
+          "group",
+          "instrument",
+          "marker",
+          "midi"
+        ]
+      },
+      "batch": true
+    },
+    "project_history": {
+      "owner": "project",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {
+        "request_id": "string"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "project_overview": {
+      "owner": "project",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {
+        "brief": "boolean",
+        "identity_only": "boolean",
+        "include_inserts": "boolean",
+        "include_mixer": "boolean"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "project_save": {
+      "owner": "project",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "after_utc": "string",
+        "mode": "string",
+        "name": "string",
+        "project_id": "string",
+        "target_path": "string"
+      },
+      "choices": {
+        "mode": [
+          "headless_save",
+          "headless_save_copy",
+          "preserve_auto_save",
+          "save",
+          "save_copy"
+        ]
+      },
+      "batch": true
+    },
+    "project_select": {
+      "owner": "tracks",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "idempotent",
+      "fields": {
+        "add": "boolean",
+        "audio_events": "array",
+        "audio_events[]": "string",
+        "audio_parts": "array",
+        "audio_parts[]": "string",
+        "parts": "array",
+        "parts[]": "string",
+        "tracks": "array",
+        "tracks[]": "string"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "project_switch": {
+      "owner": "project",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "idempotent",
+      "fields": {
+        "open_path": "string",
+        "target_root": "string"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "project_view_range": {
+      "owner": "project",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "end": "string",
+        "hide_lower_zone": "boolean",
+        "mode": "string",
+        "restore_locators": "boolean",
+        "start": "string",
+        "verify_capture": "boolean"
+      },
+      "choices": {
+        "mode": [
+          "full",
+          "range"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "end": "object|string",
+        "end.bar": "integer!",
+        "end.beat": "integer",
+        "end.project_seconds": "number!",
+        "end.project_tick": "integer|number!",
+        "end.sixteenth": "integer",
+        "end.tick": "integer",
+        "start": "object|string",
+        "start.bar": "integer!",
+        "start.beat": "integer",
+        "start.project_seconds": "number!",
+        "start.project_tick": "integer|number!",
+        "start.sixteenth": "integer",
+        "start.tick": "integer"
+      }
+    },
+    "routing_read": {
+      "owner": "routing",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "idempotent",
+      "fields": {
+        "prepare_choices": "boolean",
+        "route": "string!",
+        "send_number": "integer",
+        "target": "string!"
+      },
+      "choices": {
+        "route": [
+          "input",
+          "midi_track",
+          "output",
+          "send"
+        ]
+      },
+      "batch": true,
+      "arg_aliases": {
+        "channel": [
+          "target",
+          null
+        ]
+      }
+    },
+    "routing_set": {
+      "owner": "routing",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "channel": "string!",
+        "destination": "string!",
+        "route": "string!",
+        "send_number": "integer"
+      },
+      "choices": {
+        "route": [
+          "input",
+          "output",
+          "send"
+        ]
+      },
+      "batch": true,
+      "arg_aliases": {
+        "target": [
+          "channel",
+          null
+        ]
+      }
+    },
+    "sidechain_connect": {
+      "owner": "routing",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "disable_send": "boolean",
+        "enabled": "boolean",
+        "input_number": "integer",
+        "level_db": "number",
+        "plugin_id": "string!",
+        "send_number": "integer",
+        "source_channel": "string"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "sidechain_read": {
+      "owner": "routing",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {
+        "plugin_id": "string!"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "smf_file_exchange": {
+      "owner": "midi",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "action": "string!",
+        "conductor_path": "string",
+        "dest_path": "string",
+        "part_paths": "array",
+        "part_paths[]": "string",
+        "source_path": "string",
+        "target_dir": "string"
+      },
+      "choices": {
+        "action": [
+          "bundle",
+          "inspect",
+          "split"
+        ]
+      },
+      "batch": true
+    },
+    "synth_patch": {
+      "owner": "presets",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "jobs": "array|object!",
+        "jobs[]": "object"
+      },
+      "choices": {},
+      "batch": true,
+      "job_actions": [
+        "apply",
+        "arp",
+        "audition",
+        "bank",
+        "capabilities",
+        "compare",
+        "edit",
+        "editor",
+        "editor_result",
+        "export",
+        "guide",
+        "init",
+        "inspect",
+        "map",
+        "params",
+        "plan",
+        "preview",
+        "reload_check",
+        "restore",
+        "search",
+        "snapshot",
+        "wire"
+      ]
+    },
+    "tempo_edit": {
+      "owner": "transport",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "action": "string!",
+        "bpm": "number",
+        "curve_type": "string",
+        "position": "string"
+      },
+      "choices": {
+        "action": [
+          "add_node",
+          "delete_node",
+          "edit_node",
+          "set_fixed_tempo",
+          "set_tempo"
+        ],
+        "curve_type": [
+          "jump",
+          "ramp"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "position": "object|string",
+        "position.bar": "integer!",
+        "position.beat": "integer",
+        "position.project_seconds": "number!",
+        "position.project_tick": "integer|number!",
+        "position.sixteenth": "integer",
+        "position.tick": "integer"
+      }
+    },
+    "time_signature_edit": {
+      "owner": "transport",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "action": "string!",
+        "bar": "integer!",
+        "denominator": "integer",
+        "numerator": "integer"
+      },
+      "choices": {
+        "action": [
+          "add",
+          "delete",
+          "edit"
+        ],
+        "denominator": [
+          "1",
+          "128",
+          "16",
+          "2",
+          "32",
+          "4",
+          "64",
+          "8"
+        ]
+      },
+      "batch": true
+    },
+    "track_organize": {
+      "owner": "tracks",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "action": "string!",
+        "before_track": "string",
+        "channel_configuration": "string",
+        "palette_index": "integer",
+        "scope": "string",
+        "target_folder": "string",
+        "track": "string",
+        "tracks": "array",
+        "tracks[]": "string"
+      },
+      "choices": {
+        "action": [
+          "collapse_automation",
+          "collapse_folder",
+          "expand_automation",
+          "expand_folder",
+          "move_to_folder",
+          "read_channel_configuration",
+          "read_color",
+          "read_palette",
+          "reorder",
+          "set_channel_configuration",
+          "set_color",
+          "show_used_automation"
+        ],
+        "channel_configuration": [
+          "mono",
+          "stereo"
+        ],
+        "scope": [
+          "all",
+          "selection",
+          "tracks"
+        ]
+      },
+      "batch": true
+    },
+    "track_preset": {
+      "owner": "presets",
+      "status": "declared",
+      "profiles": [
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "action": "string",
+        "channel_ids": "array",
+        "channel_ids[]": "string",
+        "job_id": "string",
+        "limit": "integer",
+        "offset": "integer",
+        "preset": "array|string",
+        "preset[]": "string",
+        "preview": "boolean",
+        "query": "string",
+        "roots": "array",
+        "roots[]": "string",
+        "timeout": "number",
+        "track_ids": "array",
+        "track_ids[]": "string"
+      },
+      "choices": {
+        "action": [
+          "inspect",
+          "job",
+          "load",
+          "search"
+        ]
+      },
+      "batch": true
+    },
+    "track_rename": {
+      "owner": "tracks",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "new_name": "string!",
+        "occurrence_index": "integer",
+        "track": "string!"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "tracks_create": {
+      "owner": "tracks",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "project_id": "string",
+        "tracks": "array!",
+        "tracks[]": "object",
+        "tracks[].channel_configuration": "string",
+        "tracks[].kind": "string!",
+        "tracks[].name": "string!"
+      },
+      "choices": {
+        "tracks[].channel_configuration": [
+          "mono",
+          "stereo"
+        ],
+        "tracks[].kind": [
+          "audio",
+          "folder",
+          "fx",
+          "group",
+          "instrument",
+          "marker",
+          "midi"
+        ]
+      },
+      "batch": true
+    },
+    "tracks_delete": {
+      "owner": "tracks",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "destructive",
+      "fields": {
+        "content_policy": "string",
+        "tracks": "array!",
+        "tracks[]": "string"
+      },
+      "choices": {
+        "content_policy": [
+          "include_contents",
+          "include_folder_contents",
+          "refuse_contents"
+        ]
+      },
+      "batch": true
+    },
+    "tracks_group_to_folder": {
+      "owner": "tracks",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "write",
+      "fields": {
+        "tracks": "array!",
+        "tracks[]": "string"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "transport_control": {
+      "owner": "transport",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "idempotent",
+      "fields": {
+        "action": "string!",
+        "left": "string",
+        "left_seconds": "number",
+        "marker_slot": "integer",
+        "position": "string",
+        "right": "string",
+        "right_seconds": "number",
+        "seconds": "number"
+      },
+      "choices": {
+        "action": [
+          "goto_end",
+          "locate_marker",
+          "locate_next_marker",
+          "locate_prev_marker",
+          "play",
+          "return_to_zero",
+          "set_locators",
+          "set_position",
+          "status",
+          "step_bar_back",
+          "step_bar_forward",
+          "stop",
+          "to_left_locator",
+          "to_right_locator",
+          "toggle_cycle",
+          "toggle_metronome"
+        ]
+      },
+      "batch": true,
+      "accepted_fields": {
+        "left": "object|string",
+        "left.bar": "integer!",
+        "left.beat": "integer",
+        "left.project_seconds": "number!",
+        "left.project_tick": "integer|number!",
+        "left.sixteenth": "integer",
+        "left.tick": "integer",
+        "position": "object|string",
+        "position.bar": "integer!",
+        "position.beat": "integer",
+        "position.project_seconds": "number!",
+        "position.project_tick": "integer|number!",
+        "position.sixteenth": "integer",
+        "position.tick": "integer",
+        "right": "object|string",
+        "right.bar": "integer!",
+        "right.beat": "integer",
+        "right.project_seconds": "number!",
+        "right.project_tick": "integer|number!",
+        "right.sixteenth": "integer",
+        "right.tick": "integer"
+      }
+    },
+    "transport_read": {
+      "owner": "transport",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {
+        "include_markers": "boolean"
+      },
+      "choices": {},
+      "batch": true
+    },
+    "undo_edit": {
+      "owner": "project",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "destructive",
+      "fields": {
+        "request_id": "string",
+        "scope": "string!"
+      },
+      "choices": {
+        "scope": [
+          "midi_batch",
+          "mixer_redo",
+          "mixer_undo",
+          "project_redo",
+          "project_undo",
+          "track_creation",
+          "track_removal"
+        ]
+      },
+      "batch": true
+    },
+    "wav_export_verify": {
+      "owner": "audio",
+      "status": "declared",
+      "profiles": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "background": [
+        "core",
+        "full",
+        "maintenance"
+      ],
+      "access": "read",
+      "fields": {
+        "action": "string!",
+        "attempt": "string",
+        "baseline_id": "string",
+        "owner": "string",
+        "path": "string",
+        "terminal": "string"
+      },
+      "choices": {
+        "action": [
+          "baseline",
+          "inspect",
+          "verify"
+        ],
+        "terminal": [
+          "CANCELED",
+          "COMPLETED",
+          "FAILED",
+          "UNKNOWN"
+        ]
+      },
+      "batch": true
+    }
+  },
+  "native": {
+    "owner": "bridge",
+    "status": "declared",
+    "extensions": {
+      "audio_duplicate_batch_v2": "duplicate_audio_event",
+      "audio_geometry_detail_v1": "inspect_audio_event_source_files",
+      "audio_geometry_page_v1": "inspect_audio_event_geometry",
+      "audio_import_track_ref": "import_wav_to_track_headless",
+      "audio_large_geometry": "inspect_audio_event_geometry",
+      "audio_property_groups_v1": "edit_audio_event_properties",
+      "automation_mixed_curves_v1": "edit_channel_automation_points",
+      "automation_points_inline_curves_v1": "edit_channel_automation_points",
+      "clip_selection_audio_parts_v1": "set_project_clip_selection",
+      "empty_insert_load_v1": "insert_plugin_suppress_editor_window",
+      "guarded_send_menu_v1": "prepare_mixer_routing_destinations",
+      "mixer_serial_groups_v1": "inspect_mixer_scopes",
+      "overview_bus_links_v1": "inspect_overview_track_rows",
+      "plugin_target_identity_v1": "set_plugin_parameter",
+      "synth_load_identity_v1": "load_instrument_suppress_editor_window",
+      "track_preset_from_project_v1": "track_preset_native",
+      "track_row_views_v1": "inspect_project_track_row_selection",
+      "wav_import_wide_v1": "import_wav_to_track_headless"
+    },
+    "read_batch": [
+      "arranger_census",
+      "control_room_paths",
+      "control_room_read",
+      "convert_automation_volume_values",
+      "dump_object_bytes",
+      "host_object_status",
+      "inspect_audio_clip_tempo",
+      "inspect_audio_event_context_comparison",
+      "inspect_audio_event_fades",
+      "inspect_audio_event_fades_receipt",
+      "inspect_audio_event_geometry",
+      "inspect_audio_event_geometry_receipt",
+      "inspect_audio_event_properties",
+      "inspect_audio_event_properties_receipt",
+      "inspect_audio_event_source_files",
+      "inspect_audio_events_all",
+      "inspect_audio_musical_state",
+      "inspect_audio_parts",
+      "inspect_automation_gain_conversion_reference",
+      "inspect_automation_owner_gate_interfaces",
+      "inspect_broker_uid",
+      "inspect_cc_curve_diagnostic",
+      "inspect_cc_curve_shape",
+      "inspect_channel_automation_keys",
+      "inspect_channel_automation_lane",
+      "inspect_channel_automation_lane_receipt",
+      "inspect_channel_owned_automation",
+      "inspect_class_registry",
+      "inspect_command_states",
+      "inspect_created_midi_part_receipt",
+      "inspect_crossfade_receipt",
+      "inspect_current_audio_import_selection",
+      "inspect_cycle_markers",
+      "inspect_deleted_audio_events_receipt",
+      "inspect_deleted_midi_parts_receipt",
+      "inspect_detached_repeat_action",
+      "inspect_domain_commands",
+      "inspect_duplicate_audio_event_receipt",
+      "inspect_edit_state",
+      "inspect_editor_active_part_context",
+      "inspect_editor_event_selection",
+      "inspect_editor_fresh_part_association",
+      "inspect_editor_fresh_part_role_diagnostic",
+      "inspect_editor_owned_selection_views",
+      "inspect_editor_selection_sources",
+      "inspect_event_times",
+      "inspect_existing_automation_points",
+      "inspect_existing_automation_points_batch",
+      "inspect_existing_part_delete_recovery",
+      "inspect_headless_audio_export_signal_path",
+      "inspect_host_children",
+      "inspect_host_dialog_lease",
+      "inspect_host_dialogs",
+      "inspect_host_input",
+      "inspect_host_menu",
+      "inspect_host_menu_owners",
+      "inspect_host_root",
+      "inspect_insert_parameters",
+      "inspect_insert_rack_instances",
+      "inspect_insert_slot_controls",
+      "inspect_insert_slot_power",
+      "inspect_instrument_load",
+      "inspect_instrument_note_expression_types",
+      "inspect_instrument_note_expression_values",
+      "inspect_instrument_slot",
+      "inspect_instrument_track_state_returns",
+      "inspect_mapped_parameters",
+      "inspect_marker_tracks",
+      "inspect_markers",
+      "inspect_master_loudness",
+      "inspect_media_browser_interaction",
+      "inspect_media_browser_results",
+      "inspect_media_browser_search",
+      "inspect_media_browser_selected_path",
+      "inspect_menu_slots",
+      "inspect_midi_curve_rows",
+      "inspect_midi_display_resolution",
+      "inspect_midi_duration_staging",
+      "inspect_midi_edit_context_snapshot",
+      "inspect_midi_event_channels",
+      "inspect_midi_event_families",
+      "inspect_midi_family_context_snapshot",
+      "inspect_midi_family_values_batch",
+      "inspect_midi_native_coordinate",
+      "inspect_midi_native_coordinates",
+      "inspect_midi_notes",
+      "inspect_midi_part_batch_bounds",
+      "inspect_midi_part_batch_limits",
+      "inspect_midi_part_endpoint_frames",
+      "inspect_midi_part_events",
+      "inspect_midi_part_geometry_receipt",
+      "inspect_midi_part_length_plan",
+      "inspect_midi_part_linked_cohort",
+      "inspect_midi_part_lock_state",
+      "inspect_midi_part_normal_left_plan",
+      "inspect_midi_part_split_preferences",
+      "inspect_midi_part_split_receipt",
+      "inspect_midi_part_stretch_content_receipt",
+      "inspect_midi_parts_glue_receipt",
+      "inspect_midi_parts_stretch_receipt",
+      "inspect_midi_tempo_owner_context",
+      "inspect_midi_tempo_owner_provider",
+      "inspect_midi_time_canonicalization",
+      "inspect_midi_time_context",
+      "inspect_midi_track_io",
+      "inspect_midi_track_routing",
+      "inspect_mixconsole_history",
+      "inspect_mixer",
+      "inspect_mixer_automation_lane_candidates",
+      "inspect_mixer_automation_parameter_bindings",
+      "inspect_mixer_channel_meter",
+      "inspect_mixer_channel_meters",
+      "inspect_mixer_channel_state",
+      "inspect_mixer_controls_state",
+      "inspect_mixer_field_raw",
+      "inspect_mixer_parameter_display_values",
+      "inspect_mixer_parameter_normalized_samples",
+      "inspect_mixer_parameter_options",
+      "inspect_mixer_parameter_plain_values",
+      "inspect_mixer_routing_destinations",
+      "inspect_mixer_scopes",
+      "inspect_mixer_section_parameters",
+      "inspect_musical_insert_target",
+      "inspect_native_note_expression_census",
+      "inspect_native_note_expression_pan_receipt",
+      "inspect_native_note_expression_time_qualification",
+      "inspect_native_note_expression_values_receipt",
+      "inspect_native_project_activation",
+      "inspect_native_project_activation_gate",
+      "inspect_native_project_receipt_owners",
+      "inspect_native_repeat_receiver_identity",
+      "inspect_native_repeat_recipient_scope",
+      "inspect_native_transport_positions",
+      "inspect_native_window_controllers",
+      "inspect_nested_project",
+      "inspect_object_parameters",
+      "inspect_overview_mixer_state",
+      "inspect_overview_track_page",
+      "inspect_overview_track_rows",
+      "inspect_part_event_selection",
+      "inspect_part_time",
+      "inspect_piano_editor_values",
+      "inspect_piano_embedded_parameters",
+      "inspect_piano_grid_type",
+      "inspect_piano_inspector_configuration",
+      "inspect_piano_inspector_transpose_options",
+      "inspect_piano_length_quantize",
+      "inspect_piano_note_time_commands",
+      "inspect_piano_nudge_settings",
+      "inspect_piano_snap_type",
+      "inspect_plugin_automation_lanes",
+      "inspect_plugin_drop_targets",
+      "inspect_plugin_editor",
+      "inspect_plugin_editor_input",
+      "inspect_plugin_engine_scan_state",
+      "inspect_plugin_handler_qi",
+      "inspect_plugin_manager_scan_state",
+      "inspect_plugin_parameter_context_menu",
+      "inspect_plugin_parameter_values",
+      "inspect_plugin_parameters",
+      "inspect_plugin_program_lists",
+      "inspect_plugin_sidechain_activation",
+      "inspect_plugin_sidechain_endpoints",
+      "inspect_plugin_windows",
+      "inspect_plugins",
+      "inspect_previewer_class_pin",
+      "inspect_project",
+      "inspect_project_arrange_owned_views",
+      "inspect_project_history",
+      "inspect_project_history_command_tree",
+      "inspect_project_history_tops",
+      "inspect_project_modified",
+      "inspect_project_native_coordinates",
+      "inspect_project_objects",
+      "inspect_project_part_selection",
+      "inspect_project_read_batch",
+      "inspect_project_repeat_parts",
+      "inspect_project_selected_objects",
+      "inspect_project_track_channel_settings",
+      "inspect_project_track_channel_settings_batch",
+      "inspect_project_track_color",
+      "inspect_project_track_mixer_identity",
+      "inspect_project_track_row_selection",
+      "inspect_project_track_selection_receipt",
+      "inspect_project_track_tree",
+      "inspect_quantize_command_recipients",
+      "inspect_quantize_grid_project",
+      "inspect_quantize_selected_midi_notes_receipt",
+      "inspect_quantize_settings",
+      "inspect_receipt_ledger",
+      "inspect_registered_parameters",
+      "inspect_registration_state",
+      "inspect_root_track_names",
+      "inspect_selected_media_preset_resource",
+      "inspect_selected_piano_note_function_receipt",
+      "inspect_selected_piano_note_functions",
+      "inspect_selected_piano_note_overlap_commands",
+      "inspect_selected_piano_note_time_receipt",
+      "inspect_selection_context_registry",
+      "inspect_selection_range",
+      "inspect_semantic_binding_class_lookup",
+      "inspect_semantic_binding_descriptors",
+      "inspect_semantic_binding_options",
+      "inspect_semantic_window_interfaces",
+      "inspect_split_audio_event_receipt",
+      "inspect_strip_acquired_controller_state",
+      "inspect_strip_eq_owner",
+      "inspect_strip_module_menu_identity",
+      "inspect_strip_module_options",
+      "inspect_strip_module_selection",
+      "inspect_strip_parameter_options",
+      "inspect_strip_plain_conversion",
+      "inspect_strip_processing_state_difference",
+      "inspect_strip_slot_controls",
+      "inspect_strip_slot_power",
+      "inspect_strip_standard_parameters",
+      "inspect_strip_state_interfaces",
+      "inspect_strip_state_module_identity",
+      "inspect_tempo",
+      "inspect_tempo_controller",
+      "inspect_tempo_editor",
+      "inspect_tempo_image",
+      "inspect_tempo_map",
+      "inspect_tempo_owner_walk",
+      "inspect_tempo_predicate_abi",
+      "inspect_tempo_self",
+      "inspect_tempo_self_slots",
+      "inspect_tempo_self_verify",
+      "inspect_tempo_value",
+      "inspect_tempo_walk",
+      "inspect_tempo_windows",
+      "inspect_time_descriptors",
+      "inspect_time_grid",
+      "inspect_track_creation_configurations",
+      "inspect_track_creation_palette",
+      "inspect_track_folder_receipt",
+      "inspect_track_preset_job",
+      "inspect_track_remove_receipt",
+      "inspect_transport_playback",
+      "inspect_wav_file_preflight",
+      "list_channels",
+      "list_native_commands",
+      "list_piano_length_modifier_receipts",
+      "list_tracks",
+      "logical_preset_census",
+      "nudge_census",
+      "poll_headless_audio_export",
+      "preview_channel_automation_points",
+      "preview_create_midi_part",
+      "preview_delete_midi_parts",
+      "preview_piano_inspector_transpose",
+      "preview_piano_length_modifiers",
+      "preview_piano_selection_action",
+      "preview_plugin_automation_points",
+      "preview_project_track_selection",
+      "preview_remove_project_tracks",
+      "preview_remove_tracks_any",
+      "preview_selected_tracks_new_folder",
+      "preview_semantic_mixdown_native_range",
+      "probe_event_value",
+      "probe_event_value_double",
+      "query_command_state",
+      "query_midi_requests_unbounded",
+      "query_position_convention",
+      "query_positions_bars_beats",
+      "read_midi_parts",
+      "status",
+      "transport_status"
+    ],
+    "ordinary": [
+      "accept_semantic_audio_import_options_dialog",
+      "acknowledge_midi_file_import",
+      "acknowledge_unverified_audio_event_delete",
+      "acknowledge_unverified_audio_event_duplicate",
+      "acknowledge_unverified_audio_event_fades",
+      "acknowledge_unverified_audio_event_properties",
+      "acknowledge_unverified_audio_event_split",
+      "acknowledge_unverified_crossfade",
+      "acknowledge_unverified_marker_edit",
+      "acknowledge_unverified_midi_part_slip_delta",
+      "acknowledge_unverified_project_track_move",
+      "acknowledge_unverified_tempo_edit",
+      "acknowledge_unverified_time_signature_edit",
+      "acknowledge_unverified_track_color_edit",
+      "acknowledge_unverified_track_rename_by_ref",
+      "activate_native_project",
+      "add_native_note_expression_parameter_to_existing_stream",
+      "add_tempo_node",
+      "add_time_signature_event",
+      "apply_piano_inspector_transpose",
+      "apply_piano_selection_action",
+      "apply_selected_piano_note_function",
+      "apply_semantic_mixdown_native_range",
+      "apply_strip_group_baseline_rollback",
+      "apply_strip_parameter_group",
+      "apply_strip_parameter_group_keep",
+      "apply_to_set",
+      "assign_mixer_routing_destination",
+      "assign_plugin_sidechain_send",
+      "cancel_headless_audio_export",
+      "cancel_semantic_audio_import_options_dialog",
+      "cancel_semantic_repeat_dialog",
+      "capture_strip_processing_state",
+      "choose_piano_nudge_option",
+      "clear_insert_plugin",
+      "clear_instrument_slot",
+      "clear_scoped_plugin_slot",
+      "clear_strip_module",
+      "close_plugin_editor",
+      "close_semantic_parameter_window",
+      "configure_quantize_performance",
+      "configure_quantize_settings",
+      "control_created_midi_part",
+      "control_deleted_midi_parts",
+      "control_midi_family_fields",
+      "control_midi_family_order_compensation",
+      "control_midi_family_values_batch",
+      "control_piano_inspector_transpose",
+      "control_piano_length_modifier",
+      "control_room_write",
+      "create_crossfade",
+      "create_marker",
+      "create_midi_part",
+      "create_native_note_expression_pan_one_shot",
+      "create_owned_plugin_automation_lane",
+      "create_selected_tracks_new_folder",
+      "create_track_factory",
+      "create_tracks",
+      "cycle_marker_create",
+      "cycle_marker_locate",
+      "delete_audio_events",
+      "delete_existing_part_events",
+      "delete_marker",
+      "delete_midi_parts",
+      "delete_tempo_node",
+      "delete_time_signature_event",
+      "demo_folder_keep",
+      "demo_midi_keep",
+      "demo_rename_keep",
+      "discard_owned_empty_strip_group",
+      "dismiss_plugin_dialog",
+      "dispatch_command",
+      "drive_plugin_editor",
+      "drop_file_on_plugin_editor",
+      "duplicate_audio_event",
+      "edit_audio_event_fades",
+      "edit_audio_event_geometry",
+      "edit_audio_event_properties",
+      "edit_cc_envelope",
+      "edit_channel_automation_curve",
+      "edit_channel_automation_points",
+      "edit_exclusive_midi_event_channels",
+      "edit_existing_automation_points",
+      "edit_linked_midi_event_fields",
+      "edit_linked_midi_event_times",
+      "edit_linked_note_cc_values",
+      "edit_linked_note_mute",
+      "edit_marker",
+      "edit_midi_controller_event",
+      "edit_midi_event_channel",
+      "edit_midi_event_values",
+      "edit_midi_family_fields",
+      "edit_midi_family_values_batch",
+      "edit_midi_family_word",
+      "edit_midi_note_release",
+      "edit_midi_note_time",
+      "edit_midi_notes_batch",
+      "edit_midi_notes_batch_native_planned",
+      "edit_midi_part_content",
+      "edit_midi_part_events",
+      "edit_midi_part_geometry",
+      "edit_midi_part_length",
+      "edit_midi_part_normal_left",
+      "edit_midi_part_start",
+      "edit_midi_tempo_curve_type",
+      "edit_native_note_expression_point_collection",
+      "edit_native_note_expression_point_fields",
+      "edit_native_note_expression_values",
+      "edit_piano_length_modifiers",
+      "edit_piano_note_trim",
+      "edit_plugin_automation_curve",
+      "edit_plugin_automation_points",
+      "edit_selected_piano_note_time",
+      "edit_tempo_node",
+      "edit_time_signature_event",
+      "ensure_channel_automation_lane",
+      "ensure_channel_volume_automation_lane",
+      "ensure_plugin_parameter_automation_lane",
+      "export_midi_file_headless",
+      "fold_history_entries",
+      "glue_midi_parts",
+      "host_object_drain",
+      "host_object_send",
+      "import_midi_file_headless",
+      "import_wav_to_track_headless",
+      "initialize_native_note_expression_storage",
+      "initialize_native_note_expression_storage_multi",
+      "insert_into_existing_midi_part",
+      "insert_midi_cc",
+      "insert_midi_family_into_existing_part",
+      "insert_midi_notes",
+      "insert_midi_notes_undo",
+      "insert_plugin",
+      "insert_plugin_preset_state",
+      "insert_plugin_suppress_editor_window",
+      "inspect_native_project_path",
+      "instrument_preset_state",
+      "invert_object_selection",
+      "invoke_host_menu_path",
+      "invoke_menu_slot",
+      "load_empty_strip_module",
+      "load_instrument",
+      "load_instrument_suppress_editor_window",
+      "logical_preset_confirm",
+      "marker_create",
+      "marker_locate",
+      "marker_rename",
+      "midi_output_routing",
+      "move_insert_slot_to_empty",
+      "move_midi_parts_by_delta",
+      "move_tracks_to_folder",
+      "nudge",
+      "observe_plugin_file_activity",
+      "observe_plugin_file_drop",
+      "open_host_dialog",
+      "open_native_project",
+      "open_plugin_editor",
+      "open_project_save_as",
+      "plan_strip_group_baseline_rollback",
+      "plan_strip_parameter_group",
+      "plan_strip_parameter_group_keep",
+      "prepare_mixer_routing_destinations",
+      "prepare_piano_nudge_settings",
+      "prepare_plugin_sidechain_sender",
+      "press_host_control",
+      "press_host_control_handle",
+      "probe_note_factory",
+      "process_logical_preset",
+      "quantize_confirm",
+      "quantize_dispatch",
+      "quantize_probe_cleanup",
+      "quantize_probe_insert",
+      "quantize_selected_midi_notes",
+      "read_batch",
+      "reconcile_channel_automation_curve",
+      "reconcile_channel_automation_lane",
+      "reconcile_channel_automation_points",
+      "reconcile_existing_automation_points",
+      "reconcile_existing_midi_part_insert",
+      "reconcile_insert_slot_move",
+      "reconcile_instrument_slot_clear",
+      "reconcile_midi_file_import",
+      "reconcile_midi_part_split",
+      "reconcile_native_note_expression_pan_receipt",
+      "reconcile_native_note_expression_values",
+      "reconcile_render_in_place",
+      "reconcile_root_track_rename",
+      "reconcile_track_removal",
+      "reconcile_wav_import",
+      "recover_native_project_receipt_owner",
+      "redo_audio_event_geometry",
+      "redo_channel_automation_points",
+      "redo_existing_automation_points",
+      "redo_midi_part_geometry",
+      "redo_midi_part_length",
+      "redo_midi_part_normal_left",
+      "redo_midi_part_split",
+      "redo_midi_part_stretch_content",
+      "redo_midi_parts_glue",
+      "redo_midi_parts_stretch",
+      "redo_mixconsole_step",
+      "redo_quantize_selected_midi_notes",
+      "redo_selected_piano_note_function",
+      "redo_selected_piano_note_time",
+      "release_editor_event_selection",
+      "release_existing_part_delete_partial",
+      "release_plugin_sidechain_snapshot",
+      "release_strip_processing_state",
+      "remove_crossfade",
+      "remove_project_tracks",
+      "remove_selected_piano_note_overlaps",
+      "remove_tool_plugin",
+      "remove_tracks_any",
+      "rename_root_track",
+      "rename_track_by_ref",
+      "renew_host_dialog_lease",
+      "reorder_insert_slot",
+      "reorder_project_tracks",
+      "repeat_selected_project_part",
+      "replace_nonempty_strip_module",
+      "rescan_plugin_engine",
+      "rescan_plugin_manager",
+      "resolve_plugin_parameter_display",
+      "restore_editor_event_selection",
+      "restore_empty_strip_module",
+      "restore_midi_family_fields_undo_order",
+      "restore_nonempty_strip_module",
+      "restore_parked_receipt",
+      "restore_piano_nudge_settings",
+      "restore_plugin_sidechain_send_destination",
+      "restore_project_track_selection",
+      "restore_strip_eq_alias_parameter_edit",
+      "restore_strip_parameter_edit",
+      "restore_strip_processing_state",
+      "retain_audio_clip_original_tempo",
+      "retain_audio_event_fades",
+      "retain_audio_event_geometry",
+      "retain_audio_event_geometry_owned",
+      "retain_audio_event_properties",
+      "retain_cc_curve_result",
+      "retain_channel_automation_curve",
+      "retain_channel_automation_lane",
+      "retain_channel_automation_points",
+      "retain_crossfade",
+      "retain_deleted_audio_events",
+      "retain_duplicate_audio_event",
+      "retain_exclusive_midi_event_channels",
+      "retain_existing_automation_points",
+      "retain_existing_midi_part_insert",
+      "retain_existing_part_event_delete",
+      "retain_insert_plugin_preset_state",
+      "retain_insert_slot_bypass",
+      "retain_insert_slot_move",
+      "retain_insert_slot_power",
+      "retain_marker_edit",
+      "retain_midi_file_import",
+      "retain_midi_notes_batch_native_planned",
+      "retain_midi_part_events",
+      "retain_midi_part_geometry",
+      "retain_midi_part_length",
+      "retain_midi_part_normal_left",
+      "retain_midi_part_slip_delta",
+      "retain_midi_part_split",
+      "retain_midi_part_start",
+      "retain_midi_part_stretch_content",
+      "retain_midi_parts_glue",
+      "retain_midi_parts_stretch",
+      "retain_midi_tempo_curve_type",
+      "retain_native_note_expression_values",
+      "retain_nonempty_strip_module",
+      "retain_project_track_move",
+      "retain_project_track_selection",
+      "retain_quantize_selected_midi_notes",
+      "retain_render_in_place",
+      "retain_root_track_rename",
+      "retain_scoped_plugin_load",
+      "retain_selected_piano_note_function",
+      "retain_selected_piano_note_time",
+      "retain_split_audio_event",
+      "retain_strip_module_clear",
+      "retain_strip_slot_bypass",
+      "retain_strip_slot_power",
+      "retain_tempo_change",
+      "retain_tempo_edit",
+      "retain_time_signature_edit",
+      "retain_tool_plugin",
+      "retain_track_color_edit",
+      "retain_track_folder_creation",
+      "retain_track_removal",
+      "retain_track_rename_by_ref",
+      "retain_wav_import",
+      "save_native_project",
+      "save_project_copy",
+      "seal_strip_processing_state",
+      "select_all_objects",
+      "select_project_tracks_current",
+      "select_range",
+      "select_tool",
+      "set_audio_clip_original_tempo",
+      "set_audio_musical_mode",
+      "set_channel_parameter",
+      "set_editor_event_selection",
+      "set_fixed_tempo",
+      "set_grid_type",
+      "set_host_control",
+      "set_host_control_handle",
+      "set_insert_slot_bypass",
+      "set_insert_slot_power",
+      "set_instrument_parameter",
+      "set_media_browser_audio_preview",
+      "set_media_browser_result_selection",
+      "set_media_browser_search",
+      "set_midi_parts_layer",
+      "set_midi_track_io",
+      "set_mixer_field_raw",
+      "set_mixer_solo_transition",
+      "set_mixer_volume_db",
+      "set_piano_editor_values",
+      "set_piano_grid_type",
+      "set_piano_inspector_configuration",
+      "set_piano_inspector_transpose_configuration",
+      "set_piano_length_quantize",
+      "set_piano_nudge_mode",
+      "set_piano_snap_type",
+      "set_piano_tool",
+      "set_piano_tool_direct",
+      "set_plugin_parameter",
+      "set_plugin_parameters",
+      "set_plugin_sidechain_activation",
+      "set_project_clip_selection",
+      "set_project_midi_part_selection",
+      "set_project_track_channel_settings",
+      "set_project_track_color",
+      "set_project_track_selection",
+      "set_quantize_gridtype",
+      "set_quantize_includecontroller",
+      "set_semantic_audio_import_options_values",
+      "set_semantic_mixdown_filename_range",
+      "set_semantic_repeat_binding_value",
+      "set_snap",
+      "set_snap_type",
+      "set_strip_eq_alias_parameter",
+      "set_strip_parameter",
+      "set_strip_slot_bypass",
+      "set_strip_slot_power",
+      "set_tempo",
+      "set_transport_locators",
+      "set_transport_playback",
+      "set_transport_position",
+      "settle_instrument_parameter",
+      "size_midi_parts_moves_contents",
+      "slip_midi_parts_by_delta",
+      "split_audio_event",
+      "split_midi_part",
+      "start_headless_audio_export",
+      "start_render_in_place",
+      "step_mixconsole_history",
+      "step_project_history",
+      "stretch_midi_part_content",
+      "stretch_midi_parts_content",
+      "test_midi_raw_events_undo",
+      "test_plugin_insert_restore",
+      "test_project_rename_undo",
+      "test_semantic_repeat_binding_roundtrip",
+      "test_tempo_native",
+      "test_track_create_undo",
+      "track_preset_native",
+      "track_view_visibility",
+      "transaction",
+      "transport_phrase_begin",
+      "transport_play",
+      "transport_return_to_zero",
+      "transport_stop",
+      "trigger_semantic_mixdown_audio_export",
+      "ui_activate",
+      "ui_active_window",
+      "ui_capture",
+      "ui_close",
+      "ui_command",
+      "ui_input",
+      "ui_press",
+      "ui_set_text",
+      "ui_status",
+      "ui_windows",
+      "undo_audio_clip_original_tempo",
+      "undo_audio_event_fades",
+      "undo_audio_event_geometry",
+      "undo_audio_event_properties",
+      "undo_bridge_track",
+      "undo_cc_envelope",
+      "undo_channel_automation_curve",
+      "undo_channel_automation_lane",
+      "undo_channel_automation_points",
+      "undo_created_tracks",
+      "undo_crossfade",
+      "undo_deleted_audio_events",
+      "undo_duplicate_audio_event",
+      "undo_exclusive_midi_event_channels",
+      "undo_existing_automation_points",
+      "undo_existing_midi_part_insert",
+      "undo_existing_part_event_delete",
+      "undo_insert_plugin_preset_state",
+      "undo_insert_slot_bypass",
+      "undo_insert_slot_move",
+      "undo_insert_slot_power",
+      "undo_marker_edit",
+      "undo_midi_controller_edit",
+      "undo_midi_event_channel_edit",
+      "undo_midi_event_values_edit",
+      "undo_midi_family_word_edit",
+      "undo_midi_file_import",
+      "undo_midi_note_release_edit",
+      "undo_midi_note_time_edit",
+      "undo_midi_notes_batch_edit",
+      "undo_midi_notes_batch_native_planned",
+      "undo_midi_part_events",
+      "undo_midi_part_geometry",
+      "undo_midi_part_length",
+      "undo_midi_part_normal_left",
+      "undo_midi_part_slip_delta",
+      "undo_midi_part_split",
+      "undo_midi_part_start",
+      "undo_midi_part_stretch_content",
+      "undo_midi_parts_glue",
+      "undo_midi_parts_stretch",
+      "undo_midi_tempo_curve_type",
+      "undo_mixconsole_step",
+      "undo_native_note_expression_pan_one_shot",
+      "undo_native_note_expression_values",
+      "undo_observed_project_part_history",
+      "undo_project_track_move",
+      "undo_quantize_selected_midi_notes",
+      "undo_render_in_place",
+      "undo_root_track_rename",
+      "undo_scoped_plugin_load",
+      "undo_selected_piano_note_function",
+      "undo_selected_piano_note_time",
+      "undo_split_audio_event",
+      "undo_strip_module_clear",
+      "undo_strip_slot_bypass",
+      "undo_strip_slot_power",
+      "undo_tempo_change",
+      "undo_tempo_edit",
+      "undo_time_signature_edit",
+      "undo_track_color_edit",
+      "undo_track_folder_creation",
+      "undo_track_removal",
+      "undo_track_rename_by_ref",
+      "undo_wav_import",
+      "unload_instrument",
+      "verify_and_retain_strip_module",
+      "vst_instrument_output_routing",
+      "zoom_view"
+    ],
+    "implicit_reads": [
+      "list_channels",
+      "list_tracks",
+      "status"
+    ],
+    "not_offered": [
+      "host_object_drain",
+      "host_object_send",
+      "host_object_status",
+      "inspect_host_root"
+    ],
+    "unverified": [
+      "edit_midi_part_events",
+      "fold_history_entries",
+      "inspect_audio_clip_tempo",
+      "inspect_audio_events_all",
+      "inspect_midi_curve_rows",
+      "inspect_midi_display_resolution",
+      "inspect_midi_part_batch_limits",
+      "inspect_mixconsole_history",
+      "inspect_receipt_ledger",
+      "inspect_strip_eq_owner",
+      "inspect_track_preset_job",
+      "query_position_convention",
+      "query_positions_bars_beats",
+      "read_batch",
+      "read_midi_parts",
+      "redo_mixconsole_step",
+      "resolve_plugin_parameter_display",
+      "restore_parked_receipt",
+      "retain_audio_clip_original_tempo",
+      "retain_midi_part_events",
+      "set_audio_clip_original_tempo",
+      "set_audio_musical_mode",
+      "set_midi_parts_layer",
+      "set_plugin_parameters",
+      "track_preset_native",
+      "undo_audio_clip_original_tempo",
+      "undo_midi_part_events",
+      "undo_mixconsole_step"
+    ]
+  }
+}

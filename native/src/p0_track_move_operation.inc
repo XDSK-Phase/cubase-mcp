@@ -246,14 +246,23 @@ static void run(FILE* reply,unsigned long long id,const char* argument,bool move
     const char* error=nullptr;
     auto* history=checkedProjectHistory(project.get(),&error);
     if (!history || !partLengthHistoryTransitionBinary(history)) {refuse(reply,"native_history_required");return;}
-    auto* previous=bridge_edit::top<Entry>(history);
-    auto* redo=bridge_edit::redo<Entry>(history);
+    const bool takeOpen=slot<Flag>(history,14)(history);
+    if (bridge_edit::groupedBlocks(takeOpen)) {refuse(reply,"track_move_history_busy");return;}
+    auto* previous=takeOpen ? nullptr : bridge_edit::top<Entry>(history);
+    auto* redo=takeOpen ? nullptr : bridge_edit::redo<Entry>(history);
+    auto stillInTake=[&](BridgeUnknown* root) {
+        return takeOpen && bridge_edit::recordingWrite() && tnSame(root,history) &&
+               partLengthHistoryTransitionBinary(history) && slot<Flag>(history,14)(history);
+    };
+    auto ready=[&]() {
+        return takeOpen ? stillInTake(project.get()) : exactHistory(project.get(),history,previous,redo,true);
+    };
     Ref previousRef(previous ? partLengthRetainHistoryEntry(previous) : nullptr);
     auto before=project_track_tree::captureTracksIteratively(project.get());
     Tree expected;
     uintptr_t destination=0;
     std::vector<Step> steps;
-    if ((previous && !previousRef) || !exactHistory(project.get(),history,previous,redo,true) ||
+    if ((previous && !previousRef) || !ready() ||
         !positionPlan(before,request,move,image,destination,steps,expected)) {
         refuse(reply,"known_track_subtrees_and_valid_insertion_point_required");return;
     }
@@ -293,10 +302,16 @@ static void run(FILE* reply,unsigned long long id,const char* argument,bool move
         held.push_back(std::move(target.event));
     }
     if (!midiNoteTimeEditModeZero(edit.get(),image) ||
-        !exactHistory(project.get(),history,previous,redo,true) ||
+        !ready() ||
         !project_track_tree::same(before,project_track_tree::captureTracksIteratively(project.get()))) {
         refuse(reply,"before_track_tree_changed_before_submit");return;
     }
+    // This receipt guards against re-entry during staging/readback. It owns
+    // no undo entry and must not outlive the take's one submission.
+    struct ScopedTakeMove {
+        bool take;
+        ~ScopedTakeMove() { if (take) cleanup(); }
+    } scopedTake{takeOpen};
     auto& receipt=pendingMove;
     receipt.identity=request.project;
     receipt.request=id;
@@ -306,20 +321,31 @@ static void run(FILE* reply,unsigned long long id,const char* argument,bool move
     receipt.before=std::move(before);
     swprintf_s(receipt.label,L"Codex move tracks %u %llu",request.project.pid,id);
     bridge_edit::submit(edit.get(),receipt.project.get(),receipt.label);
-    if (tnSame(receipt.project.get(),history) && !bridge_edit::historyBusy(slot<Flag>(history,14)(history))) {
+    if (!takeOpen && tnSame(receipt.project.get(),history) && !bridge_edit::historyBusy(slot<Flag>(history,14)(history))) {
         auto top=bridge_edit::top<Entry>(history);
         if (top && top!=previous && ownedHistoryLabel(top,receipt.label))
             receipt.entry.reset(partLengthRetainHistoryEntry(top));
     }
-    if (tnSame(receipt.project.get(),history)) {
-        receipt.after=project_track_tree::captureTracksIteratively(receipt.project.get());
-        receipt.observed=receipt.after.complete;
+    try {
+        if (tnSame(receipt.project.get(),history)) {
+            receipt.after=project_track_tree::captureTracksIteratively(receipt.project.get());
+            receipt.observed=receipt.after.complete && (!takeOpen || stillInTake(receipt.project.get()));
+        }
+        receipt.verified=(takeOpen || receipt.entry) && receipt.observed && project_track_tree::same(expected,receipt.after);
+    } catch (const std::bad_alloc&) {
+        if (!takeOpen) throw;
+        receipt.observed=false;
+    } catch (const std::length_error&) {
+        if (!takeOpen) throw;
+        receipt.observed=false;
     }
-    receipt.verified=receipt.entry && receipt.observed && project_track_tree::same(expected,receipt.after);
     fprintf(reply,"\"ok\":%s,\"submitted\":true,\"effect_verified\":%s,\"independent_readback\":%s,"
-                  "\"mutation_request_id\":%llu,\"staged_moves\":%zu,\"destination_ref\":\"%llx\"}",
+                  "\"mutation_request_id\":%llu,\"staged_moves\":%zu,\"destination_ref\":\"%llx\"",
         receipt.verified?"true":"false",receipt.verified?"true":"false",receipt.observed?"true":"false",
         id,steps.size(),(unsigned long long)destination);
+    if (takeOpen) bridge_edit::takeReplyFields(reply,receipt.verified,
+        receipt.observed && project_track_tree::same(receipt.before,receipt.after),true,false);
+    fputc('}',reply);
 } catch (const std::bad_alloc&) {
     controlError(reply,"track_move_allocation_failed");
 } catch (const std::length_error&) {

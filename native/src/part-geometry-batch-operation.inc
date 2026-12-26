@@ -3,10 +3,10 @@
 // original native command per target, one Submit and one whole-project receipt.
 #include "sizing-batch-flow.hpp"
 namespace part_geometry_batch {
-struct Spec{MidiNoteTimeRequest request;std::string path;bool right=false,move=false,slip=false,normalLeft=false;double expectedStart=0,expectedEnd=0,delta=0;NormalLeftPlan planned,staged;};
+struct Spec{MidiNoteTimeRequest request;std::string path;bool right=false,move=false,slip=false,normalLeft=false;double expectedStart=0,expectedEnd=0,delta=0;NormalLeftPlan planned,staged;double commandValue=0;void* setter=nullptr;};
 struct Held{MidiCensusFind find;~Held(){releaseMidiCensusFind(find);}};
 static bool parse(const char*arg,unsigned&pid,uintptr_t&root,std::vector<Spec>&out){
- if(!arg||strlen(arg)>3500||strpbrk(arg," \t\r\n"))return false;
+ if(!arg||strlen(arg)>=bridge_ceiling::kWireBytes||strpbrk(arg," \t\r\n"))return false;
  unsigned long long token=0;int used=0;
  if(sscanf(arg,"expected_pid=%u:expected_root=%llx:parts=%n",&pid,&token,&used)!=2||!pid||!token||!used)return false;
  char prefix[128];snprintf(prefix,sizeof(prefix),"expected_pid=%u:expected_root=%llx:parts=",pid,token);
@@ -29,7 +29,7 @@ static bool parse(const char*arg,unsigned&pid,uintptr_t&root,std::vector<Spec>&o
 }
 // Movement and slip share the grammar, but not the coordinate domain.
 static bool parseDelta(const char* arg, unsigned& pid, uintptr_t& root, std::vector<Spec>& out, bool slip){
- if(!arg||strlen(arg)>3500||strpbrk(arg," \t\r\n"))return false;
+ if(!arg||strlen(arg)>=bridge_ceiling::kWireBytes||strpbrk(arg," \t\r\n"))return false;
  unsigned long long token=0;double delta=0;int used=0;
  if(sscanf(arg,"expected_pid=%u:expected_root=%llx:delta_seconds=%lf:parts=%n",&pid,&token,&delta,&used)!=3||
     !used||!pid||!token||!std::isfinite(delta)||delta==0||std::abs(delta)>1000000)return false;
@@ -38,6 +38,7 @@ static bool parseDelta(const char* arg, unsigned& pid, uintptr_t& root, std::vec
  if(strncmp(arg,prefix,strlen(prefix)))return false;
  root=(uintptr_t)token;
  std::string body=arg+used;
+ std::unordered_set<uintptr_t>seenIds;std::unordered_set<std::string>seenPaths;
  for(size_t at=0;at<body.size();){
   auto end=body.find(';',at);if(end==std::string::npos)end=body.size();
   auto item=body.substr(at,end-at);
@@ -54,7 +55,7 @@ static bool parseDelta(const char* arg, unsigned& pid, uintptr_t& root, std::vec
   auto selector="part_path="+path+":part_id="+id;
   if(!midiNoteReadArgument(selector.c_str(),&spec.request.part)||
      !spec.request.part.hasPartId||!spec.request.part.hasPartPath||!spec.request.part.partId)return false;
-  for(auto& old:out)if(old.path==path||old.request.part.partId==spec.request.part.partId)return false;
+  if(!seenPaths.insert(path).second || !seenIds.insert(spec.request.part.partId).second)return false;
   spec.path=std::move(path);
   spec.request.hasStart=true;
   spec.request.start=target;
@@ -68,21 +69,88 @@ static bool parseDelta(const char* arg, unsigned& pid, uintptr_t& root, std::vec
  }
  return !out.empty();
 }
-static const NormalLeftFrame*node(const part_geometry::Frame&graph,uintptr_t id,uintptr_t&container,NormalLeftFrame&bounded){
- if(graph.part.all.partId==id){container=graph.container;return &graph;}
- for(auto&peer:graph.peers)if(peer.id==id){container=peer.container;return part_geometry::boundedPeer(peer.frame,bounded)?&bounded:nullptr;}return nullptr;
+struct GraphIndex{
+ struct Value{
+  uintptr_t container=0;double start=0,end=0,origin=0,nativeStart=0,nativeLength=0,offset=0;
+  const NormalLeftFrame*anchor=nullptr;
+  const part_geometry::Peer*peer=nullptr;
+  const NormalLeftFrame* materialize(NormalLeftFrame&out)const{
+   if(anchor)return anchor;
+   return peer&&part_geometry::boundedPeer(peer->frame,out)?&out:nullptr;
+  }
+ };
+ std::unordered_map<uintptr_t,Value> ids;
+ std::unordered_map<uintptr_t,std::vector<uintptr_t>> sharing;
+ bool complete=true;
+ GraphIndex(const part_geometry::Frame&g){
+  auto add=[&](uintptr_t id,uintptr_t data,const auto&row,const part_geometry::Peer*peer){
+    if(!ids.emplace(id,Value{data,row.part.all.partStart,row.end,row.contentOrigin,row.part.nativeStart,
+                    row.part.nativeLength,row.offset,peer?nullptr:&g,peer}).second)complete=false;
+    sharing[data].push_back(id);
+  };
+  ids.reserve(g.peers.size()+1);sharing.reserve(g.peers.size()+1);
+  add(g.part.all.partId,g.container,g,nullptr);
+  for(const auto&p:g.peers)add(p.id,p.container,p.frame,&p);
+ }
+ const Value*of(uintptr_t id)const{auto i=ids.find(id);return i==ids.end()?nullptr:&i->second;}
+};
+static NormalLeftPlan plan(const Spec&s,BridgeUnknown*g,BridgeUnknown*parent,const unsigned char*h,double at){
+ if(s.move||s.slip){auto old=part_geometry::action;part_geometry::action=s.slip?part_geometry::Action::Slip:part_geometry::Action::Move;auto p=part_geometry::plan(g,parent,h,at);part_geometry::action=old;return p;}
+ if(s.normalLeft)return planNativeNormalLeft(g,parent,h,at);
+ if(s.right)return planSizingMovesRight(g,parent,h,at);
+ auto p=planNativeNormalLeft(g,parent,h,at);if(p.available)p.nativeOffset=p.beforeNativeOffset;return p;
 }
-static const Spec*selected(const std::vector<Spec>&specs,uintptr_t id){for(auto&s:specs)if(s.request.part.partId==id)return &s;return nullptr;}
-static NormalLeftPlan plan(const Spec&s,BridgeUnknown*g,BridgeUnknown*parent,const unsigned char*h){
- if(s.move||s.slip){auto old=part_geometry::action;part_geometry::action=s.slip?part_geometry::Action::Slip:part_geometry::Action::Move;auto p=part_geometry::plan(g,parent,h,s.request.start);part_geometry::action=old;return p;}
- if(s.normalLeft)return planNativeNormalLeft(g,parent,h,s.request.start);
- if(s.right)return planSizingMovesRight(g,parent,h,s.request.start);
- auto p=planNativeNormalLeft(g,parent,h,s.request.start);if(p.available)p.nativeOffset=p.beforeNativeOffset;return p;
+// Only Submit changes the project. Keep construction and all allocation /
+ // queue calls outside the guarded read windows. Every row retains both
+ // interfaces until cleanup. No window messages are pumped between phases.
+static bool prepareSetter(Spec&s,const MidiCensusFind&find,const unsigned char*h){
+ auto*g=find.event;
+ if(!s.move&&!s.slip)return true;
+ void*vt=nullptr,*setter=nullptr;
+ if(!nativePointerAt(g,0,&vt)||vt!=h+0x5f3fd10)return false;
+ if(s.move){
+  void*durationSetter=nullptr;
+  if(!midiNoteTimeBinary(h)||!nativePointerAt(vt,21*8,&setter)||setter!=h+0x31a8e30||
+     !nativePointerAt(vt,23*8,&durationSetter)||durationSetter!=h+0x31a90d0)return false;
+  s.commandValue=s.staged.canonicalStart;
+ }else{
+  if(!nativePointerAt(vt,27*8,&setter)||setter!=h+0x31a9670)return false;
+  using Get=double(*)(void*,void*);
+  s.commandValue=slot<Get>(g,20)(g,find.parentContext)-s.staged.canonicalStart;
+ }
+ s.setter=setter;
+ return std::isfinite(s.commandValue);
 }
-static NormalLeftPlan stage(const Spec&s,BridgeUnknown*g,BridgeUnknown*parent,BridgeUnknown*edit,const unsigned char*h){
- if(s.move||s.slip){auto old=part_geometry::action;part_geometry::action=s.slip?part_geometry::Action::Slip:part_geometry::Action::Move;auto p=part_geometry::stage(g,parent,edit,h,s.planned.canonicalStart);part_geometry::action=old;return p;}
- if(s.normalLeft)return stageNativeNormalLeft(g,parent,edit,h,s.planned.canonicalStart);
- return s.right?stageSizingMovesRight(g,parent,edit,h,s.planned.canonicalStart):stageSizingMovesLeft(g,parent,edit,h,s.planned.canonicalStart);
+// privateAggregate established mode-zero primary and edit identity for this
+// held aggregate. Read the live mode and row again at every enqueue. This
+// copy is guarded and uncached, including after a failed call.
+static bool stillPrivateMode(BridgeUnknown*edit,const unsigned char*h){
+ void*vt=nullptr;int mode=-1;
+ return nativeGuardedCopy(&vt,edit,sizeof(vt))&&vt==h+0x61d3c30&&
+        nativeGuardedCopy(&mode,(unsigned char*)edit+0x10,sizeof(mode))&&mode==0;
+}
+static bool enqueuePrepared(Spec&s,const MidiCensusFind&find,BridgeUnknown*edit,const unsigned char*h){
+ auto*g=find.event; auto*parent=find.parentContext;
+ if(!s.move&&!s.slip){
+  const auto at=s.planned.canonicalStart;
+  if(s.normalLeft)s.staged=stageNativeNormalLeft(g,parent,edit,h,at,&s.staged);
+  else if(s.right)s.staged=stageSizingMovesRight(g,parent,edit,h,at,&s.staged);
+  else s.staged=stageSizingMovesLeft(g,parent,edit,h,at,&s.staged);
+  return s.staged.available&&s.staged.queued&&part_geometry::pgPlansSameNative(s.planned,s.staged);
+ }
+ auto&r=s.staged;
+ void*vt=nullptr,*fn=nullptr;double raw[3]{};
+ if(!s.setter||!stillPrivateMode(edit,h)||!nativeGuardedCopy(&vt,g,sizeof(vt))||vt!=h+0x5f3fd10||
+    !nativeGuardedCopy(&fn,(unsigned char*)vt+(s.move?21:27)*8,sizeof(fn))||fn!=s.setter||
+    !nativeGuardedCopy(raw,(unsigned char*)g+0x20,sizeof(raw))||
+    raw[0]!=r.beforeNativeOffset||raw[1]!=r.beforeNativeStart||raw[2]!=r.beforeNativeLength){
+  r.error="part_or_private_queue_changed_before_setter";return false;
+ }
+ using Setter=Result(*)(void*,void*,double,void*);
+ r.queued=((Setter)s.setter)(g,parent,s.commandValue,edit)==OK;
+ r.available=r.queued&&stillPrivateMode(edit,h);
+ r.error=r.available?nullptr:"native_Part_geometry_setter_rejected_or_mode_changed";
+ return r.available;
 }
 // Exact aggregate primary layout from3139380 mode0 queue,313b730 destructor,
 // and3968e70 Release: only edit plus this QI may retain this private aggregate.
@@ -94,9 +162,12 @@ static bool privateAggregate(BridgeUnknown*edit,const unsigned char*h,bool empty
  primary->release();return ok;
 }
 static bool noChange(const Spec&s){auto&p=s.planned;return s.slip?p.nativeOffset==p.beforeNativeOffset:s.right?p.nativeLength==p.beforeNativeLength&&p.nativeOffset==p.beforeNativeOffset:p.nativeStart==p.beforeNativeStart;}
-static bool planMatchesBefore(const Spec&s,const part_geometry::Frame&graph){
- auto bounded=std::make_unique<NormalLeftFrame>();uintptr_t container=0;auto n=node(graph,s.request.part.partId,container,*bounded);auto&p=s.planned;
- return n&&(!s.normalLeft||(n->part.all.partStart==s.expectedStart&&n->end==s.expectedEnd))&&(!s.move||n->part.all.partStart==s.expectedStart)&&(!s.slip||n->contentOrigin==s.expectedStart)&&p.available&&p.target==s.request.part.partId-0x20&&p.beforeNativeStart==n->part.nativeStart&&p.beforeNativeLength==n->part.nativeLength&&p.beforeNativeOffset==n->offset&&p.beforeCanonicalEnd==n->end&&p.beforeContentOrigin==n->contentOrigin;
+static bool planMatchesBefore(const Spec&s,const GraphIndex&graph){
+ auto n=graph.of(s.request.part.partId);auto&p=s.planned;
+ return n&&(!s.normalLeft||(n->start==s.expectedStart&&n->end==s.expectedEnd))&&(!s.move||n->start==s.expectedStart)&&
+        (!s.slip||n->origin==s.expectedStart)&&p.available&&p.target==s.request.part.partId-0x20&&
+        p.beforeNativeStart==n->nativeStart&&p.beforeNativeLength==n->nativeLength&&p.beforeNativeOffset==n->offset&&
+        p.beforeCanonicalEnd==n->end&&p.beforeContentOrigin==n->origin;
 }
 // Use each existing real single-target music predicate with an empty peer view;
 // the outer graph then verifies every other Part, including shared peers.
@@ -109,13 +180,28 @@ static bool targetEffect(const NormalLeftFrame&before,uintptr_t bc,const NormalL
 static bool effect(const part_geometry::Frame&before,const part_geometry::Frame&after,const std::vector<Spec>&specs,const char**why=nullptr){
  auto fail=[&](const char*s){if(why)*why=s;return false;};
  if(before.part.all.partId!=after.part.all.partId||before.peers.size()!=after.peers.size())return fail("complete_MIDI_Part_graph_membership_changed");
- std::vector<uintptr_t>ids{before.part.all.partId};for(auto&p:before.peers)ids.push_back(p.id);
+ GraphIndex left(before),right(after);
+ if(!left.complete||!right.complete)return fail("nonunique_Part_identity");
+ std::unordered_map<uintptr_t,const Spec*> targets;
+ for(const auto&s:specs)if(!left.of(s.request.part.partId)||!targets.emplace(s.request.part.partId,&s).second)
+   return fail("selected_Part_missing_from_complete_before_graph");
  auto boundedBefore=std::make_unique<NormalLeftFrame>(),boundedAfter=std::make_unique<NormalLeftFrame>();
- for(auto id:ids){auto target=selected(specs,id);
-  if(target||id==before.part.all.partId){uintptr_t bc=0,ac=0;auto b=node(before,id,bc,*boundedBefore),a=node(after,id,ac,*boundedAfter);if(!a||!b||ac!=bc)return fail("Part_identity_or_container_changed");if(target){if(!targetEffect(*b,bc,*a,ac,*target))return fail("selected_Part_geometry_native_content_or_typed_CCshape_changed");}else if(!normalLeftFramesEqual(*b,*a))return fail("unselected_Part_complete_frame_changed");else if(before.priorityKnown!=after.priorityKnown||before.priority!=after.priority)return fail("unselected_Part_layer_changed");}
-  else{const part_geometry::Peer*b=nullptr,*a=nullptr;for(auto&p:before.peers)if(p.id==id)b=&p;for(auto&p:after.peers)if(p.id==id)a=&p;if(!a||!b||a->container!=b->container)return fail("Part_identity_or_container_changed");if(!normalLeftFramesEqual(b->frame,a->frame))return fail("unselected_Part_complete_frame_changed");if(a->priorityKnown!=b->priorityKnown||a->priority!=b->priority)return fail("unselected_Part_layer_changed");}
+ for(const auto&item:left.ids){
+  const auto id=item.first;const auto&b=item.second;auto a=right.of(id);
+  if(!a||b.container!=a->container)return fail("Part_identity_or_container_changed");
+  auto target=targets.find(id);
+  if(target!=targets.end()){
+   auto old=b.materialize(*boundedBefore);auto now=a->materialize(*boundedAfter);
+   if(!old||!now||!targetEffect(*old,b.container,*now,a->container,*target->second))
+    return fail("selected_Part_geometry_native_content_or_typed_CCshape_changed");
+  }else if(!b.peer||!a->peer){
+   if(!b.anchor||!a->anchor||!normalLeftFramesEqual(*b.anchor,*a->anchor))return fail("unselected_Part_complete_frame_changed");
+   if(before.priorityKnown!=after.priorityKnown||before.priority!=after.priority)return fail("unselected_Part_layer_changed");
+  }else{
+   if(!normalLeftFramesEqual(b.peer->frame,a->peer->frame))return fail("unselected_Part_complete_frame_changed");
+   if(b.peer->priorityKnown!=a->peer->priorityKnown||b.peer->priority!=a->peer->priority)return fail("unselected_Part_layer_changed");
+  }
  }
- for(auto&s:specs){uintptr_t c=0;if(!node(before,s.request.part.partId,c,*boundedBefore))return fail("selected_Part_missing_from_complete_before_graph");}
  if(why)*why=nullptr;return true;
 }
 }
@@ -123,7 +209,7 @@ static bool effect(const part_geometry::Frame&before,const part_geometry::Frame&
 static void editMidiPartsGeometryBatch(FILE*f,unsigned long long requestId,const char*arg,bool moveByDelta,bool slipByDelta=false){
  using namespace part_geometry_batch;using namespace part_geometry;
  unsigned pid=0;uintptr_t root=0;std::vector<Spec>specs;
- if(!((slipByDelta||moveByDelta)?parseDelta(arg,pid,root,specs,slipByDelta):parse(arg,pid,root,specs))||pid!=GetCurrentProcessId()){controlError(f,"explicit_unique_one_to_eight_fresh_Part_edge_targets_required");return;}
+ if(!((slipByDelta||moveByDelta)?parseDelta(arg,pid,root,specs,slipByDelta):parse(arg,pid,root,specs))||pid!=GetCurrentProcessId()){controlError(f,"explicit_unique_fresh_Part_geometry_targets_required");return;}
  NATIVE_ACTIVATION_RUNTIME runtime;auto registryBefore=runtime.snapshot();auto broker=runtime.brokerRoot();auto registryAfter=runtime.snapshot();
  if(!nativeActivationSameRegistry(registryBefore,registryAfter)||!runtime.brokerAvailable()||broker!=registryBefore.activeRoot||broker!=root||collectNativeOrdinaryEditPending().any()){controlError(f,"stable_expected_active_root_and_pending0_required");return;}
  using Entry=void*(*)(void*);using Flag=bool(*)(void*);using Lookup=Result(*)(void*,const unsigned char*,void**);using Mode=Result(*)(void*,int);using Submit=void(*)(void*,void*,const wchar_t*);
@@ -133,56 +219,111 @@ static void editMidiPartsGeometryBatch(FILE*f,unsigned long long requestId,const
  auto fail=[&](const char*why){fputs("\"ok\":false,\"error\":",f);jsonString(f,why);fprintf(f,",\"submitted\":%s,\"requested_target_count\":%zu,\"queued_commands\":%u,\"native_submit_count\":%u,\"automatic_retry\":false,\"compensating_Undo_called\":false,\"unsubmitted_aggregate_released_on_exit\":%s}",submitted?"true":"false",specs.size(),queued,submitted?1:0,submitted?"false":"true");cleanup();};
  if(!p||(uintptr_t)p!=root){fail("fresh_active_root_identity_required");return;}
  history=checkedProjectHistory(p,&error);if(!history||!partLengthHistoryTransitionBinary(history)||bridge_edit::groupedBlocks(bridge_edit::historyBusy(slot<Flag>(history,14)(history)))){fail(error?error:"supported_ungrouped_history_required");return;}
- const bool takeRec=bridge_edit::recordingWrite()&&bridge_edit::historyBusy(slot<Flag>(history,14)(history));   /* build 45: take -> content read-back */
+ const bool takeRec=part_geometry::geometryInTake(history);   /* build 45: take -> content read-back */
  previous=bridge_edit::top<Entry>(history);if(previous){previousRef=partLengthRetainHistoryEntry(previous);if(!previousRef){fail("previous_history_pin_required");return;}}
  auto stable=[&](){auto current=currentProjectOwned();const char*why=nullptr;bool ok=current&&current==p&&checkedProjectHistory(current,&why)==history&&!bridge_edit::groupedBlocks(bridge_edit::historyBusy(slot<Flag>(history,14)(history)));if(current)current->release();return ok;};
  // Resolve and retain every target before planning or queuing any command.
- for(auto&s:specs){held.push_back(std::make_unique<Held>());auto&t=held.back();if(!midiNoteTimeResolve(p,s.request.part,t->find)||(uintptr_t)t->find.event!=s.request.part.partId){fail("fresh_Part_path_identity_membership_mismatch");return;}}
+ LARGE_INTEGER freq{},stamp{}; QueryPerformanceFrequency(&freq);QueryPerformanceCounter(&stamp);
+ auto phaseUs=[&](){LARGE_INTEGER now{};QueryPerformanceCounter(&now);
+  auto value=freq.QuadPart?(now.QuadPart-stamp.QuadPart)*1000000LL/freq.QuadPart:0LL;stamp=now;return value;};
+ std::vector<midi_batch_bind::Row> batch;batch.reserve(specs.size());
+ for(const auto&s:specs){
+  const auto&part=s.request.part;
+  if(!part.hasPartPath||part.partPathLength<=0||part.partPathLength>midiPartResolveMaxDepth){
+   fail("fresh_Part_path_identity_membership_mismatch");return;
+  }
+  held.push_back(std::make_unique<Held>());
+  batch.push_back({part.partId,std::vector<unsigned>(part.partPath,part.partPath+part.partPathLength),&held.back()->find});
+ }
+ if(!midi_batch_bind::bind(p,h,batch)){fail("fresh_Part_path_identity_membership_mismatch");return;}
+ auto bindUs=phaseUs();
  uintptr_t anchor=specs[0].request.part.partId;
  if(!capture(p,anchor,h,part_geometry::nlBefore)){fail("complete_bounded_MIDI_project_graph_required");return;}
  projectRef=nlPinProject(p);partRef=nlPinPart(held[0]->find.event,h);historyRef=nlPinHistory(history,h);
  if(!projectRef||!partRef||!historyRef){fail("project_anchor_and_history_pins_required");return;}
+ GraphIndex original(part_geometry::nlBefore);
+ if(!original.complete){fail("nonunique_Part_identity");return;}
+ auto beforeUs=phaseUs();long long planUs=0,openUs=0,queueUs=0,checkUs=0;
  // The tested phase engine cannot acquire the aggregate or queue anything
  // until all original plans are available; no internal retry or Submit.
  const char*phaseError=nullptr;
+ auto validateAll=[&](bool canonical){
+  bool valid=false;
+  auto window=[&](){
+   NativeRegionCacheScope regions;
+   for(size_t row=0;row<specs.size();++row){
+    auto&s=specs[row];auto&find=held[row]->find;
+    auto&out=canonical?s.staged:s.planned;
+    out=part_geometry_batch::plan(s,find.event,find.parentContext,h,canonical?s.planned.canonicalStart:s.request.start);
+    if(!canonical){
+     if(!planMatchesBefore(s,original)||noChange(s)){
+      phaseError=out.error?out.error:noChange(s)?"whole_batch_refuses_no_change_target":"target_plan_disagrees_with_before_graph";return;
+     }
+    }else if(!pgPlansSameNative(s.planned,out)||!prepareSetter(s,find,h)){
+     phaseError=out.error?out.error:"requested_and_canonical_native_plan_disagree";return;
+    }
+   }
+   valid=true;
+  };
+  const auto savedAction=part_geometry::action;
+  bool success=nativeGuardedWindow(window,"geometry_batch_all_retained_targets")&&valid;
+  part_geometry::action=savedAction;
+  return success;
+ };
  bool prepared=sizingBatchPrepare((unsigned)specs.size(),
-  [&](unsigned i){auto&s=specs[i];s.planned=part_geometry_batch::plan(s,held[i]->find.event,held[i]->find.parentContext,h);if(!planMatchesBefore(s,part_geometry::nlBefore)||noChange(s)){phaseError=s.planned.error?s.planned.error:noChange(s)?"whole_batch_refuses_no_change_target":"target_plan_disagrees_with_before_graph";return false;}return true;},
-  [&](){if(!capture(p,anchor,h,part_geometry::nlQueued)||!same(part_geometry::nlBefore,part_geometry::nlQueued)||!stable()||bridge_edit::top<Entry>(history)!=previous){phaseError="complete_before_graph_or_history_changed_after_planning";return false;}if(slot<Lookup>(liveBroker,3)(liveBroker,editAggregateID,(void**)&edit)!=OK||!edit||slot<Mode>(edit,3)(edit,0)!=OK||!midiNoteTimeEditModeZero(edit,h)||!privateAggregate(edit,h,true)){phaseError="one_exclusive_empty_mode0_aggregate_required";return false;}return true;},
-  [&](unsigned i){auto&s=specs[i];s.staged=part_geometry_batch::stage(s,held[i]->find.event,held[i]->find.parentContext,edit,h);if(s.staged.queued)++queued;if(!s.staged.available||!s.staged.queued||!pgPlansSameNative(s.planned,s.staged)){phaseError=s.staged.error?s.staged.error:"requested_and_staged_native_plan_disagree";return false;}return true;},
-  [&](){bool ok=capture(p,anchor,h,part_geometry::nlQueued)&&same(part_geometry::nlBefore,part_geometry::nlQueued)&&stable()&&bridge_edit::top<Entry>(history)==previous&&queued==specs.size()&&privateAggregate(edit,h,false);if(!ok)phaseError="whole_graph_precommit_or_native_queue_count_failed";return ok;});
+  [&](unsigned i){return i!=0||validateAll(false);},
+  [&](){planUs=phaseUs();if(!stable()||bridge_edit::top<Entry>(history)!=previous){phaseError="active_project_or_history_changed_after_planning";return false;}if(slot<Lookup>(liveBroker,3)(liveBroker,editAggregateID,(void**)&edit)!=OK||!edit||slot<Mode>(edit,3)(edit,0)!=OK||!midiNoteTimeEditModeZero(edit,h)||!privateAggregate(edit,h,true)){phaseError="one_exclusive_empty_mode0_aggregate_required";return false;}openUs=phaseUs();return true;},
+  [&](unsigned i){
+   if(i==0&&!validateAll(true))return false;
+   auto&s=specs[i];bool ok=enqueuePrepared(s,held[i]->find,edit,h);
+   if(s.staged.queued)++queued;
+   if(!ok)phaseError=s.staged.error?s.staged.error:"requested_and_staged_native_plan_disagree";
+   return ok;
+  },
+  [&](){queueUs=phaseUs();bool ok=capture(p,anchor,h,part_geometry::nlQueued)&&same(part_geometry::nlBefore,part_geometry::nlQueued)&&stable()&&bridge_edit::top<Entry>(history)==previous&&queued==specs.size()&&privateAggregate(edit,h,false);if(!ok)phaseError="whole_graph_precommit_or_native_queue_count_failed";checkUs=phaseUs();return ok;});
  if(!prepared||part_geometry::nlSerial==~0ULL){fail(phaseError?phaseError:"batch_phase_or_serial_failed");return;}
  wchar_t label[256]={};swprintf_s(label,L"Codex Part geometry batch %lu %llu %llu",GetCurrentProcessId(),requestId,++part_geometry::nlSerial);
  action=slipByDelta?Action::SlipBatch:moveByDelta?Action::MoveBatch:Action::SizeBatch;bridge_edit::submit(edit,p,label);submitted=true; // exactly one native Submit
  void*top=bridge_edit::top<Entry>(history);bool owned=stable()&&top&&top!=previous&&supportedHistoryEntry(top)&&partLengthHistoryEntryState(top,1)&&ownedHistoryLabel(top,label);
- bool read=capture(p,anchor,h,part_geometry::nlAfter);const char*effectError=nullptr;bool verified=read&&part_geometry_batch::effect(part_geometry::nlBefore,part_geometry::nlAfter,specs,&effectError);
+ auto submitUs=phaseUs();bool read=capture(p,anchor,h,part_geometry::nlAfter);auto afterUs=phaseUs();const char*effectError=nullptr;bool verified=read&&part_geometry_batch::effect(part_geometry::nlBefore,part_geometry::nlAfter,specs,&effectError);
  owned=owned&&stable()&&bridge_edit::top<Entry>(history)==top&&partLengthHistoryEntryState(top,1)&&ownedHistoryLabel(top,label);
  auto entryRef=owned?partLengthRetainHistoryEntry(top):nullptr;bool ownedPinned=owned&&entryRef;auto&r=receipt;
  clearReceipt();r.batch=true;r.slipRequest=slipByDelta?requestId:0;r.requireAfterCompleteForUndo=moveByDelta||slipByDelta||specs[0].normalLeft;for(auto&s:specs)r.batchTargets.push_back(s.request.part.partId);
  r.project=(uintptr_t)p;r.history=(uintptr_t)history;r.part=anchor;r.entry=(uintptr_t)top;r.previous=(uintptr_t)previous;r.projectRef=projectRef;projectRef=nullptr;r.partRef=partRef;partRef=nullptr;r.historyRef=historyRef;historyRef=nullptr;
  if(owned){r.entryRef=entryRef;r.previousRef=previousRef;previousRef=nullptr;r.before=part_geometry::nlBefore;r.afterComplete=read;if(read)r.after=part_geometry::nlAfter;r.applied=ownedPinned;r.unowned=!ownedPinned;r.verified=verified&&ownedPinned&&(!previous||r.previousRef);wcscpy_s(r.label,label);}else r.unowned=true;
- fprintf(f,"\"ok\":%s,\"submitted\":true,\"native_submit_count\":1,\"single_native_transaction\":true,\"queued_commands\":%u,\"upfront_planned_target_count\":%zu,\"precommit_complete_graph_unchanged\":true,\"history_ownership\":%s,\"entry_pin_succeeded\":%s,\"complete_after_graph\":%s,\"effect_verified\":%s,\"undo_available\":%s,\"recovery_only_receipt\":%s,\"unowned_submission\":%s,\"complete_MIDI_Part_count\":%zu,\"UI_selection_used\":false,\"automatic_retry\":false,\"effect_failure_domain\":",(ownedPinned||takeRec)&&verified?"true":"false",queued,specs.size(),ownedPinned?"true":"false",ownedPinned?"true":"false",read?"true":"false",verified?"true":"false",(r.applied&&(!(moveByDelta||slipByDelta||specs[0].normalLeft)||r.afterComplete))?"true":"false",r.applied&&!r.verified?"true":"false",r.unowned?"true":"false",part_geometry::nlBefore.peers.size()+1);jsonString(f,effectError);
+ fprintf(f,"\"ok\":%s,\"submitted\":true,\"native_submit_count\":1,\"single_native_transaction\":true,\"queued_commands\":%u,\"upfront_planned_target_count\":%zu,\"precommit_complete_graph_unchanged\":true,\"history_ownership\":%s,\"entry_pin_succeeded\":%s,\"complete_after_graph\":%s,\"effect_verified\":%s,\"undo_available\":%s,\"recovery_only_receipt\":%s,\"unowned_submission\":%s,\"complete_MIDI_Part_count\":%zu,\"UI_selection_used\":false,\"automatic_retry\":false,\"effect_failure_domain\":",(ownedPinned||takeRec)&&verified?"true":"false",queued,specs.size(),ownedPinned?"true":"false",ownedPinned?"true":"false",read?"true":"false",verified?"true":"false",(!takeRec&&r.applied&&(!(moveByDelta||slipByDelta||specs[0].normalLeft)||r.afterComplete))?"true":"false",r.applied&&!r.verified?"true":"false",r.unowned?"true":"false",part_geometry::nlBefore.peers.size()+1);jsonString(f,effectError);
  if(specs[0].normalLeft)fputs(",\"semantic_action\":\"multi_Part_normal_left_boundary\",\"stored_outside_and_crossing_events\":\"preserved\",\"absolute_content_positions\":\"unchanged\",\"right_edges\":\"unchanged\",\"UI_selected_set_used\":false",f);
  if(moveByDelta)fprintf(f,",\"semantic_action\":\"multi_Part_move_by_project_start_delta\",\"requested_common_delta_seconds\":%.17g,\"stored_local_event_coordinates_and_lengths\":\"unchanged\",\"constant_child_seconds_shift_promised\":false",specs[0].delta);
  if(slipByDelta)fprintf(f,",\"mutation_request_id\":\"%llu\",\"independent_fresh_readback\":%s",requestId,read?"true":"false");
  if(slipByDelta)fprintf(f,",\"semantic_action\":\"multi_Part_slip_by_project_content_origin_delta\",\"requested_common_delta_seconds\":%.17g,\"Part_boundaries\":\"unchanged\",\"stored_local_event_coordinates_and_lengths\":\"unchanged\",\"constant_child_seconds_shift_promised\":false",specs[0].delta);
  fputs(",\"targets\":[",f);
- auto boundedBefore=std::make_unique<NormalLeftFrame>(),boundedAfter=std::make_unique<NormalLeftFrame>();
+ GraphIndex finalIndex(read?part_geometry::nlAfter:part_geometry::nlBefore);
  const auto layersBefore=part_geometry::layers(part_geometry::nlBefore);const auto layersAfter=read?part_geometry::layers(part_geometry::nlAfter):part_geometry::LayerView{};
- for(size_t i=0;i<specs.size();++i){auto&s=specs[i];if(i)fputc(',',f);uintptr_t bc=0,ac=0;auto b=node(part_geometry::nlBefore,s.request.part.partId,bc,*boundedBefore);auto a=read?node(part_geometry::nlAfter,s.request.part.partId,ac,*boundedAfter):nullptr;
-  if(s.slip){fprintf(f,"{\"part_id\":\"%llx\",\"part_path\":\"%s\",\"position_role\":\"Part_content_origin\",\"expected_before_content_origin_seconds\":%.17g,\"requested_content_origin_seconds\":%.17g,\"canonical_factory_input_seconds\":%.17g,\"planned_native_offset\":%.17g,\"accepted_content_origin_seconds\":",(unsigned long long)s.request.part.partId,s.path.c_str(),s.expectedStart,s.request.start,s.planned.canonicalStart,s.planned.nativeOffset);if(a)fprintf(f,"%.17g,\"accepted_delta_seconds\":%.17g,\"accepted_minus_requested_seconds\":%.17g",a->contentOrigin,a->contentOrigin-s.expectedStart,a->contentOrigin-s.request.start);else fputs("null,\"accepted_delta_seconds\":null,\"accepted_minus_requested_seconds\":null",f);}
-  else if(s.move){fprintf(f,"{\"part_id\":\"%llx\",\"part_path\":\"%s\",\"position_role\":\"Part_start\",\"expected_before_start_seconds\":%.17g,\"requested_start_seconds\":%.17g,\"canonical_factory_input_seconds\":%.17g,\"planned_native_start\":%.17g,\"preserved_native_length\":%.17g,\"preserved_native_offset\":%.17g,\"accepted_start_seconds\":",(unsigned long long)s.request.part.partId,s.path.c_str(),s.expectedStart,s.request.start,s.planned.canonicalStart,s.planned.nativeStart,s.planned.nativeLength,s.planned.nativeOffset);if(a)fprintf(f,"%.17g,\"accepted_delta_seconds\":%.17g,\"accepted_minus_requested_seconds\":%.17g",a->part.all.partStart,a->part.all.partStart-s.expectedStart,a->part.all.partStart-s.request.start);else fputs("null,\"accepted_delta_seconds\":null,\"accepted_minus_requested_seconds\":null",f);}
+ for(size_t i=0;i<specs.size();++i){auto&s=specs[i];if(i)fputc(',',f);auto b=original.of(s.request.part.partId);auto a=read?finalIndex.of(s.request.part.partId):nullptr;
+  if(s.slip){fprintf(f,"{\"part_id\":\"%llx\",\"part_path\":\"%s\",\"position_role\":\"Part_content_origin\",\"expected_before_content_origin_seconds\":%.17g,\"requested_content_origin_seconds\":%.17g,\"canonical_factory_input_seconds\":%.17g,\"planned_native_offset\":%.17g,\"accepted_content_origin_seconds\":",(unsigned long long)s.request.part.partId,s.path.c_str(),s.expectedStart,s.request.start,s.planned.canonicalStart,s.planned.nativeOffset);if(a)fprintf(f,"%.17g,\"accepted_delta_seconds\":%.17g,\"accepted_minus_requested_seconds\":%.17g",a->origin,a->origin-s.expectedStart,a->origin-s.request.start);else fputs("null,\"accepted_delta_seconds\":null,\"accepted_minus_requested_seconds\":null",f);}
+  else if(s.move){fprintf(f,"{\"part_id\":\"%llx\",\"part_path\":\"%s\",\"position_role\":\"Part_start\",\"expected_before_start_seconds\":%.17g,\"requested_start_seconds\":%.17g,\"canonical_factory_input_seconds\":%.17g,\"planned_native_start\":%.17g,\"preserved_native_length\":%.17g,\"preserved_native_offset\":%.17g,\"accepted_start_seconds\":",(unsigned long long)s.request.part.partId,s.path.c_str(),s.expectedStart,s.request.start,s.planned.canonicalStart,s.planned.nativeStart,s.planned.nativeLength,s.planned.nativeOffset);if(a)fprintf(f,"%.17g,\"accepted_delta_seconds\":%.17g,\"accepted_minus_requested_seconds\":%.17g",a->start,a->start-s.expectedStart,a->start-s.request.start);else fputs("null,\"accepted_delta_seconds\":null,\"accepted_minus_requested_seconds\":null",f);}
   else{
-  fprintf(f,"{\"part_id\":\"%llx\",\"part_path\":\"%s\",\"side\":\"%s\",\"requested_boundary_project_seconds\":%.17g,\"canonical_factory_input_seconds\":%.17g,\"command_flags\":%u,\"planned_native_start\":%.17g,\"planned_native_length\":%.17g,\"planned_native_content_offset\":%.17g,\"before_boundary_project_seconds\":%.17g,\"accepted_boundary_project_seconds\":",(unsigned long long)s.request.part.partId,s.path.c_str(),s.normalLeft?"normal_left":s.right?"right":"left",s.request.start,s.planned.canonicalStart,s.staged.commandFlags,s.staged.nativeStart,s.staged.nativeLength,s.staged.nativeOffset,s.right?b->end:b->part.all.partStart);
-  if(a)fprintf(f,"%.17g,\"accepted_minus_requested_seconds\":%.17g",s.right?a->end:a->part.all.partStart,(s.right?a->end:a->part.all.partStart)-s.request.start);else fputs("null,\"accepted_minus_requested_seconds\":null",f);
+  fprintf(f,"{\"part_id\":\"%llx\",\"part_path\":\"%s\",\"side\":\"%s\",\"requested_boundary_project_seconds\":%.17g,\"canonical_factory_input_seconds\":%.17g,\"command_flags\":%u,\"planned_native_start\":%.17g,\"planned_native_length\":%.17g,\"planned_native_content_offset\":%.17g,\"before_boundary_project_seconds\":%.17g,\"accepted_boundary_project_seconds\":",(unsigned long long)s.request.part.partId,s.path.c_str(),s.normalLeft?"normal_left":s.right?"right":"left",s.request.start,s.planned.canonicalStart,s.staged.commandFlags,s.staged.nativeStart,s.staged.nativeLength,s.staged.nativeOffset,s.right?b->end:b->start);
+  if(a)fprintf(f,"%.17g,\"accepted_minus_requested_seconds\":%.17g",s.right?a->end:a->start,(s.right?a->end:a->start)-s.request.start);else fputs("null,\"accepted_minus_requested_seconds\":null",f);
   }
   {const auto*lb=layersBefore.of(s.request.part.partId);const auto*la=read?layersAfter.of(s.request.part.partId):nullptr;   // build 50: the Part's layer (event priority +0x70)
    fputs(",\"layer_before\":",f);if(lb)part_layer::emit(f,*lb);else fputs("null",f);fputs(",\"layer_after\":",f);if(la)part_layer::emit(f,*la);else fputs("null",f);
    const bool landing=la&&la->known&&la->sameStart>0;const bool changed=lb&&la&&lb->known&&la->known&&lb->priority!=la->priority;
    fprintf(f,",\"equal_start_landing\":%s,\"layer_set_by_host\":%s,\"equal_start_order_verified_by_layer\":%s",la?(landing?"true":"false"):"null",(lb&&la)?(changed?"true":"false"):"null",landing?(la->front||la->equalPriority==0?"true":"false"):"null");}
-  fputs(",\"same_container_other_Part_ids\":[",f);bool comma=false;std::vector<uintptr_t>all{part_geometry::nlBefore.part.all.partId};for(auto&p:part_geometry::nlBefore.peers)all.push_back(p.id);for(auto id:all)if(id!=s.request.part.partId){uintptr_t c=0;if(id==part_geometry::nlBefore.part.all.partId)c=part_geometry::nlBefore.container;else for(auto&peer:part_geometry::nlBefore.peers)if(peer.id==id)c=peer.container;if(c==bc){if(comma)fputc(',',f);fprintf(f,"\"%llx\"",(unsigned long long)id);comma=true;}}fputs("]}",f);
+  fputs(",\"same_container_other_Part_ids\":[",f);bool comma=false;
+  const auto group=original.sharing.find(b->container);
+  if(group!=original.sharing.end())for(auto id:group->second)if(id!=s.request.part.partId){
+   if(comma)fputc(',',f);fprintf(f,"\"%llx\"",(unsigned long long)id);comma=true;
+  }
+  fputs("]}",f);
  }
  fputc(']',f);
- if(takeRec&&!ownedPinned){const bool unchanged=read&&!verified&&same(part_geometry::nlBefore,part_geometry::nlAfter);bridge_edit::takeReplyFields(f,verified,unchanged,false,!(verified||unchanged));if(verified||unchanged)clearReceipt();}
+ fprintf(f,",\"geometry_us\":{\"bind\":%lld,\"before\":%lld,\"plan\":%lld,\"acquire\":%lld,\"queue\":%lld,\"precommit\":%lld,\"submit\":%lld,\"after\":%lld,\"result\":%lld}",
+         bindUs,beforeUs,planUs,openUs,queueUs,checkUs,submitUs,afterUs,phaseUs());
+ if(takeRec){
+  part_geometry::settleRecordedGeometry(f,read,verified);
+  fputs(",\"history_controls\":\"Cubase_recording_history\"}",f);cleanup();return;
+ }
  fputs(",\"history_controls\":\"existing_owned_geometry_Undo_Redo_retain_whole_graph\",\"nested_NoteExpression_playback_persistence\":\"unassessed\"}",f);cleanup();
 }
 
@@ -259,10 +400,17 @@ static void setMidiPartsLayer(FILE*f,unsigned long long requestId,const char*arg
  if(bridge_edit::fault().any){fail("event_priority_refused_bridge_tainted");return;}
  if(!part_layer::commandProfile(readNative,(uintptr_t)h)||!partGeometryBinary(h)||!midiPartConcreteLayout(h)){fail("unsupported_Cubase_binary_for_Part_priority_command");return;}
  history=checkedProjectHistory(p,&error);if(!history||!partLengthHistoryTransitionBinary(history)||bridge_edit::groupedBlocks(bridge_edit::historyBusy(slot<Flag>(history,14)(history)))){fail(error?error:"supported_ungrouped_history_required");return;}
- const bool takeRec=bridge_edit::recordingWrite()&&bridge_edit::historyBusy(slot<Flag>(history,14)(history));
+ const bool takeRec=part_geometry::geometryInTake(history);
  previous=bridge_edit::top<Entry>(history);if(previous){previousRef=partLengthRetainHistoryEntry(previous);if(!previousRef){fail("previous_history_pin_required");return;}}
  auto stable=[&](){auto current=currentProjectOwned();const char*why=nullptr;bool ok=current&&current==p&&checkedProjectHistory(current,&why)==history&&!bridge_edit::groupedBlocks(bridge_edit::historyBusy(slot<Flag>(history,14)(history)));if(current)current->release();return ok;};
- for(auto&t:targets){held.push_back(std::make_unique<part_geometry_batch::Held>());auto&x=held.back();if(!midiNoteTimeResolve(p,t.sel,x->find)||(uintptr_t)x->find.event!=t.id||!midiPartConcreteRole(x->find.event,h)){fail("fresh_Part_path_identity_membership_mismatch");return;}}
+ std::vector<midi_batch_bind::Row> group;group.reserve(targets.size());
+ for(const auto&t:targets){
+  if(!t.sel.hasPartPath||t.sel.partPathLength<=0||t.sel.partPathLength>midiPartResolveMaxDepth){
+    fail("fresh_Part_path_identity_membership_mismatch");return;}
+  held.push_back(std::make_unique<part_geometry_batch::Held>());
+  group.push_back({t.id,std::vector<unsigned>(t.sel.partPath,t.sel.partPath+t.sel.partPathLength),&held.back()->find});
+ }
+ if(!midi_batch_bind::bind(p,h,group)){fail("fresh_Part_path_identity_membership_mismatch");return;}
  const uintptr_t anchor=targets[0].id;
  if(!capture(p,anchor,h,part_geometry::nlBefore)){fail("complete_bounded_MIDI_project_graph_required");return;}
  const auto layersBefore=layers(part_geometry::nlBefore);
@@ -304,7 +452,7 @@ static void setMidiPartsLayer(FILE*f,unsigned long long requestId,const char*arg
  r.project=(uintptr_t)p;r.history=(uintptr_t)history;r.part=anchor;r.entry=(uintptr_t)top;r.previous=(uintptr_t)previous;r.projectRef=projectRef;projectRef=nullptr;r.partRef=partRef;partRef=nullptr;r.historyRef=historyRef;historyRef=nullptr;
  if(owned){r.entryRef=entryRef;r.previousRef=previousRef;previousRef=nullptr;r.before=part_geometry::nlBefore;r.afterComplete=read;if(read)r.after=part_geometry::nlAfter;r.applied=ownedPinned;r.unowned=!ownedPinned;r.verified=verified&&ownedPinned&&(!previous||r.previousRef);wcscpy_s(r.label,label);}else r.unowned=true;
  fprintf(f,"\"ok\":%s,\"submitted\":true,\"native_submit_count\":1,\"single_native_transaction\":true,\"layer_action\":\"%s\",\"host_command\":\"MPriorityCommand (Edit > Move to %s)\",\"queued_commands\":%u,\"history_ownership\":%s,\"entry_pin_succeeded\":%s,\"complete_after_graph\":%s,\"effect_verified\":%s,\"undo_available\":%s,\"recovery_only_receipt\":%s,\"unowned_submission\":%s,\"complete_MIDI_Part_count\":%zu,\"every_Part_frame_bit_identical_required\":true,\"other_Part_priorities_unchanged_required\":true,\"audible\":\"all\",\"audible_source\":\"Cubase manual: overlapping MIDI Parts on one track all play\",\"host_allocator_seh_guarded\":true,\"UI_selection_used\":false,\"automatic_retry\":false,\"effect_failure_domain\":",
-  (ownedPinned||takeRec)&&verified?"true":"false",front?"to_front":"to_back",front?"Front":"Back",queued,ownedPinned?"true":"false",ownedPinned?"true":"false",read?"true":"false",verified?"true":"false",r.applied&&r.afterComplete?"true":"false",r.applied&&!r.verified?"true":"false",r.unowned?"true":"false",part_geometry::nlBefore.peers.size()+1);jsonString(f,effectError);
+  (ownedPinned||takeRec)&&verified?"true":"false",front?"to_front":"to_back",front?"Front":"Back",queued,ownedPinned?"true":"false",ownedPinned?"true":"false",read?"true":"false",verified?"true":"false",!takeRec&&r.applied&&r.afterComplete?"true":"false",r.applied&&!r.verified?"true":"false",r.unowned?"true":"false",part_geometry::nlBefore.peers.size()+1);jsonString(f,effectError);
  const auto layersAfter=read?layers(part_geometry::nlAfter):LayerView{};
  fputs(",\"no_change_targets\":[",f);for(size_t i=0;i<noChange.size();++i)fprintf(f,"%s{\"part_id\":\"%llx\",\"part_path\":\"%s\",\"no_change\":\"%s\"}",i?",":"",(unsigned long long)noChange[i].id,noChange[i].path.c_str(),front?"already_front":"already_back");fputs("],\"targets\":[",f);
  for(size_t i=0;i<targets.size();++i){auto&t=targets[i];if(i)fputc(',',f);int after=0;const bool afterKnown=read&&priorityIn(part_geometry::nlAfter,t.id,after);
@@ -312,6 +460,9 @@ static void setMidiPartsLayer(FILE*f,unsigned long long requestId,const char*arg
   fprintf(f,",\"layer_container_ref\":\"%llx\",\"layer_container_vtable_rva\":\"%llx\",\"layer_container_verified\":true,\"layer_container_class\":",(unsigned long long)t.owner,(unsigned long long)(t.ownerVt-(uintptr_t)h));if(t.ownerClass[0])jsonString(f,t.ownerClass);else fputs("null",f);
   const auto*lb=layersBefore.of(t.id);const auto*la=read?layersAfter.of(t.id):nullptr;fputs(",\"layer_before\":",f);if(lb)part_layer::emit(f,*lb);else fputs("null",f);fputs(",\"layer_after\":",f);if(la)part_layer::emit(f,*la);else fputs("null",f);fputc('}',f);}
  fputc(']',f);
- if(takeRec&&!ownedPinned){const bool unchanged=read&&!verified&&same(part_geometry::nlBefore,part_geometry::nlAfter);bridge_edit::takeReplyFields(f,verified,unchanged,false,!(verified||unchanged));if(verified||unchanged)clearReceipt();}
+ if(takeRec){
+  part_geometry::settleRecordedGeometry(f,read,verified);
+  fputs(",\"history_controls\":\"Cubase_recording_history\"}",f);cleanup();return;
+ }
  fputs(",\"history_controls\":\"existing_owned_geometry_Undo_Redo_retain_whole_graph\",\"undo_command\":\"undo_midi_part_geometry\",\"retain_command\":\"retain_midi_part_geometry\"}",f);cleanup();
 }

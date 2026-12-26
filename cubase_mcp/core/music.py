@@ -79,6 +79,7 @@ class Note(BaseModel):
 
     pitch: int = Field(ge=0, le=127, strict=True, description="MIDI note number. 60 is middle C.")
     velocity: int = Field(ge=1, le=127, strict=True)
+    release_velocity: int | None = Field(default=None,ge=0,le=127,strict=True)
     channel: int = Field(default=1, ge=1, le=16, strict=True)
     start: MusicalPosition
     end: MusicalPosition | None = Field(default=None, description="Exclusive end at a project musical position.")

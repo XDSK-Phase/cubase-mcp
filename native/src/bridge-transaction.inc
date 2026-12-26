@@ -131,32 +131,76 @@ static bool allowedUndoWireFor(const std::string& itemOp, const std::string& wir
         if (undo == r.undo) for (const char* i : r.items) if (i && item == i) return true;
     return undoFamilyExtraHook() && undoFamilyExtraHook()(item, undo);
 }
-// First `"field":value` in a reply; strings are returned without quotes (escapes kept verbatim).
-static bool fieldValue(const std::string& json, const std::string& field, std::string& value) {
-    const std::string key = "\"" + field + "\":";
-    const size_t at = json.find(key);
-    if (at == std::string::npos) return false;
-    size_t p = at + key.size();
-    if (p >= json.size()) return false;
-    if (json[p] == '"') {
-        size_t q = p + 1;
-        while (q < json.size() && json[q] != '"') q += json[q] == '\\' ? 2 : 1;
-        if (q >= json.size()) return false;
-        value = json.substr(p + 1, q - p - 1);
-        return true;
-    }
-    size_t q = p;
-    while (q < json.size() && json[q] != ',' && json[q] != '}' && json[q] != ']') ++q;
-    value = json.substr(p, q - p);
-    return !value.empty() && value != "null";
+static std::vector<std::pair<std::string, std::string>> replyTopLevel(const std::string&);
+
+// A nested read_only or submitted describes one component, never the enclosing operation.
+static bool replyHas(const std::string& reply, const char* field, const char* value = "true") {
+    if (reply.find(field) == std::string::npos) return false;
+    for (const auto& kv : replyTopLevel(reply))
+        if (kv.first == field && kv.second == value) return true;
+    return false;
 }
 
-// Deploy 38: the k-th (1-based) element of the first `"field":[...]` array in a reply (strings without quotes).
-static bool arrayElement(const std::string& json, const std::string& field, size_t k, std::string& value) {
-    const std::string key = "\"" + field + "\":[";
-    const size_t at = json.find(key);
-    if (at == std::string::npos) return false;
-    size_t p = at + key.size(), n = 0;
+// U09. Prefer the operation's own field (including an explicit null). Older
+// families put IDs inside objects or arrays. Accept that only if unambiguous.
+static bool fieldRaw(const std::string& json, const std::string& field, std::string& value) {
+    const std::string key = "\"" + field + "\"";
+    if (json.find(key) == std::string::npos) return false;
+    bool found = false;
+    auto accept = [&](const std::string& raw) {
+        if (found && raw != value) return false;
+        value = raw; found = true;
+        return true;
+    };
+    for (const auto& kv : replyTopLevel(json))
+        if (kv.first == field && !accept(kv.second)) return false;
+    if (found) return true;
+    // Scan proper key tokens, not escaped field names embedded in arbitrary text.
+    auto skipString = [&](size_t p) {
+        for (++p; p < json.size(); ++p) {
+            if (json[p] == '\\') ++p;
+            else if (json[p] == '"') return p + 1;
+        }
+        return json.size();
+    };
+    auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    for (size_t i = 0; i < json.size();) {
+        if (json[i] != '"') { ++i; continue; }
+        const size_t begin = i;
+        i = skipString(i);
+        if (json.compare(begin, i - begin, key) != 0) continue;
+        while (i < json.size() && space(json[i])) ++i;
+        if (i >= json.size() || json[i] != ':') continue;
+        ++i;
+        while (i < json.size() && space(json[i])) ++i;
+        const size_t start = i;
+        int depth = 0;
+        while (i < json.size()) {
+            const char c = json[i];
+            if (c == '"') { i = skipString(i); continue; }
+            if (c == '{' || c == '[') ++depth;
+            else if (c == '}' || c == ']') { if (!depth) break; --depth; }
+            else if (c == ',' && !depth) break;
+            ++i;
+        }
+        size_t end = i;
+        while (end > start && space(json[end-1])) --end;
+        if (!accept(json.substr(start, end - start))) return false;
+    }
+    return found;
+}
+
+static bool fieldValue(const std::string& json, const std::string& field, std::string& value) {
+    if (!fieldRaw(json, field, value) || value.empty() || value == "null") return false;
+    if (value[0] == '[' || value[0] == '{') return false;
+    if (value.size() >= 2 && value.front() == '"' && value.back() == '"') value = value.substr(1, value.size() - 2);
+    return !value.empty();
+}
+
+static bool arrayElement(const std::string& source, const std::string& field, size_t k, std::string& value) {
+    std::string json;
+    if (!fieldRaw(source, field, json) || json.empty() || json[0] != '[') return false;
+    size_t p = 1, n = 0;
     while (p < json.size()) {
         while (p < json.size() && json[p] == ' ') ++p;
         if (p < json.size() && json[p] == ']') return false;
@@ -244,6 +288,7 @@ static bool replyOk(const std::string& reply) {
 static const char* itemRefusal(const std::string& op) {
     if (!strncmp(op.c_str(), "transaction:", 12) || !strncmp(op.c_str(), "apply_to_set:", 13)) return "nested_transaction_refused";
     if (!strncmp(op.c_str(), "read_batch:", 11)) return "transaction_item_read_batch_refused_send_reads_as_items";   // build 43
+    if (!strncmp(op.c_str(), "step_project_history:", 21)) return "transaction_item_project_history_step_refused_send_it_alone";
     if (!strncmp(op.c_str(), "dispatch_command", 16)) return "transaction_item_dispatch_command_refused_send_it_alone";
     if (!strncmp(op.c_str(), "ui_", 3)) return "transaction_item_ui_op_refused_send_it_alone";
     return nullptr;
@@ -329,7 +374,7 @@ struct Options {
     bool single = true;
     bool rollback = true;   // Deploy 36: on_error=rollback (default) | keep
     bool seenOnError = false;
-    unsigned long long budgetMs = 60000;   // Deploy 37 (M10): time budget; budget_ms=0 = none
+    unsigned long long budgetMs = 0;       // Deploy 37 (M10): time budget; budget_ms=0 = none
     std::wstring label;     // empty = default
     std::string labelUtf8;
 };
@@ -380,7 +425,6 @@ static const char* parseOptions(const char* p, Options& o) {
         } else return "transaction_unknown_or_repeated_trailing_field";
         p = stop;
     }
-    if (!o.single && !seenBudget) o.budgetMs = 0;   // N12: per_item keeps its pre-37 behaviour (no budget unless asked)
     if (o.continueOnError) {   // running past a failure only makes sense when what ran is kept
         if (o.seenOnError && o.rollback) return "continue_on_error_requires_on_error_keep";
         o.rollback = false;
@@ -470,7 +514,7 @@ static void runTransaction(FILE* f, unsigned long long id, const std::vector<std
 // Their label is the family's own (the family's receipt undo checks it, so it is not rewritten); instead the row holds a
 // reference on the entry (host retain): a referenced entry cannot be freed, so its address can never belong to another
 // entry -- the identity guarantee the [mcp#] token gives the other rows. The reference is released when the row goes.
-struct OwnEntry { void* entry; std::wstring label; bool onUndoSide = true; bool pinned = false; };
+struct OwnEntry { void* entry; std::wstring label; bool onUndoSide = true; bool pinned = false; unsigned long long request = 0; };
 static const size_t kOwnEntryRows = 65536;   // build 45: was 1024 rows (a transaction with more entries lost the oldest rows and could not fold them); memory only
 static std::vector<OwnEntry>& ownEntries() { static std::vector<OwnEntry> v; return v; }
 static std::string labelToken() {
@@ -551,17 +595,17 @@ static void pruneOwnEntries(const bridge_undo_fold::Host& host, void* history) {
         if (!v[i].onUndoSide && !redoExists) { releaseOwnRow(v[i]); v.erase(v.begin() + long(i)); }
     }
 }
-static void noteOwnEntry(void* e, const wchar_t* label) {
+static void noteOwnEntry(void* e, const wchar_t* label, unsigned long long request) {
     auto& v = ownEntries();
     for (size_t i = v.size(); i-- > 0;) if (v[i].entry == e) { releaseOwnRow(v[i]); v.erase(v.begin() + long(i)); }
-    v.push_back({e, label});
+    v.push_back({e, label, true, false, request});
     if (v.size() > kOwnEntryRows) { releaseOwnRow(v.front()); v.erase(v.begin()); }
 }
-static void noteOwnEntryPinned(void* e) {   // build 45: the caller already holds the reference this row now owns
+static void noteOwnEntryPinned(void* e, unsigned long long request) {   // build 45: the caller already holds the reference this row now owns
     auto& v = ownEntries();
     for (size_t i = v.size(); i-- > 0;) if (v[i].entry == e) { releaseOwnRow(v[i]); v.erase(v.begin() + long(i)); }
     OwnEntry row{e, L""};
-    row.pinned = true;
+    row.pinned = true; row.request = request;
     v.push_back(row);
     if (v.size() > kOwnEntryRows) { releaseOwnRow(v.front()); v.erase(v.begin()); }
 }
@@ -845,7 +889,7 @@ static void runTransaction(FILE* f, unsigned long long id, const std::vector<std
                     for (size_t j = 0; j < meta.size(); ++j) {
                         const ItemMeta& em = meta[j];
                         const bool outsideOk = !em.joined && !em.ownEntries && !em.joinFault && !em.failedChildren && j < replies.size() &&
-                                               replyOk(replies[j]) && replies[j].find("\"read_only\":true") == std::string::npos;
+                                               replyOk(replies[j]) && !replyHas(replies[j], "read_only");
                         if (!outsideOk) continue;
                         for (const auto& n : em.createdKinds) {
                             bool held = false; for (auto& s : bridge_edit::stashed()) held = held || (s.item == j && s.kind == n);
@@ -949,7 +993,7 @@ static void runTransaction(FILE* f, unsigned long long id, const std::vector<std
             // build 43 (f): a read-only op is a transaction item like any other (pre-read / read-back in the same exchange);
             // its reply is marked read_only so it never counts as an outside-History write (R9/R18/M2 lists)
             if (readOnlyOp(op.c_str()) && !m.joined && !m.ownEntries && !m.foreign && m.createdKinds.empty() && reply.size() > 1 &&
-                reply[0] == '{' && reply.find("\"read_only\":true") == std::string::npos) reply.insert(1, "\"read_only\":true,");
+                reply[0] == '{' && !replyHas(reply, "read_only")) reply.insert(1, "\"read_only\":true,");
             replyBytes += reply.size();
             if (replyBytes > (8u << 20)) { m.replyTruncated = true; reply = std::string("{\"ok\":") + (replyOk(reply) ? "true" : "false") + ",\"reply_truncated\":true}"; }
             replies.push_back(std::move(reply));
@@ -964,8 +1008,8 @@ static void runTransaction(FILE* f, unsigned long long id, const std::vector<std
                 const std::string& rr = replies.back();
                 const bool clean = !fm.joined && !fm.ownEntries && !fm.failedChildren && !fm.joinFault && !fm.blocked && !fm.orderHazard &&
                                    fm.createdKinds.empty() && havePre && !fm.replyTruncated && !drift && !bridge_edit::fault().any &&
-                                   rr.find("\"submitted\":true") == std::string::npos && rr.find("\"executed\":\"unknown\"") == std::string::npos &&
-                                   rr.find("\"write_attempted\":true") == std::string::npos;   // R19 (build 43): an attempted write is dirty
+                                   !replyHas(rr, "submitted") && !replyHas(rr, "executed", "\"unknown\"") &&
+                                   !replyHas(rr, "write_attempted");   // R19 (build 43): an attempted write is dirty
                 if (!clean) {
                     bridge_edit::txr().filter = false;
                     // build 43 (R20 with R19): earlier receipts block again -> the held ones go back into their slots
@@ -1079,8 +1123,8 @@ static void runTransaction(FILE* f, unsigned long long id, const std::vector<std
                         // R18 (build 43): during a take nothing is rolled back -- say so when an earlier item stays applied
                         if (takeUnbracketed)
                             for (size_t k = 0; k < meta.size() && k < replies.size(); ++k)
-                                if ((replyOk(replies[k]) && replies[k].find("\"read_only\":true") == std::string::npos) ||
-                                    replies[k].find("\"take_effect_unknown\":true") != std::string::npos) {   // R26 (build 44)
+                                if ((replyOk(replies[k]) && !replyHas(replies[k], "read_only")) ||
+                                    replyHas(replies[k], "take_effect_unknown")) {   // R26 (build 44)
                                     state = "partially_applied_unbracketed_while_recording"; break;
                                 }
                     }
@@ -1111,7 +1155,21 @@ static void runTransaction(FILE* f, unsigned long long id, const std::vector<std
             } else if (!bridge_edit::fault().any && opt.single && !wantRollback && state && !strcmp(state, "committed")) {
                 LARGE_INTEGER g0{}, g1{};
                 QueryPerformanceCounter(&g0);
+                // Keep-on-error can have a later rejected item that disabled the ordinary
+                // filter. Only successful history items of this exact batch may be covered.
+                // Receipt references stay live until retireTransactionReceipts after commit.
+                auto& candidates = bridge_edit::txr().foldCovered;
+                for (size_t k = 0; k < meta.size() && k < replies.size(); ++k) {
+                    const auto& m = meta[k];
+                    if (!(m.joined || m.ownEntries) || m.failedChildren || m.joinFault || m.replyTruncated ||
+                            !replyOk(replies[k]) || !bridge_edit::undoAfterRetainHook()) continue;
+                    for (const auto& r : m.createdReceipts) {
+                        const char* how = bridge_edit::undoAfterRetainHook()(r.first.c_str());
+                        if (how && !strcmp(how, "cubase_edit_undo") && r.second) candidates.push_back(r);
+                    }
+                }
                 fold = bridge_undo_fold::finish(host, session, true, label);
+                candidates.clear();
                 QueryPerformanceCounter(&g1);
                 foldUs = span(g0, g1);
                 one = fold.counted && (fold.entries <= 1 ? (fold.entries == 0 || host.labelled(host.top(session.history), label)) : fold.verified);
@@ -1141,7 +1199,7 @@ static void runTransaction(FILE* f, unsigned long long id, const std::vector<std
         auto outsideItem = [&](size_t k) {
             const ItemMeta& m = meta[k];
             return !m.joined && !m.ownEntries && !m.joinFault && !m.failedChildren && k < replies.size() && replyOk(replies[k]) &&
-                   replies[k].find("\"read_only\":true") == std::string::npos;
+                   !replyHas(replies[k], "read_only");
         };
         // R9 follow-through (build 43): the item's OWN receipt undo is the wire it printed as "undo_operation" (insert
         // bypass / power / move, strip slot bypass / power, plug-in loads ...). Its stashed receipt (R20) goes back into
@@ -1231,7 +1289,7 @@ static void runTransaction(FILE* f, unsigned long long id, const std::vector<std
         // AppliedUnowned, "not_individually_rollbackable") and that neither joined the transaction's entry nor pushed an
         // own entry has no route a rollback can take: never counted as rolled back.
         for (size_t k = 0; k < meta.size() && k < replies.size(); ++k)
-            if (replies[k].find("\"not_individually_rollbackable\":true") != std::string::npos && !meta[k].joined && !meta[k].ownEntries)
+            if (replyHas(replies[k], "not_individually_rollbackable") && !meta[k].joined && !meta[k].ownEntries)
                 notRollbackable.push_back(std::to_string(k + 1));
         if (rolledBack && !notRollbackable.empty()) { state = "rolled_back_partial_not_individually_rollbackable"; rolledBack = false; projectHistoryRolledBack = true; }
         for (size_t k = 0; k < meta.size(); ++k) {
@@ -1278,7 +1336,7 @@ static void runTransaction(FILE* f, unsigned long long id, const std::vector<std
     void* ourEntry = nullptr;                                                  // d40 live (build 42): fold_history_entries input
     if (!hostFault && !bridge_edit::fault().any && one && session.history && state && !strcmp(state, "committed")) {
         void* top = host.top(session.history);
-        if (top && top != session.preTop && host.labelled(top, label)) { pruneOwnEntriesAmortized(host, session.history); ourEntry = top; noteOwnEntry(top, label); }
+        if (top && top != session.preTop && host.labelled(top, label)) { pruneOwnEntriesAmortized(host, session.history); ourEntry = top; noteOwnEntry(top, label, id); }
     }
     const bool mergedMode = opt.single && (!everShared || sealed || ownTotal);
     const char* mode = !opt.single ? "per_item" : !everShared ? "merged" : (sealed || ownTotal) ? "shared_sealed_and_folded" : "shared";
@@ -1290,7 +1348,7 @@ static void runTransaction(FILE* f, unsigned long long id, const std::vector<std
     // a rollback does not reach them.
     std::vector<std::string> outside;
     for (size_t k = 0; k < meta.size() && k < replies.size(); ++k)
-        if (replyOk(replies[k]) && !meta[k].joined && !meta[k].ownEntries && replies[k].find("\"read_only\":true") == std::string::npos)
+        if (replyOk(replies[k]) && !meta[k].joined && !meta[k].ownEntries && !replyHas(replies[k], "read_only"))
             outside.push_back(std::to_string(k + 1));
 
     fprintf(f, "\"ok\":%s,\"%s\":true,\"count\":%zu,\"run\":%zu,\"ok_count\":%zu,\"failed_at\":",
@@ -1331,12 +1389,12 @@ static void runTransaction(FILE* f, unsigned long long id, const std::vector<std
         fputs(",\"undo_bracket\":\"unavailable_while_recording\"", f);   // d40 live (build 42)
         std::vector<std::string> applied;                                   // R18 (build 43): what stays applied
         for (size_t k = 0; k < meta.size() && k < replies.size(); ++k)
-            if (replyOk(replies[k]) && replies[k].find("\"read_only\":true") == std::string::npos) applied.push_back(std::to_string(k + 1));
+            if (replyOk(replies[k]) && !replyHas(replies[k], "read_only")) applied.push_back(std::to_string(k + 1));
         fputs(",\"items_left_applied_while_recording\":", f);
         jsonList(f, applied);
         std::vector<std::string> unknownEffect;                             // R26 (build 44): ok:false, effect unknown
         for (size_t k = 0; k < meta.size() && k < replies.size(); ++k)
-            if (replies[k].find("\"take_effect_unknown\":true") != std::string::npos) unknownEffect.push_back(std::to_string(k + 1));
+            if (replyHas(replies[k], "take_effect_unknown")) unknownEffect.push_back(std::to_string(k + 1));
         fputs(",\"items_effect_unknown_while_recording\":", f);
         jsonList(f, unknownEffect);
     }
@@ -1543,13 +1601,41 @@ static void restoreParkedReceipt(FILE* f, unsigned long long, const char* arg) {
 // fold_history_entries can include it. Called by the writeSnapshot wrapper around every standalone, non-read op.
 // Only exactly one new entry directly above the previous top is registered; anything else is left alone (reported).
 static bool standaloneFoldCandidate(const char* op) {
-    return op && strncmp(op, "transaction:", 12) && strncmp(op, "apply_to_set:", 13) && strncmp(op, "fold_history_entries:", 21) &&
+    return op && strncmp(op, "dispatch_command:", 17) && strncmp(op, "undo_", 5) && strncmp(op, "redo_", 5) &&
+           strncmp(op, "step_mixconsole_history:", 24) && strncmp(op, "step_project_history:", 21) && strncmp(op, "transaction:", 12) && strncmp(op, "apply_to_set:", 13) && strncmp(op, "fold_history_entries:", 21) &&
            strncmp(op, "read_batch:", 11) && !bridge_edit::txr().on;
 }
 // L2 (build 46a): an op that pumps the UI between the two reads could let a USER edit become the new top. The
 // registration therefore also requires that no user keyboard/mouse input reached Windows during the op
 // (GetLastInputInfo tick unchanged): a hand edit needs input, so an entry pushed while input arrived is not pinned.
-struct StandaloneTop { bool have = false; void* history = nullptr; void* top = nullptr; bool inputKnown = false; DWORD lastInput = 0; };
+struct StandaloneTop { bool have = false; void* history = nullptr; void* top = nullptr; bool inputKnown = false; DWORD lastInput = 0;
+    void* project = nullptr; void* submitted = nullptr; unsigned long long request = 0; wchar_t witnessedLabel[256]{}; };
+struct WatchSubmit {
+    bridge_edit::SubmitObserver prior;
+    WatchSubmit(StandaloneTop& t, unsigned long long id) : prior(bridge_edit::submitObserver()) {
+        t.request = id;
+        bridge_edit::submitObserver() = {&t, t.have ? capture : nullptr};
+    }
+    ~WatchSubmit() { bridge_edit::submitObserver() = prior; }
+    static void capture(void* data, void* project, const wchar_t* label) {
+        auto& t = *static_cast<StandaloneTop*>(data);
+        t.submitted = nullptr;
+        if (!t.have || !label || !t.request || project != t.project) return;
+        // An ownership label from a different request must not vouch for this one.
+        wchar_t id[32]{};
+        swprintf_s(id, L" %llu", t.request);
+        const wchar_t* pos = wcsstr(label, id);
+        if (!pos || (pos[wcslen(id)] && pos[wcslen(id)] != L' ')) return;
+        const auto& h = undoHost();
+        bridge_undo_fold::Session s; s.history = t.history; s.project = t.project;
+        if (!h.sameHistory(s) || bridge_edit::fault().any) return;
+        void* entry = h.top(t.history);
+        if (entry && entry != t.top && !bridge_edit::fault().any && wcslen(label) < 256 && h.labelled(entry, label)) {
+            wcscpy_s(t.witnessedLabel, label);
+            t.submitted = entry;
+        }
+    }
+};
 static bool standaloneLastInput(DWORD& tick) { LASTINPUTINFO li{}; li.cbSize = sizeof li; if (!GetLastInputInfo(&li)) return false; tick = li.dwTime; return true; }
 static StandaloneTop standaloneTopBefore() {
     StandaloneTop t;
@@ -1560,7 +1646,7 @@ static StandaloneTop standaloneTopBefore() {
     if (s.history && s.bracketable && !bridge_edit::fault().any) {
         void* node = host.currentNode(s.history);
         void* e = node ? host.nodeEntry(node) : nullptr;
-        if (e != reinterpret_cast<void*>(1) && !bridge_edit::fault().any) { t.have = true; t.history = s.history; t.top = e; t.inputKnown = standaloneLastInput(t.lastInput); }
+        if (e != reinterpret_cast<void*>(1) && !bridge_edit::fault().any) { t.have = true; t.history = s.history; t.project = s.project; t.top = e; t.inputKnown = standaloneLastInput(t.lastInput); }
     }
     if (!bridge_edit::fault().any) host.close(s);
     return t;
@@ -1573,7 +1659,7 @@ static void appendReplyMembers(FILE* f, const char* members) {
     fputc('}', f);
 }
 // Build 57: emit "zero_effect":true on provably zero-host-effect pre-submit refusals (Class A whitelist + no_change_requested with submitted:false).
-static void appendProvenZeroEffect(FILE* f) {
+static void appendProvenZeroEffect(FILE* f, bool reportTake = false) {
     if (!f || fflush(f)) return;
     const long end = ftell(f);
     if (end <= 2 || end > 1048576 || fseek(f, 0, SEEK_SET)) { fseek(f, 0, SEEK_END); return; }
@@ -1582,15 +1668,19 @@ static void appendProvenZeroEffect(FILE* f) {
     fseek(f, 0, SEEK_END);
     if (got != (size_t)end) return;
     bool okFalse = false, hasSubmitted = false, submittedFalse = false, hasZeroEffect = false;
+    bool hasRecording = false;
     std::string err;
     for (const auto& kv : replyTopLevel(reply)) {
         if (kv.first == "ok" && kv.second == "false") okFalse = true;
         else if (kv.first == "submitted") { hasSubmitted = true; if (kv.second == "false") submittedFalse = true; }
         else if (kv.first == "zero_effect") hasZeroEffect = true;
+        else if (kv.first == "recording") hasRecording = true;
         else if (kv.first == "error" && kv.second.size() >= 2 && kv.second.front() == '"' && kv.second.back() == '"') {
             err = kv.second.substr(1, kv.second.size() - 2);
         }
     }
+    // A-36: retain the post-command state, including false after a successful Stop.
+    if (reportTake && !hasRecording) appendReplyMembers(f, ",\"recording\":true");
     if (!okFalse || (hasSubmitted && !submittedFalse) || hasZeroEffect || err.empty()) return;
     static const char* const kProvenZero[] = {
         "SetFx_slot_transport_or_foreground_changed_before_submit",
@@ -1679,13 +1769,13 @@ static void retainNewReceipts(FILE* f, const bridge_edit::PendingList& before, b
     if (retained.empty() && kept.empty()) m += ",\"retain_note\":\"the op created no receipt\"";
     appendReplyMembers(f, m.c_str());
 }
-static void standaloneRegister(FILE* f, const StandaloneTop& before) {
+static void standaloneRegister(FILE* f, const StandaloneTop& before, unsigned long long id) {
     if (!before.have || bridge_edit::fault().any || bridge_edit::txr().on) return;
     const auto& host = undoHost();
     bridge_undo_fold::Session s;
     host.open(s);
     struct Close { const bridge_undo_fold::Host& h; bridge_undo_fold::Session& s; ~Close() { if (!bridge_edit::fault().any) h.close(s); } } closer{host, s};
-    if (!s.history || s.history != before.history || !s.bracketable) return;
+    if (!s.history || s.history != before.history || s.project != before.project || !s.bracketable) return;
     void* node = host.currentNode(s.history);
     void* e = node ? host.nodeEntry(node) : nullptr;
     if (!e || e == reinterpret_cast<void*>(1) || e == before.top || bridge_edit::fault().any) return;
@@ -1695,15 +1785,27 @@ static void standaloneRegister(FILE* f, const StandaloneTop& before) {
         appendReplyMembers(f, ",\"fold_entry\":null,\"fold_entry_note\":\"more than one History entry or an unreadable stack: not registered for fold\"");
         return;
     }
-    // R89 (build 52): with deferred pruning an UNPINNED row may be stale (its entry freed, the address reused by this new
-    // entry). A pinned row holds a reference, so its address cannot be reused. On an unpinned hit prune at once (full walk
-    // of the live stack) and look again: only a row that survives is a live bridge row.
+    // Keep user entries and old owner IDs distinct even when the allocator
+    // reuses a just-discarded Redo address. Pruning by address alone keeps
+    // the old, unpinned owner because the new entry is already on the stack.
+    const bool witnessed = before.submitted == e && before.request == id && host.labelled(e, before.witnessedLabel);
+    if (bridge_edit::fault().any) return;
+    bool rebound = false;
     if (const OwnEntry* row = findOwnEntry(e)) {
-        if (row->pinned) return;
-        pruneOwnEntries(host, s.history);
-        if (bridge_edit::fault().any || findOwnEntry(e)) return;               // already a bridge row (its own label token)
+        rebound = bridge_undo_fold::canRegisterReusedAddress(
+            row->pinned, row->request, row->label, witnessed, id, before.witnessedLabel);
+        if (!rebound) {
+            appendReplyMembers(f, ",\"fold_entry\":null,\"fold_entry_note\":\"existing history owner or unverified address reuse\"");
+            return;
+        }
+        // noteOwnEntryPinned replaces the previous row only after all the
+        // ordinary ownership, foldability and retain checks succeed.
     }
-    {   // L2 (build 46a)
+    if (!witnessed && before.submitted) {
+        appendReplyMembers(f, ",\"fold_entry\":null,\"fold_entry_note\":\"the observed submitted entry changed before registration\"");
+        return;
+    }
+    if (!witnessed) {
         DWORD now = 0;
         if (!before.inputKnown || !standaloneLastInput(now) || now != before.lastInput) {
             appendReplyMembers(f, ",\"fold_entry\":null,\"fold_entry_note\":\"user input reached Windows while the op ran (or could not be read): the new History entry may be a hand edit, not registered for fold\",\"fold_input_check_note\":\"only keyboard and mouse input is seen (GetLastInputInfo); an entry made from a MIDI controller, remote device or MIDI learn is not detected\"");
@@ -1716,12 +1818,14 @@ static void standaloneRegister(FILE* f, const StandaloneTop& before) {
     }
     if (!host.retain(e) || bridge_edit::fault().any) return;
     pruneOwnEntriesAmortized(host, s.history);
-    noteOwnEntryPinned(e);
+    noteOwnEntryPinned(e, id);
+    if (rebound) appendReplyMembers(f, ",\"fold_reused_history_address\":true");
     char members[400];
-    snprintf(members, sizeof members, ",\"fold_entry\":\"%llx\",\"fold_entry_registered\":true,\"fold_input_check_note\":\"no keyboard or mouse input was seen while the op ran; MIDI controller, remote device or MIDI-learn input is not visible to this check\"", (unsigned long long)(uintptr_t)e);
+    if (witnessed) snprintf(members, sizeof members, ",\"fold_entry\":\"%llx\",\"fold_entry_registered\":true,\"fold_submit_witness\":true", (unsigned long long)(uintptr_t)e);
+    else snprintf(members, sizeof members, ",\"fold_entry\":\"%llx\",\"fold_entry_registered\":true,\"fold_input_check_note\":\"no keyboard or mouse input was seen while the op ran; MIDI controller, remote device or MIDI-learn input is not visible to this check\"", (unsigned long long)(uintptr_t)e);
     appendReplyMembers(f, members);
 }
-static void foldHistoryEntries(FILE* f, unsigned long long, const char* arg) {
+static void foldHistoryEntries(FILE* f, unsigned long long id, const char* arg) {
     auto refuse = [&](const char* e) { fputs("\"folded\":false,\"history_command_called\":false,", f); if (!bridge_edit::fault().any) emitFoldBlockingReceipts(f, false); controlError(f, e); };
     if (bridge_edit::txr().on) { refuse("fold_history_entries_refused_inside_transaction_send_it_alone"); return; }
     if (tainted()) { taintReply(f); return; }
@@ -1809,7 +1913,7 @@ static void foldHistoryEntries(FILE* f, unsigned long long, const char* arg) {
     if (!faulted && o.folded) {
         auto& v = ownEntries();
         for (size_t i = v.size(); i-- > 0;) for (size_t k = 0; k + 1 < top.size(); ++k) if (v[i].entry == top[k]) { releaseOwnRow(v[i]); v.erase(v.begin() + long(i)); break; }
-        if (o.verified) noteOwnEntry(keep, label);
+        if (o.verified) noteOwnEntry(keep, label, id);
     }
     const bool counted = !faulted && count(after);
     fprintf(f, "\"ok\":%s,\"folded\":%s,\"history_command_called\":%s,\"verified\":%s,\"entries_listed\":%zu,\"entries_before\":%zu,\"entries_after\":",

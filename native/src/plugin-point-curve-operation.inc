@@ -107,6 +107,7 @@ static void run(FILE* out, void* channels, uint64_t request, const char* command
         refused("plugin_automation_curve_native_profile_and_dispatch_required");
         return;
     }
+    apxRetireVerified(wire.scope.edit.expectedRoot, out);
     auto binding = std::make_shared<PluginPointBinding>();
     if (!binding->resolve(channels, wire.scope.selector, wire.scope.edit.expectedRoot, 0)) {
         refused(binding->error);
@@ -124,6 +125,10 @@ static void run(FILE* out, void* channels, uint64_t request, const char* command
             nullptr : "plugin_automation_curve_single_explicit_point_required";
     });
     const auto& after = result.no_op ? writer.beforeOutput() : writer.afterOutput();
+    // Allow clients to reuse the independently read frame only when it retained
+    // the exact descriptor. An owner rebinding requires another fresh preview.
+    if (!result.error && result.effect && result.readback && binding->captureSameDescriptor)
+        fprintf(out, "\"frame_after\":\"%llx\",", (unsigned long long)ppxStateToken(after, *binding));
     const auto point = wire.scope.edit.edits[0].id;
     const int index = apxRowIndex(after, point);
     const int kind = index >= 0 && result.readback && after.complete ? observedKind(after.rows[index], base) : -1;

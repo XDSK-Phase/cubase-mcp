@@ -101,6 +101,30 @@ _ITEMS_SCHEMA = """CREATE TABLE IF NOT EXISTS transaction_items (
 )"""
 
 
+# A companion table preserves the positional INSERT used by clients with older journals.
+_SIZES_SCHEMA = """CREATE TABLE IF NOT EXISTS transaction_sizes (
+    request_id TEXT PRIMARY KEY, expected_count INTEGER NOT NULL
+)"""
+
+
+_HISTORY_SCHEMA = """CREATE TABLE IF NOT EXISTS history_entries (
+    request_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, entry TEXT NOT NULL, label TEXT,
+    retain_id TEXT UNIQUE, fold_id TEXT, fold_size INTEGER NOT NULL
+)"""
+
+
+@dataclass(frozen=True)
+class HistoryEntry:
+    """Only tokens returned by Cubase. project_id includes the host PID, UI thread and project root."""
+    request_id: str
+    project_id: str
+    entry: str
+    label: str | None = None
+    retain_id: str | None = None
+    fold_id: str | None = None
+    fold_size: int = 1
+
+
 @dataclass(frozen=True)
 class JournalEntry:
     request: OriginalRequest
@@ -111,6 +135,7 @@ class JournalEntry:
     # id (its archive is the transaction reply); item_index (1-based) names its item, retain_index its retain item.
     item_index: int | None = None
     retain_index: int | None = None
+    expected_count: int | None = None
 
 
 def _decimal(value: int | str) -> str:
@@ -149,14 +174,54 @@ class RequestJournal:
             directory = app_data / "Cubase MCP" / "requests"
         self.path = (Path(directory) / "requests.sqlite3").absolute()
 
+    def record_history(self, rows: list[HistoryEntry]) -> None:
+        """All aliases of a folded step must change together. Never rebind a request to a different project."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(_HISTORY_SCHEMA)
+            db.execute("CREATE INDEX IF NOT EXISTS by_history_top ON history_entries(project_id,entry)")
+            for row in rows:
+                cursor = db.execute("""INSERT INTO history_entries VALUES(?,?,?,?,?,?,?)
+                    ON CONFLICT(request_id) DO UPDATE SET entry=excluded.entry, label=excluded.label,
+                        retain_id=excluded.retain_id, fold_id=excluded.fold_id, fold_size=excluded.fold_size
+                    WHERE history_entries.project_id=excluded.project_id""",
+                    (_decimal(row.request_id), row.project_id, row.entry, row.label, row.retain_id,
+                     row.fold_id, row.fold_size))
+                if cursor.rowcount != 1:
+                    raise ValueError("History request belongs to another project.")
+
+    def history_for(self, request_id: str) -> HistoryEntry | None:
+        exact = _decimal(request_id)
+        return self._history_row("request_id=? OR retain_id=?", (exact, exact))
+
+    def history_fold(self, request_id: str) -> HistoryEntry | None:
+        return self._history_row("fold_id=?", (_decimal(request_id),))
+
+    def history_top(self, project_id: str, entry: str) -> HistoryEntry | None:
+        return self._history_row("project_id=? AND entry=?", (project_id, entry))
+
+    def _history_row(self, where: str, args: tuple) -> HistoryEntry | None:
+        if not self.path.is_file():
+            return None
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='history_entries'").fetchone():
+                return None
+            row = db.execute(f"SELECT * FROM history_entries WHERE {where} ORDER BY rowid DESC LIMIT 1", args).fetchone()
+        return HistoryEntry(*row) if row else None
+
     def prepare(self, request: OriginalRequest, *, archive_path: Path, expected: dict | None = None,
-                item_index: int | None = None, retain_index: int | None = None) -> None:
+                item_index: int | None = None, retain_index: int | None = None,
+                expected_count: int | None = None) -> None:
         """Commit original identity before publication; an interrupted intent is uncertain.
         item_index: the write is item N of the transaction whose request id this is (keyed by the transaction)."""
         request_id = _decimal(request.request_id)
         for index in (item_index, retain_index):
             if index is not None and (type(index) is not int or not 1 <= index <= 256):
                 raise ValueError("Invalid transaction item index.")
+        if expected_count is not None and (item_index is None or type(expected_count) is not int
+                                           or expected_count < max(item_index, retain_index or 0)):
+            raise ValueError("Transaction size does not cover the recorded write.")
         if retain_index is not None and item_index is None:
             raise ValueError("A retain item needs its write item.")
         if (any(type(value) is not int or value <= 0 for value in (request.pid, request.thread))
@@ -175,6 +240,9 @@ class RequestJournal:
                 if item_index is not None:
                     db.execute(_ITEMS_SCHEMA)
                     db.execute("INSERT INTO transaction_items VALUES (?, ?, ?)", (request_id, item_index, retain_index))
+                    if expected_count is not None:
+                        db.execute(_SIZES_SCHEMA)
+                        db.execute("INSERT INTO transaction_sizes VALUES (?, ?)", (request_id, expected_count))
             except sqlite3.IntegrityError:
                 raise ValueError("This native request ID already has a journal record.") from None
 
@@ -187,18 +255,23 @@ class RequestJournal:
             if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='requests'").fetchone():
                 return None
             row = db.execute("SELECT * FROM requests WHERE request_id=?", (exact,)).fetchone()
-            item = None
+            item = size = None
             if row is not None and db.execute(
                     "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='transaction_items'").fetchone():
                 item = db.execute("SELECT item_index, retain_index FROM transaction_items WHERE request_id=?",
                                   (exact,)).fetchone()
+                if item and db.execute(
+                        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='transaction_sizes'").fetchone():
+                    size = db.execute("SELECT expected_count FROM transaction_sizes WHERE request_id=?",
+                                      (exact,)).fetchone()
         if row is None:
             return None
         request = OriginalRequest(int(exact), row["pid"], row["thread"], row["operation"], row["project_root"],
                                   row["part_id"], row["publication"])
         return JournalEntry(request, _archive(request, Path(row["archive_path"])),
                             json.loads(row["expected"]) if row["expected"] is not None else None, row["outcome"],
-                            item["item_index"] if item else None, item["retain_index"] if item else None)
+                            item["item_index"] if item else None, item["retain_index"] if item else None,
+                            size[0] if size else None)
 
     def retain_for(self, mutation_request_id: int | str) -> str | None:
         """Deploy 33 (blind d2-b31): the finalizing (retain) request of a MIDI write, found by the write's own request

@@ -39,7 +39,7 @@ static void runCcEnvelopeTransaction(FILE*f,unsigned long long id,const CcEnvelo
  const char*stageError=nullptr;bool staged=stageCcNativeCurve(events[0],find.partContext,edit,host,request.kind,request.xyw,&stageError);
  precommit=ccEnvelopePartSnapshot(project,partId,host,ccEnvelopeQueued,&error)&&ccEnvelopeStrictEqual(ccEnvelopeBefore,ccEnvelopeQueued)&&same()&&!bridge_edit::groupedBlocks(bridge_edit::historyBusy(slot<Flag>(history,14)(history)))&&bridge_edit::top<Entry>(history)==previous;
  if(!staged||!precommit){fail(stageError?stageError:"batch_precommit_fields_or_history_changed");return;}
- wchar_t label[256]={};swprintf_s(label,256,L"Codex CC curve %lu %llu %llu",GetCurrentProcessId(),id,++ccEnvelopeSerial);bridge_edit::submit(edit,project,label);submitted=true;
+ wchar_t label[256]={};swprintf_s(label,256,L"CC curve: %zu events [MCP %llu %llu]",(size_t)request.count,id,++ccEnvelopeSerial);bridge_edit::submit(edit,project,label);submitted=true;
  void*top=bridge_edit::top<Entry>(history);bool ownership=same()&&top&&top!=previous&&supportedHistoryEntry(top)&&ownedHistoryLabel(top,label)&&!bridge_edit::historyBusy(slot<Flag>(history,14)(history));
  bool read=ccEnvelopePartSnapshot(project,partId,host,ccEnvelopeAfter,&error);bool effect=read&&ccEnvelopeEffect(ccEnvelopeBefore,ccEnvelopeAfter,request);const bool takeOk=takeRec&&!ownership&&effect,takeNone=takeRec&&!ownership&&!effect&&read&&ccEnvelopeStrictEqual(ccEnvelopeBefore,ccEnvelopeAfter);
  if(ownership){storeMidiEventValueReceipt(ccEnvelopeReceipt,project,history,top,previous,partId,0,label,ccEnvelopeBefore.read,ccEnvelopeAfter.read);ccEnvelopeReceiptBefore=ccEnvelopeBefore;ccEnvelopeReceiptAfter=ccEnvelopeAfter;}
@@ -48,10 +48,16 @@ static void runCcEnvelopeTransaction(FILE*f,unsigned long long id,const CcEnvelo
 static void editCcEnvelope(FILE*f,unsigned long long id,const char*argument){if(ccEnvelopeReceipt.valid){controlError(f,"pending_cc_curve_requires_owned_undo");return;}clearCcEnvelopeReceipt();CcEnvelopeRequest request;if(!parseCcEnvelopeRequest(argument,request)){controlError(f,request.error);return;}runCcEnvelopeTransaction(f,id,request);}
 static void undoCcEnvelope(FILE*f){
  using Entry=void*(*)(void*);using Flag=bool(*)(void*);auto&r=ccEnvelopeReceipt;if(!r.valid){controlError(f,"no_owned_batch_receipt");return;}auto project=currentProjectOwned();auto host=(const unsigned char*)GetModuleHandleW(nullptr);const char*error=nullptr;void*history=project?checkedProjectHistory(project,&error):nullptr;void*top=history?bridge_edit::top<Entry>(history):nullptr;
- if(!midiEventValueReceiptMatchesCurrent(r,project,history,top,history?bridge_edit::historyBusy(slot<Flag>(history,14)(history)):true,midiValueCurrentHistoryLabel)){clearCcEnvelopeReceipt();if(project)project->release();controlError(f,"owned_batch_history_is_not_current_top");return;}
+ if(!project||!history){
+  if(project)project->release();
+  controlError(f,"cc_history_unavailable_receipt_preserved");return;
+ }
+ const bool grouped=bridge_edit::historyBusy(slot<Flag>(history,14)(history));
+ if((uintptr_t)project==r.projectToken&&(uintptr_t)history==r.historyToken&&grouped){
+  project->release();controlError(f,"cc_history_busy_receipt_preserved_retry_later");return;
+ }
+ if(!midiEventValueReceiptMatchesCurrent(r,project,history,top,grouped,midiValueCurrentHistoryLabel)){clearCcEnvelopeReceipt();if(project)project->release();controlError(f,"owned_batch_history_is_not_current_top");return;}
  if(!ccEnvelopePartSnapshot(project,r.partId,host,ccEnvelopeQueued,&error)){project->release();controlError(f,"owned_curve_undo_readback_temporarily_unavailable");return;}if(ccEnvelopeReceiptAfter.complete&&!ccEnvelopeStrictEqual(ccEnvelopeReceiptAfter,ccEnvelopeQueued)){clearCcEnvelopeReceipt();project->release();controlError(f,"part_changed_since_owned_curve_receipt");return;}
  bool invoked=bridge_edit::step<Flag>(history,5);bool read=ccEnvelopePartSnapshot(project,r.partId,host,ccEnvelopeQueued,&error);auto freshProject=currentProjectOwned();const char*freshError=nullptr;bool current=freshProject&&freshProject==project&&checkedProjectHistory(freshProject,&freshError)==history;if(freshProject)freshProject->release();bool restored=invoked&&current&&read&&ccEnvelopeStrictEqual(ccEnvelopeReceiptBefore,ccEnvelopeQueued)&&(uintptr_t)bridge_edit::top<Entry>(history)==r.previousToken;
  fprintf(f,"\"ok\":%s,\"undo_called\":true,\"undo_result\":%s,\"native_undo_verified\":%s,\"restored_before_snapshot\":%s}",restored?"true":"false",invoked?"true":"false",restored?"true":"false",restored?"true":"false");project->release();if(restored)clearCcEnvelopeReceipt();
 }
-
-

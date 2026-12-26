@@ -1,18 +1,20 @@
 # Release Notes & Upgrade Guide (v1.3.x)
 
+These instructions describe earlier releases. See [v2.0.0](UPGRADE-2.0.md) for the current package and native build.
+
 ---
 
 ## Native Bridge Build IDs
 
 | Version | Native Bridge `build_id` | Target Cubase Build |
 | --- | --- | --- |
-| `v1.3.1` *(current)* | `580fc50bdfcf5aca` | Cubase Pro `15.0.30.287` (Win x64) |
+| `v1.3.1` | `580fc50bdfcf5aca` | Cubase Pro `15.0.30.287` (Win x64) |
 | `v1.3.0` | `186d9d44222d88f8` | Cubase Pro `15.0.30.287` (Win x64) |
 | `v1.2.0` | `689a4d1f3a9c95d3` | Cubase Pro `15.0.30.287` (Win x64) |
 
 ---
 
-## What's New on `main` (Post-1.3.1)
+## Added after v1.3.1
 
 - **Track-Free `init` Synth Patching**: Start Serum 2, Vital, Phase Plant, Spire, or NEXUS patches directly from a fresh isolated plugin instance via `synth_patch` + [PatchDesk](../extensions/synth-host/README.md) without opening Cubase or creating a track, and compare variants via `audition(against="init")`. No native Cubase bridge rebuild is required for this feature. See [docs/SYNTH.md](SYNTH.md).
 
