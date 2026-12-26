@@ -19,7 +19,7 @@ This document records the automated checks and controlled reference measurements
 ### Live checks on disposable projects
 
 - **Save and undo.** During development, importing a second WAV, undoing the import, moving the first event and saving could leave the project unusable. After the fix, the test project reopened with the first event only. Saving a copy after a fader, MIDI or plug-in edit kept unsaved changes on the source. These scenarios ran on earlier candidates in the 2.0 series.
-- **Large project.** The final public bridge opened a test copy with 60 tracks, 1,203 audio events and 24 MIDI parts. Updating 1,196 events across 13 tracks, repeating the same values, undoing and checking the original values all passed. A separate test changed a target between deletion pages. The first 55 deletions remained confirmed and the remaining 75 targets were reported unsent. The intervening edit survived.
+- **Large project.** The final public bridge opened a test copy with 60 tracks, 1,203 audio events and 24 MIDI parts. A single call set gain to −4.75 dB and turned mute on for 1,196 events across 13 tracks. That call took 1.131 seconds in this run. Repeating it reported zero modifications. One native undo restored the original values on all 1,196 events. A separate test changed a target between deletion pages. The first 55 deletions remained confirmed and the remaining 75 targets were reported unsent. The intervening edit survived.
 - **Punch.** A review of the two 1.3 release tags confirmed that they read pre-roll and post-roll into the Punch fields. The warning was tested with synthetic 1.3 replies. The final client also preserved all 58 native position snapshots replayed from two 2.0 bridge builds. This comparison did not exercise every recording mode.
 - **Inserts.** In a ten-slot rack the final bridge moved an insert from slot 0 to 9 during playback, with nine distinct move and retain pairs. A stale order was rejected. The returned inverse restored the rack. A later independent fader edit still succeeded. The two stopped forward calls took 2.04 and 1.98 seconds, with longest observed window waits of 236 and 117 ms.
 - **Cooperation.** Two clients saw the same project entry. The second client undid it and the first observed it on the Redo side. In a separate keyboard test during development, starting playback after the first file left that file intact, deferred the next file and allowed a later read and fader edit. A stale Stop did not take over playback.
@@ -31,10 +31,12 @@ These pairs compare particular revisions of a single path. The units are millise
 
 | Operation | Baseline | After | Measure |
 | --- | ---: | ---: | --- |
-| Gain and mute on 256 events | 525.55 | 189.50 | Median tool call across eight runs per variant |
-| Same event edit | 343.16 | 75.86 | Longest observed window wait |
-| Read the first eight notes with mute flags from a 2,048-note part | 2,621.5 | 103.5 | Median tool call in an interleaved comparison |
-| Prepare a send menu | 391 | 135 and 140 | Median call for two runs of the revised path on the same saved test project |
+| Set gain on five audio events | 525.5 | 189.5 | Median tool call across eight runs per variant, alternating which version ran first |
+| Same five-event gain edit | 343.16 | 75.86 | Longest observed window wait |
+| Read the first eight notes with mute flags from a 2,048-note part | 2,621.5 | 103.5 | Median tool call across six runs per variant with the same eight notes and mute flags |
+| Read send 1 with destination choices | 391 | 135 and 140 | Median of six calls per run, with two runs of the revised bridge on the same saved test project |
+
+**Correction to the v2.0.0 tag.** The first two rows measure the same five events. Each call changed gain only. The tagged document mislabeled that sample as 256 events with gain and mute. The 1,196-event check above was a separate run.
 
 Cold plug-in initialization and synchronous rendering can still stall the UI. Unusual WAV encodings, every shared MIDI copy, every recording state, third-party presets, physical audio drivers and other Cubase builds were not exhaustively tested. The [test guide](TESTING.md) describes how to reproduce selected cases locally.
 
