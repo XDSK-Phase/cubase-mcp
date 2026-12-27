@@ -6,7 +6,7 @@ Control **Cubase Pro 15** from Claude, Codex, Cursor or another local MCP client
 
 **Live control** requires Windows 10 or 11 x64 and a matching `Cubase15.exe` **15.0.30.287**. Build the native bridge from source. [Check compatibility](#connect-cubase) · [Usage terms](NOTICE.md)
 
-**[2.0.0](docs/UPGRADE-2.0.md)** · [Test results](docs/VALIDATION.md) · [Trace an edit](docs/RECEIPTS.md)
+**[2.0.0 upgrade guide](docs/UPGRADE-2.0.md)** · [Changelog](CHANGELOG.md) · [Test results](docs/VALIDATION.md) · [Trace an edit](docs/RECEIPTS.md)
 
 Keep editing while an assistant works. For example, pressing Play during a batch lets note and fader edits continue. An observed handoff cancels a stale Stop. If a job ends between stems, `remaining_args` identifies the channels left to print.
 

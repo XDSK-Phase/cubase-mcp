@@ -6,7 +6,7 @@
 
 **实机要求**为 Windows 10/11 x64、指纹匹配的 `Cubase15.exe` **15.0.30.287** 和自行编译的原生桥。[检查兼容性](#连接-cubase) · [使用声明](NOTICE.md)
 
-**[2.0.0 升级说明](docs/UPGRADE-2.0.md)** · [实机结果](docs/VALIDATION.md) · [排查回执](docs/RECEIPTS.md)
+**[2.0.0 升级说明](docs/UPGRADE-2.0.md#中文升级说明)** · [更新日志](CHANGELOG.zh-CN.md) · [实机结果](docs/VALIDATION.md) · [排查回执](docs/RECEIPTS.md)
 
 助手批量编辑时，你可以随手按播放。音符和推子编辑可以继续，工具发现你已接手播放后，会放弃批次里过期的停播命令。分轨导出在文件之间停下时，可用 `remaining_args` 接着导出剩下的通道。
 
