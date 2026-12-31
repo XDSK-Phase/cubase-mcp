@@ -549,7 +549,7 @@ static bool needLevel(FILE* f, unsigned w) {
         fprintf(f, ",\"write_level\":%u,\"submitted\":false,\"executed\":false,\"host_calls_this_request\":0,\"project_touched\":false}", ws.level);
         return false;
     }
-    fputs("\"ok\":false,\"error\":", f); js(f, why); fprintf(f, ",\"write_level\":%u,\"how\":\"inspect_write_call_targets:rung=%u then set_write_level:%u:pid=<pid>:nonce=<nonce>\",\"executed\":false,\"host_calls_this_request\":0,\"project_touched\":false}", ws.level, w, w);
+    fputs("\"ok\":false,\"error\":", f); js(f, why); fprintf(f, ",\"write_level\":%u,\"how\":\"inspect_write_call_targets:rung=%u then set_write_level:%u:pid=<pid>:nonce=<nonce>\",\"submitted\":false,\"executed\":false,\"host_calls_this_request\":0,\"project_touched\":false}", ws.level, w, w);
     return false;
 }
 
@@ -3922,8 +3922,18 @@ static bool peerPending() {
 }
 }
 namespace note433 { static void apply(FILE* f,const char* op); }
+namespace neon450 {
+static void opAssignTrackExpressionMap(FILE* f, const char* op);
+static void opImportExpressionMapFile(FILE* f, const char* op);
+static void opLoadTrackPresetFile(FILE* f, const char* op);
+static void opSaveTrackPresetFile(FILE* f, const char* op);
+}
 static constexpr const char* kWriteOps[] = {
 "apply_16_note_articulations",
+"assign_track_expression_map",
+"import_expression_map_file",
+"load_track_preset_file",
+"save_track_preset_file",
 "apply_16_note_expression_values",
 "apply_16_note_expression_initialize",
 "apply_16_note_expression_fields",
@@ -3972,6 +3982,10 @@ static void writeDispatch(FILE* f, const char* op, size_t n) {
     if (is("plan_16_midi_edit")) return opPlanEdit(f, op);
     if (is("apply_16_note_expression_values")) return ne269::apply(f,op);
     if (is("apply_16_note_articulations")) return note433::apply(f,op);
+    if (is("assign_track_expression_map")) return neon450::opAssignTrackExpressionMap(f, op);
+    if (is("import_expression_map_file")) return neon450::opImportExpressionMapFile(f, op);
+    if (is("load_track_preset_file")) return neon450::opLoadTrackPresetFile(f, op);
+    if (is("save_track_preset_file")) return neon450::opSaveTrackPresetFile(f, op);
     if (is("apply_16_note_expression_initialize")) return ne275::apply(f,op);
     if (is("apply_16_note_expression_fields")) return ne274::apply(f,op);
     if (is("apply_16_note_expression_collection")) return ne270::apply(f,op);

@@ -505,6 +505,8 @@ static bool stage(const MidiBoundary& b,size_t count,bool final) {
 namespace ne269 {
 static bool surrounding(const PartFrame& a,const PartFrame& b) {
     if (a.partId!=b.partId || a.partEvent!=b.partEvent || a.data!=b.data || a.count!=b.count ||
+        !a.siblings303.same(b.siblings303) ||
+        (a.siblings303.count && a.siblings303.links.h!=b.siblings303.links.h) ||
         !tickBits(a.start,b.start) || !tickBits(a.length,b.length) || !tickBits(a.offset,b.offset)) return false;
     for (unsigned i=0;i<a.count;++i) {
         const auto& actual=frameRows[1][i];
@@ -540,7 +542,7 @@ static void report(FILE* f,const EditReq& e,const History& old,const wchar_t* la
     const bool oneStep=history && oneNewStep(old,h);
     const bool owned=oneStep && fullLabel(h.top) && sameLabel(h.top,label);
     const bool inTake=history && wasRecording && h.busy;
-    const bool read=project && guardedPart(frames[1],frameRows[1],e.part,live,true) &&
+    const bool read=project && guardedPart(frames[1],frameRows[1],e.part,live,true,true) &&
                     frames[0].data==frames[1].data &&
                     capture(frames[1],frameRows[1],items,e.count,true,why);
     const bool except=read && sameExceptValues(why) && surrounding(frames[0],frames[1]);
@@ -604,7 +606,7 @@ static void apply(FILE* f,const char* op) {
     tbr::resetTimeBase();
     for (auto& rows:frameRows) rows.restart();
     mr::midiRows().restart(); mr::restartCohorts();
-    if (!guardedPart(frames[0],frameRows[0],e.part,g,true)) return refuseWrite(f,frames[0].error);
+    if (!guardedPart(frames[0],frameRows[0],e.part,g,true,true)) return refuseWrite(f,frames[0].error);
     if (!guardedHistory(h,e.root) || !h.countsComplete) return wbusy(f,"project_history_unavailable");
     if (const char* busy=userBusy(&t,&h,Take::Serve)) return wbusy(f,busy);
     if (const char* gate=editGateRefusal()) return refuseWrite(f,gate,gateResolver(gate));

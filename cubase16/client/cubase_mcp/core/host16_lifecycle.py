@@ -300,11 +300,12 @@ _NOT_IN_THE_WAY = ("user_mouse_button_down", "host_text_edit_caret_active")
 
 
 
-# These are plain registry errors during a memory observation. None proves
-# the project closed. Class, guard, fault and latch failures are not here.
+# These are plain registry/window race errors during a passive close read. None
+# proves the project closed. Class, guard, fault and latch failures are not here.
 _CLOSE_REGISTRY_RACE = (
     "project_manager_not_published", "open_project_list_empty_mismatch",
     "open_project_nodes_changed", "active_project_membership_mismatch", "project_manager_changed",
+    "registry_changed_during_window_read", "probe_requires_serving_thread_to_own_a_visible_host_window",
 )
 
 
@@ -933,7 +934,8 @@ def _close(port, answer, *, sandbox, target_root, attachment, checkpoint, unsave
                    and (not out["prompts"] or discarded319) and answer.get("close_snapshot_matched") is True
                    and answer["close_submitted"] is True and type(rid) is int and rid > 0
                    and str(rid) == answer.get("close_request_id") and str(rid) != probe["request_id"]
-                   and before.roots == (root,))
+                   and root in before.roots)
+            single_open = before.roots == (root,)
             if one and discarded319:
                 # WindowsPort uses the operation's MailboxSession. Session16
                 # forwards reads via .real, but does not forward assignments.
@@ -965,19 +967,43 @@ def _close(port, answer, *, sandbox, target_root, attachment, checkpoint, unsave
             out.update(_listed(b, observed))
             if not unloading and not probe and trial and root and out["project"]:
                 out["project_closed"] = root not in observed.roots
+                # The independent registry, not the dialog or its caption,
+                # establishes closure. Yield to the UI, never continue to Quit.
+                binding = out.get("close_prompt_check") or {}
+                if (out["project_closed"] and reason == "modal_dialog_open" and not before_quit
+                        and outcome == "submitted_result_unknown" and not out["prompts"]
+                        and answer["close_submitted"] is True and answer.get("close_snapshot_matched") is True
+                        and port.binding == b and type(rid) is int and rid > 0 and port.close_request == rid
+                        and str(rid) == answer.get("close_request_id")
+                        and binding.get("request_matches") and binding.get("close_snapshot_current") is True
+                        and not observed.raw.get("error") and _passive_close_read(observed.raw)
+                        and type(observed.raw.get("id")) is int and observed.raw["id"] > 0 and observed.raw["id"] != rid):
+                    progress = _unloading_mixer(census, _question(census), getattr(port, "close_window", None))
+                    return {**verified(observed), **more, "reason":reason,
+                            "close_transition":"mixconsole_unloading" if progress else "window_observed",
+                            "do_not_replay":True, "automatic_retry":False, "observe_only":True,
+                            "warning":"The target project is closed. A window was still visible. "
+                                      "Leave it untouched. Do not repeat the close."}
             if probe:
                 # Only passive project-list observations. Never go back to the loop,
                 # a dialog answer or File|Quit on the strength of this read.
                 probe.update(recheck="registry_only", target_listed=root in observed.roots)
-                if one and observed.roots and observed.roots != before.roots:
+                expected_after = set(before.roots) - {root}
+                if one and observed.roots and set(observed.roots) not in (set(before.roots), expected_after):
                     probe["recheck"] = "open_projects_changed"
                 if one and discarded319 and clock() > end319:
                     # A blocking observation can finish after the budget. Keep
                     # its actual project listing, but do not upgrade this result.
                     probe["recheck"] = "registry_wait_expired"
-                elif one and observed.epoch > before.epoch:
+                elif one and single_open and observed.epoch > before.epoch:
                     Snapshot.checked(b, observed.raw).empty()
                     probe["recheck"] = "empty_hub_verified"
+                    answer.update(project_closed=True, do_not_replay=True)
+                    return verified(observed)
+                elif (one and not single_open and observed.epoch > before.epoch
+                        and root not in observed.roots and set(observed.roots) == expected_after):
+                    Snapshot.checked(b, observed.raw)
+                    probe["recheck"] = "target_closed_verified"
                     answer.update(project_closed=True, do_not_replay=True)
                     return verified(observed)
         except Exception:

@@ -369,6 +369,9 @@ def _view(studio, only, action, *, track=None, tracks=None, scope=None, checkpoi
                 or out.get("status") not in (("applied", "incomplete") if results else ("no_matching_tracks", "incomplete"))):
             out.update(status="incomplete", view_confirmed=False, do_not_replay=True)
             out.setdefault("error", "The returned view rows did not cover exactly the requested tracks. Check project_overview.")
+        elif (out.get("status") == "applied" and results and out["changed_count"] == 0):
+            out.update(status="no_change", already_in_requested_state=True,
+                       note="All requested tracks were already in the requested visibility state; no lane visibility changed.")
         elif (action in _FOLD and out.get("status") == "applied" and out.get("history_unchanged") is True
               and (moved := [r["track_id"] for r in results if r["changed"]])):
             out.update(undo={"tool": "track_organize", "args": {"action": _FOLD[action], "tracks": moved}},

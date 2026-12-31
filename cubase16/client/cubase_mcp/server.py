@@ -379,9 +379,10 @@ class CubaseAgentServer(MCPServer):
             raise ValueError(f"Unknown or unavailable tool '{name}' in this profile.")
         self._step_supported(name)
         args = _apply_arg_aliases(name, args, partial=partial, modulators=self.has_stacks, on15=self._args_for_15())
-        if self.background_only and name == "track_preset" and args.get("action") == "load":
-            raise ValueError(_PRESET_FOREGROUND)
         props = tool.parameters.get("properties", {})
+        if self.background_only and name == "track_preset" and args.get("action") == "load" and (
+                self._args_for_15() or "output_path" not in props):
+            raise ValueError(_PRESET_FOREGROUND)
         unknown = set(args) - set(props)
         if unknown:
             raise ValueError(f"Unknown arguments: {', '.join(sorted(unknown))}. Valid parameters for '{name}': "
@@ -512,20 +513,25 @@ class CubaseAgentServer(MCPServer):
                         "both on each row. Use measured MNoteChangeEvent "
                         "event_id as point_id and native_note_expression_parameter_u32 as parameter_id for existing points. "
                         "Use a musical position or absolute 'tick:2425' (480/quarter). Stored native positions use the stream clock. "
-                        "Use a known native parameter ID. An SDK type_id alone does not identify a native lane.")
+                        "First curve example: parameter_id=0 was stored and read on Cubase 16.0.5.174. "
+                        "Plugin meaning is unverified. An SDK type_id alone does not identify a native lane.")
                 if tool.name == "expression_map":
                     updates["description"] = desc.replace("Cubase 15 .expressionmap","Cubase .expressionmap",1) + (
                         " switch_labels follows each slot's raw remote_trigger, output_events and off_events in order. "
-                        "read_track takes track, tracks or scope=selection (default) / all. MIDI and instrument rows report track_map, pool_ordinal and observed articulations. read_project lists the project pool even without tracks. Add pool_ordinal (1-based) for one map's articulation list. edit_notes writes note attributes on the Part's active map. "
+                        "read_track takes track, tracks or scope=selection (default) / all. MIDI and instrument rows report track_map, pool_ordinal and observed articulations. "
+                        "read_project lists the project pool even without tracks. Add pool_ordinal (1-based) for one map's articulation list. "
+                        "import_project imports a local .expressionmap file_path into the active project's Expression Map pool. "
+                        "assign binds a project-pool map (by map name or 1-based pool_ordinal) or unassign=true on existing MIDI/Instrument tracks (single track, tracks=[...], '@selected', or scope='all'); does not add a project undo step. "
+                        "edit_notes writes note attributes on the Part's active map. "
                         "Use part and notes=[{note_id,articulation:'Staccato',enabled:true}]. "
                         "articulation also accepts map_ordinal. false removes that attribute. One native step. "
-                        "Read via midi_read_notes(native_score=true,detail=true). edit_directions on a Part takes directions=[{articulation,position},{id,position},{id,delete:true}] to create a mapped text direction by name or ordinal, move or delete. IDs from native_score.directions. project_tick also works. No map assignment.")
+                        "Read via midi_read_notes(native_score=true,detail=true). edit_directions on a Part takes directions=[{articulation,position},{id,position},{id,delete:true}] to create a mapped text direction by name or ordinal, move or delete. IDs from native_score.directions. project_tick also works.")
                 if tool.name == "mixer_meters_read":
                     updates["description"] = (
                         "Channel peak/clip, 1–3 passive samples, next_offset for pages. target_profile for trim diagnosis. "
                         "play_from+play_seconds auditions 0.5..600s. "
                         "A named Group/FX lacking its own meter adds an offline measurement unless offline_fallback=false. "
-                        "For an existing Cubase Loudness Meter use passive scope='master_loudness', samples=2 during playback. "
+                        "Use scope='master_loudness', samples=2 during playback. If not initialized, show Meter > Loudness in the right zone. "
                         "Its selected source is not verified as Main. For a measured interval use "
                         "scope='range_loudness' with play_from+play_seconds (0.4..3600s), omit channel for Main.")
                 if tool.name == "plugin_parameters_read":
@@ -828,7 +834,7 @@ class CubaseAgentServer(MCPServer):
         short = name in self._SHORT_TURNS316
         if name == "track_preset":
             # MediaBay load has its own deadline. A job is a status observation.
-            short = args.get("action") not in ("inspect", "restore_outputs")
+            short = args.get("action") not in ("inspect", "restore_outputs", "save")
         elif name == "undo_edit":
             # Unqualified history heads can belong to another edit after a wait.
             short = not (args.get("request_id") and args.get("scope") in
@@ -854,8 +860,8 @@ class CubaseAgentServer(MCPServer):
                                           content=[TextContent(type="text", text=json.dumps(pending, ensure_ascii=False))])
             if (name == "audio_export_render" and type(arguments) is dict
                     and arguments.get("action") == "mixdown_cancel" and self._call_gate().locked()):
-                # The writer may own the mailbox. Only allow a non-mutating
-                # status observation here, even if the writer finishes meanwhile.
+                # Never enter the writer's mailbox. A stop for untouched stems
+                # can signal only the client event for this exact start request.
                 name, arguments = self._prepare_dispatch(name, arguments)
                 token = _OBSERVE_BUSY_CANCEL.set(True)
                 try:
@@ -1332,6 +1338,11 @@ def _apply_arg_aliases(name: str, args: dict[str, Any], *, partial: bool = False
     if (not on15 and name == "track_organize" and args.get("action") in _versions399.ACTIONS
             and args.get("tracks") == "@selected"):
         args = {**args, "tracks": ["@selected"]}
+    if not on15 and name in ("track_preset", "expression_map"):
+        if args.get("tracks") == "@selected":
+            args = {**args, "tracks": ["@selected"]}
+        if name == "track_preset" and args.get("track_ids") == "@selected":
+            args = {**args, "track_ids": ["@selected"]}
     if on15:
         if name in ("tracks_create","project_create"):
             from .core.track_create import require_create15
@@ -1565,7 +1576,8 @@ _LITERAL_TOOL_FIELDS = {
     "plugin_load": ("plugin",),
     "media_search": ("plugin", "folder", "sound_types", "key", "cursor"),
     "mediabay_cache_search": ("category", "style"),
-    "track_preset": ("preset", "roots"),
+    "track_preset": ("preset", "roots", "output_path"),
+    "expression_map": ("map",),
 }
 
 
@@ -1998,7 +2010,7 @@ def create_server(
         project_id: str | None = None,
         after_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        """In place: mode='save' (alias headless_save). New copy: name='Mix.cpr' (default save_copy), or headless_save_copy + target_path. name alone uses the configured project output root. preserve_auto_save needs --project-backup-source set to an existing .cpr."""
+        """In place: mode='save' (alias headless_save). New copy: name='Mix.cpr' (default save_copy), or headless_save_copy + target_path. name alone uses the configured project output root. preserve_auto_save needs name and --project-backup-source pointing to an existing .cpr. Copies a matching Auto Saves backup beside that source, not in the output root."""
         return _run(
             studio.project_save,
             mode,
@@ -2070,7 +2082,7 @@ def create_server(
         position: ProjectPositionSpec | None = None,
         curve_type: TempoCurveKind | None = None,
     ) -> dict[str, Any]:
-        """Edit fixed tempo (set_tempo/set_fixed_tempo) or add/edit/delete tempo-track nodes (add_node/edit_node/delete_node) with musical position (preferred) or seconds and curve_type ('jump'|'ramp')."""
+        """Use set_tempo for a constant song tempo (fixed mode or a single tempo node). set_fixed_tempo requires fixed mode. For tempo changes edit the specific tempo-track nodes (add_node/edit_node/delete_node) with musical position (preferred) or seconds and curve_type ('jump'|'ramp')."""
         return _run(
             studio.tempo_edit,
             action,
@@ -2148,6 +2160,7 @@ def create_server(
             marker=[{"copy_entry_id":entry_id}] appends a copy with its current whole repeats. The source remains in place.
             Each append is a native step. Cubase can merge adjacent equal sections. Read actual repeats in results.
             append_count adds copies at the end. It never replaces an entry or sets an absolute repeat count.
+            To change an existing entry's repeat count in place, pass marker=[{"entry_id":entry_id,"repeats":2}] (or {"entry":1,"repeats":2,"chain_id":...}). Do not combine repeats with append_count.
             Optional chain_id defaults to the previous row's target or initially the active chain.
             Move an existing item on the active chain with marker=[{"entry_id":item,"before_entry_id":destination}].
             Repeats travel with each item. Each change has its own receipt. Use entry IDs from read, even when names repeat.
@@ -2831,7 +2844,9 @@ def create_server(
                         "has no verified musical time conversion. include_catalog queries VST3 types on the Part’s instrument track "
                         "or an explicit channel (required for separate MIDI tracks). A catalog lists supported types. "
                         "Use part_expression.value_point_count for stored values. A complete zero means there are no "
-                        "stored value points in this scope. SDK type IDs have no confirmed mapping to native parameter IDs.")
+                        "stored value points in this scope. part_expression.observed_parameter_ids lists measured native "
+                        "IDs. Empty results can show a separate parameter_id_example. SDK type IDs have no confirmed "
+                        "mapping to native parameter IDs.")
         return read
 
     @server.tool(annotations=ro, structured_output=True)
@@ -2863,7 +2878,7 @@ def create_server(
         delete_point_ids: list[str] | None = None,
         edits: list[AgentNoteExpressionEditInput] | None = None,
     ) -> dict[str, Any]:
-        """Initialize, add/delete, or edit per-note VST3 Note Expression points at musical positions."""
+        """Initialize, add/delete, or edit per-note VST3 Note Expression points at musical positions. Works on notes in MIDI Parts even when articulations, directions or lyrics are present. For initialize/add_parameter/add_points, pass parameter_id (non-negative integer, e.g. 0=Volume, 1=Pan, 2=Tuning or any parameter_id from note_expression_read) and points=[{position, normalized}]. For edit_points, pass edits=[{note_id, point_id, parameter_id, normalized?, position?}]."""
         return _run(
             studio.note_expression_edit,
             action,
@@ -3018,46 +3033,46 @@ def create_server(
         """Edit existing Pitch Bend, Program Change, Pressure, or SysEx events by ID in one Part. Use track and part_at to disambiguate a name. Set value, position, channel, poly key or curve as applicable. For SysEx, read id and message_hex with midi_read_lanes, then pass one {id, sysex_hex} per event in edits. Use a complete F0...F7 hex message without spaces, up to 512 bytes on 15 or 65536 on 16 per message within the native batch limits. SysEx has no channel. Cubase 16 can move and replace the same event in place with position and sysex_hex in the same row. Check changed[].message_hex and any unconfirmed_events on 16."""
         return _run(studio.midi_edit_lane_points, edits, part=part, track=track, part_at=part_at, checkpoint=check_cancelled)
 
-    def _preset_routes317(fn):
-        if midi16:
-            fn.__annotations__["action"] = Literal["search", "load", "inspect", "job", "restore_outputs"]
-            fn.__doc__ = (
-                "Cubase .trackpreset. Search Multi and roots by query offline, preview=true for tracks, inserts and routing. "
-                "Use search with preview=true and preset (one path or an ordered list) instead of query for exact "
-                "file readback. Absolute paths skip library search. File observations do not verify a save or load. "
-                "Load uses MediaBay and may route outputs separately. No window-free native add or save here. "
-                "Query pending job by job_id. Inspect is read-only. visible_comparison lists observed plug-in class "
-                "and internal route matches, differences and unknowns. It cannot verify DSP state or sound. "
-                "Do not repeat creation on uncertain results. Inspect one instance with preset and track_ids or channel_ids or both. If one list is omitted, only unambiguous native links supply it. "
-                "Inspect and restore_outputs accept track_ids=['@selected'] for one project selection. "
-                "When combined with channel_ids, only the intersection applies. Omit unused lists. "
-                "16 restore_outputs uses preset and one instance's track_ids or channel_ids. Reassigns saved internal "
-                "outputs only, including existing routes. No MediaBay or new tracks. One native assignment per changed "
-                "output. Use one cubase_batch step per instance."
-            )
-        return fn
-
-    @server.tool(annotations=wr, structured_output=True)
-    @_preset_routes317
-    def track_preset(
-        action: Literal["search", "load", "inspect", "job"] = "search",
-        preset: str | list[str] | None = None,
-        roots: list[str] | None = None, query: str = "", preview: StrictBool = False,
-        offset: int = 0, limit: int = 20, track_ids: list[str] | None = None,
-        channel_ids: list[str] | None = None, job_id: str | None = None,
-        timeout: float = 15.,
-    ) -> dict[str, Any]:
-        """Cubase .trackpreset. Search Multi and extra roots offline by query, preview=true for saved tracks, inserts and routing. Load preset by unique name, full path or ordered list (repeat for separate instances). Uses active MediaBay, creates new tracks, no overlay. Check per-instance new IDs and issues before retrying. Inspect one preset with its track_ids and channel_ids. Job reads a pending MediaBay command by job_id."""
-        if background_only and action == "load":
-            raise ToolError(_PRESET_FOREGROUND)
-        return _run(studio.track_preset, action, preset=preset, roots=roots, query=query, preview=preview,
-                    offset=offset, limit=limit, track_ids=track_ids, channel_ids=channel_ids, job_id=job_id,
-                    timeout=timeout, checkpoint=check_cancelled)
+    if midi16:
+        @server.tool(annotations=wr, structured_output=True)
+        def track_preset(
+            action: Literal["search", "load", "save", "inspect", "job", "restore_outputs"] = "search",
+            preset: str | list[str] | None = None,
+            roots: list[str] | None = None, query: str = "", preview: StrictBool = False,
+            offset: int = 0, limit: int = 20, track_ids: list[str] | None = None,
+            channel_ids: list[str] | None = None, job_id: str | None = None,
+            timeout: float = 15.,
+            output_path: str | None = None,
+            tracks: list[str] | None = None,
+            overwrite: StrictBool = False,
+            restore_outputs: StrictBool = True,
+        ) -> dict[str, Any]:
+            """Cubase .trackpreset. Search Multi and roots by query offline, preview=true for tracks, inserts and routing. Use search with preview=true and preset (one path or ordered list) for exact file readback. On supported Cubase 16 bridges, action='load' directly loads local .trackpreset files via Cubase's native multi-track loader (no MediaBay UI), separates file_saved_outputs, internal_outputs_before_restore, and restored_internal_outputs, and restores internal outputs by default (set restore_outputs=false to inspect raw native wiring first). action='save' natively writes specified tracks/track_ids (or '@selected' when omitted) to an absolute output_path (or preset) .trackpreset file without overwriting unless overwrite=true. action='restore_outputs' explicitly assigns saved internal outputs for one instance's track_ids/channel_ids. Inspect is read-only. Do not repeat creation on uncertain results."""
+            return _run(studio.track_preset, action, preset=preset, roots=roots, query=query, preview=preview,
+                        offset=offset, limit=limit, track_ids=track_ids, channel_ids=channel_ids, job_id=job_id,
+                        timeout=timeout, output_path=output_path, tracks=tracks, overwrite=overwrite,
+                        restore_outputs=restore_outputs, allow_mediabay=not background_only, checkpoint=check_cancelled)
+    else:
+        @server.tool(annotations=wr, structured_output=True)
+        def track_preset(
+            action: Literal["search", "load", "inspect", "job"] = "search",
+            preset: str | list[str] | None = None,
+            roots: list[str] | None = None, query: str = "", preview: StrictBool = False,
+            offset: int = 0, limit: int = 20, track_ids: list[str] | None = None,
+            channel_ids: list[str] | None = None, job_id: str | None = None,
+            timeout: float = 15.,
+        ) -> dict[str, Any]:
+            """Cubase .trackpreset. Search Multi and extra roots offline by query, preview=true for saved tracks, inserts and routing. Load preset by unique name, full path or ordered list (repeat for separate instances). Uses active MediaBay, creates new tracks, no overlay. Check per-instance new IDs and issues before retrying. Inspect one preset with its track_ids and channel_ids. Job reads a pending MediaBay command by job_id."""
+            if background_only and action == "load":
+                raise ToolError(_PRESET_FOREGROUND)
+            return _run(studio.track_preset, action, preset=preset, roots=roots, query=query, preview=preview,
+                        offset=offset, limit=limit, track_ids=track_ids, channel_ids=channel_ids, job_id=job_id,
+                        timeout=timeout, checkpoint=check_cancelled)
 
     if midi16:
         @server.tool(annotations=wr, structured_output=True)
         def expression_map(
-            action: Literal["read", "preview", "edit", "setup_state", "open_setup", "read_track", "read_project", "edit_notes", "edit_directions"] = "read",
+            action: Literal["read", "preview", "edit", "setup_state", "open_setup", "read_track", "read_project", "assign", "import_project", "edit_notes", "edit_directions"] = "read",
             file_path: str | None = None,
             slots: SoundSlotSelector | list[SoundSlotSelector] | None = None,
             edits: list[SlotTiming] | None = None,
@@ -3071,18 +3086,21 @@ def create_server(
             scope: Literal["tracks","selection","all"] | None = None,
             project_id: str | None = None,
             pool_ordinal: Annotated[int, Field(strict=True, ge=1)] | None = None,
+            map: str | None = None,
+            unassign: StrictBool = False,
             part: str | None = None,
             notes: list[dict] | None = None,
             directions: list[dict] | None = None,
         ) -> dict[str, Any]:
-            """Cubase 15 .expressionmap Sound Slots. read slots by name, 1-based index or slot_id. preview/edit edits=[{slot:['Long',2],attack_compensation_ms:80,separation_ms:12}], '*' for all. Absolute note advance and earlier switch lead respectively. For total target_advance_ms supply track_delay_ms and note_shift_ms (negative=early). Edit writes a new file and reads it back, in_place makes a backup. No MIDI moves or live assignment. setup_state/open_setup only inspect/open the setup window."""
+            """Cubase 16 Expression Maps & articulations. File actions: read/preview/edit .expressionmap Sound Slots (edits=[{slot:['Long',2],attack_compensation_ms:80,separation_ms:12}], '*' for all; optional track_delay_ms/note_shift_ms). Project pool actions: read_project (list project maps and optional pool_ordinal articulations), import_project (import local .expressionmap file_path into active project pool). Track assignment: read_track (inspect track map and articulations), assign (bind map or pool_ordinal, or unassign=true, on MIDI/Instrument track/tracks/scope). Part articulation edits: edit_notes (notes=[{note_id,articulation,enabled?}]), edit_directions (directions=[{articulation,position}|{id,position}|{id,delete:true}]). Window: setup_state/open_setup."""
             if background_only and action == "open_setup":
                 raise ToolError("Opening the Expression Map Setup window requires a foreground-capable profile. "
                                 "File actions and setup_state are available in background-only mode.")
             return _run(studio.expression_map, action, file_path=file_path, slots=slots, edits=edits,
                         output_path=output_path, in_place=in_place, source_sha256=source_sha256,
                         track_delay_ms=track_delay_ms, note_shift_ms=note_shift_ms, track=track, tracks=tracks, scope=scope,
-                        project_id=project_id, pool_ordinal=pool_ordinal, part=part, notes=notes, directions=directions, checkpoint=check_cancelled)
+                        project_id=project_id, pool_ordinal=pool_ordinal, map=map, unassign=unassign,
+                        part=part, notes=notes, directions=directions, checkpoint=check_cancelled)
     else:
         @server.tool(annotations=wr, structured_output=True)
         def expression_map(
@@ -3544,7 +3562,7 @@ def create_server(
 
     @server.tool(annotations=wr, structured_output=True)
     def synth_patch(jobs: dict[str, Any] | list[dict[str, Any]]) -> dict[str, Any]:
-        """Inspect and design synth patches. Start with jobs={"action":"guide","plugin":"Nexus"} or Serum 2, Vital, Phase Plant, Spire. One job or list. From Init use plugin='Serum 2', source='init' (optional without a track) with inspect, edit or audition. action=init saves the startup preset. Reuse output as source. Or use track (name/ID/list/@selected), source (preset path) or rack_from (Nexus). inspect, capabilities, params, plan, edit (new file), apply (to track), restore, snapshot, compare, export, search, preview, map, bank, arp, wire. search takes query and optional roots. preview takes source WAV, output WAV and frame_samples, or preview_mode='sample' for ordinary audio. map takes zones=[{path,root,lokey,hikey}] and a new .sfz output. edits=[{"op":"set","target":"ENV 1","params":{"Release":"85ms"}}]. Use detail=brief, fields, trace or display_query. Nexus edits address osc, layer, route, arp, fx, macro and bind on a private copy. inspect fields=['routes','matrix','fx']. Use variant only to switch sounds. editor opens a native copy, editor_result captures it. audition takes MIDI, variants or against, optional sound_report. Use a fresh output path. reload_check optional."""
+        """Inspect and design synth patches. Start with jobs={"action":"guide","plugin":"Nexus"} or Serum 2, Vital, Phase Plant, Spire. One job or list. From Init use plugin='Serum 2', source='init' (optional without a track) with inspect, edit or audition. action=init saves the startup preset. Reuse output as source. Or use track (name/ID/list/@selected), source (preset path) or rack_from (Nexus). inspect, capabilities, params, plan, edit (new file), apply (to track), restore, snapshot, compare, export, search, preview, map, bank, arp, wire. search takes query and optional roots. preview takes source WAV, output WAV and frame_samples, or preview_mode='sample' for ordinary audio. map takes zones=[{path,root,lokey,hikey}] and a new .sfz output. edits=[{"op":"set","target":"ENV 1","params":{"Release":"85ms"}}]. Use detail=brief, fields, trace or display_query. Nexus edits address osc, layer, route, arp, fx, macro and bind on a private copy. inspect fields=['routes','matrix','fx']. Use variant only to switch sounds. editor opens an isolated copy. Pass editor_session to editor_result to capture a take. Nothing is applied to a track. audition takes MIDI, variants or against, optional sound_report. Use a fresh output path. reload_check optional."""
         return _run(studio.synth_patch, jobs, checkpoint=check_cancelled)
 
     @server.tool(annotations=wr, structured_output=True)
@@ -3558,7 +3576,7 @@ def create_server(
         foreground: Literal["auto", "allow", "refuse"] = "auto",
         keep_browser_open: bool = False,
     ) -> dict[str, Any]:
-        """Load a sound_id from media_search or track+preset_path (.vstpreset, .vital, .SerumPreset/.fxp, or Kontakt .nki/.nksn/.nkm) onto track (or a new track if omitted). track+name resolves exact Kontakt sounds (returning ambiguous candidates on duplicates) or searches the plug-in's preset browser. In cubase_batch, keep_browser_open=true reuses the parked browser for the next preset switch on the same track/plug-in. save_snapshot saves the track's full instrument state (.vstpreset). restore_snapshot takes track+preset_path from plugin_load.keep_previous and targets the same replacement instance. The .vstpreset remains reusable with load. External files and automation are separate. After needs_user, let the user handle dialogs and call finish_load on the same track, even after reconnect."""
+        """Load a sound_id from media_search or track+preset_path (.vstpreset, .vital, .SerumPreset/.fxp, or Kontakt .nki/.nksn/.nkm) onto track (or a new track if omitted). track+name resolves exact Kontakt sounds (returning ambiguous candidates on duplicates) or searches the plug-in's preset browser. In cubase_batch, keep_browser_open=true reuses a parked browser. close_browser releases browsers opened by this client. save_snapshot saves the track's full instrument state (.vstpreset). restore_snapshot takes track+preset_path from plugin_load.keep_previous and targets the same replacement instance. The .vstpreset remains reusable with load. External files and automation are separate. After needs_user, let the user handle dialogs and call finish_load on the same track, even after reconnect."""
         if action == "restore_snapshot" and server._is_hidden("plugin_load"):
             raise ToolError("Returning a replaced instrument requires plugin_load in this server profile.")
         return _run(studio.instrument_preset_load, track, preset_path, sound_id=sound_id, action=action, name=name,
@@ -3607,7 +3625,7 @@ def create_server(
         auto_load_parent: bool = False,
         configure_track_channel: bool = False,
     ) -> dict[str, Any]:
-        """Kontakt 8, one/many tracks or @selected. inspect/controls: read_state for live slots, read_panel for visible labels. load_slot or load_snapshot: slot=1-based ID or exact header name. append_slot adds. set_routing: slot + midi_channel/output or routes=[{slot,midi_channel,output}] in one rack edit. Multi and mapping use the same tracks."""
+        """Kontakt 8, one/many tracks or @selected. inspect/controls: read_state for live slots, read_panel for visible labels. A slot title filters matching instruments, including duplicate names. Host Automation stays rack-wide. For free IDs use include_unbound=true. load_slot or load_snapshot: slot=1-based ID or exact header name. append_slot adds. set_routing: slot + midi_channel/output or routes=[{slot,midi_channel,output}] in one rack edit. Multi and mapping use the same tracks."""
         return _run(
             studio.kontakt_rack,
             action,
@@ -3760,7 +3778,7 @@ def create_server(
             return (args.get("action", "inspect") not in ("inspect", "controls")
                     or str(args.get("read_panel", False)).casefold() in ("true", "1", "y", "yes", "on", "t"))
         if name == "track_preset":
-            return args.get("action", "search") in ("load", "restore_outputs")
+            return args.get("action", "search") in ("load", "save", "restore_outputs")
         if name == "expression_map":
             return args.get("action", "read") not in ("read", "read_track", "read_project", "preview", "setup_state")
         if name == "routing_read":
@@ -3790,7 +3808,15 @@ def create_server(
                 # closing it. Keep the existing 15 path when it holds a lease.
                 browser_open = (name in ("instrument_preset_load", "synth_patch", "kontakt_rack")
                                 and bool(getattr(studio, "_browser_contexts", None)) and server._args_for_15())
-                if hold := await turn.before(name, args, write, browser_open=browser_open):
+                direct_track_preset = False
+                if midi16 and name == "track_preset" and args.get("action") == "load" and not server._args_for_15():
+                    from .core.host16_track_preset import LOAD_DIRECT
+                    bound = getattr(server._args_pin, "bound", None)
+                    avail = bound.availability if bound is not None and isinstance(bound.availability, dict) else {}
+                    enabled = avail.get("enabled_operations")
+                    direct_track_preset = isinstance(enabled, list) and LOAD_DIRECT in enabled
+                if hold := await turn.before(name, args, write, browser_open=browser_open,
+                                             direct_track_preset=direct_track_preset):
                     return hold
             reply = await invoke(name, args)
             if turn is not None:
@@ -4384,7 +4410,7 @@ Only return/print/statuses shown. Script stops on error (try/except ToolFailed).
         attempt: str | None = None,
         terminal: TerminalSignal = "UNKNOWN",
     ) -> dict[str, Any]:
-        """Offline WAV check. path is always one .wav FILE, never a folder: inspect it with action='inspect' (e.g. a mixdown's target_path); or action='baseline' on the future .wav before export, then action='verify' with baseline_id (frames, SHA-256). host_success_verified is always false."""
+        """Offline WAV check. path is always one .wav FILE, never a folder: inspect it with action='inspect' (e.g. a mixdown's target_path); or action='baseline' on the future .wav before export, then action='verify' with baseline_id (frames, SHA-256). export_comparison compares this session's completed mixdown with the baseline path when available. For caller_terminal supply the same owner and attempt on both calls. host_success_verified is always false."""
         return _run(
             studio.wav_export_verify,
             action,
@@ -4445,6 +4471,7 @@ Only return/print/statuses shown. Script stops on error (try/except ToolFailed).
         auto_verify: bool = True,
         job_id: Annotated[int, Field(ge=1)] | None = None,
         status_token: Annotated[str, Field(pattern=f"^{TOKEN_PATTERN}$")] | None = None,
+        stop_after_request_id: Annotated[str, Field(description="Use stop_remaining_args from mixdown_status. Stops only later stems in this call.")] | None = None,
         project_id: Annotated[str, Field(pattern=f"^{PROJECT_ID_PATTERN}$")] | None = None,
         expect_sound: bool | None = None,
         track: str | None = None,
@@ -4453,7 +4480,16 @@ Only return/print/statuses shown. Script stops on error (try/except ToolFailed).
         auto_retain: bool = True,
         receipt: Annotated[int, Field(ge=1)] | None = None,
     ) -> dict[str, Any]:
-        """Mixdown WAV. bit_depth accepts 16/24/32 PCM or '32f'/'64f'. channel or channels=[IDs/names], 'selected' (Project tracks) or 'all' for separate stems without Mute/Solo edits. render_type selects processing. start/end (no start = bar 1), seconds, none = locators. Verified, no overwrite. For another connection, set project_id and a fresh status_token (32 lowercase hex) on mixdown_start. Use mixdown_status with both only while the job is running. After completion use mixdown_poll with the original job_id. mixdown_cancel with both and the observed job_id reports status only, never stops a synchronous render. To stop it use Cancel in Cubase. If start returns running, mixdown_poll with its original job_id. Never repeat start to check progress. Optional channel_limit ends a page between stems. Resume with remaining_args. expect_sound flags silence. signal includes tail RMS and short WAV sample peak. For live audio, use audio_listen only when the optional extension is enabled. render_in_place on Audio uses track + directory, all source events, Cubase filenames, project rate, dry by default. Use mixdown_start for a range or file_stem. For the latest retained Audio render use render_in_place_undo with its receipt while its step is on top. WAV/Pool remain. Other track types print their channel to a new Audio track."""
+        """Mixdown WAV. bit_depth accepts 16/24/32 PCM or '32f'/'64f'. channel or channels=[IDs/names], 'selected' (Project tracks) or 'all' for separate stems without Mute/Solo edits. render_type selects processing. start/end (no start = bar 1), seconds, none = locators. Verified, no overwrite. For another connection, set project_id and a fresh status_token (32 lowercase hex) on mixdown_start. Use mixdown_status with both during export for phase and approximate request age. No percent or ETA. After completion use mixdown_poll with the original job_id. For multiple stems, pass stop_remaining_args from mixdown_status to this tool to stop after this file. Confirm stopped_between_files on the original batch. Plain mixdown_cancel only reports status. For the current synchronous file, use Cancel in Cubase if available. If start returns running, mixdown_poll with its original job_id. Never repeat start to check progress. Optional channel_limit ends a page between stems. Resume with remaining_args. expect_sound flags silence. signal includes tail RMS and short WAV sample peak. For live audio, use audio_listen only when the optional extension is enabled. render_in_place on Audio uses track + directory, all source events, Cubase filenames, project rate, dry by default. Use mixdown_start for a range or file_stem. On Audio, arrangement_read_args can be passed to arrangement_read for event IDs and actual mute flags. After undo, check the original source_track_id. A false read_back means no observation. For the latest retained Audio render use render_in_place_undo with its receipt while its step is on top. WAV/Pool remain. Other track types print their channel to a new Audio track."""
+        if stop_after_request_id is not None:
+            if action != "mixdown_cancel" or channels is not None:
+                raise ToolError("Use stop_after_request_id only with mixdown_cancel and the observed job_id.")
+            from .adapters.mixdown_status import studio_observation
+            try:
+                return studio_observation(studio, project_id, status_token, job_id=job_id,
+                                          stop_after_request_id=stop_after_request_id)
+            except (BridgeError, ValueError, OSError) as exc:
+                raise ToolError(str(exc)) from exc
         if action == "mixdown_cancel" and (_OBSERVE_BUSY_CANCEL.get() or project_id is not None
                 or status_token is not None or job_id is not None and job_id >= _facade.PENDING_JOB_MIN):
             try:
@@ -4467,7 +4503,7 @@ Only return/print/statuses shown. Script stops on error (try/except ToolFailed).
             # writer owns the gate, tool lock, transaction and mailbox.
             from .adapters.mixdown_status import studio_observation
             try:
-                return studio_observation(studio, project_id, status_token)
+                return studio_observation(studio, project_id, status_token, job_id=job_id)
             except (BridgeError, ValueError, OSError) as exc:
                 raise ToolError(str(exc)) from exc
         return _run(
@@ -4692,7 +4728,7 @@ Only return/print/statuses shown. Script stops on error (try/except ToolFailed).
             "remote_trigger describes the input. output_events and off_events describe what the slot sends. "
             "switch_labels uses C3=60 and null for undecoded messages. keyswitch_offset_from_grid_ms is the "
             "estimated outgoing note-on offset. A file or setup window does not identify the current track map "
-            "or list project maps. Use expression_map(action='read_project') for the pool, optionally pool_ordinal=1 for its first map. Use expression_map(action='read_track', scope='all') or name a track for current assignments. Pool ordinals belong only to this result. For assigned articulations use midi_read_notes(part=..., native_score=true, detail=true). Use expression_map(action='edit_notes') for individual note symbols, edit_directions for continuing articulations, midi_edit_notes for lyric text and note_expression_read for per-note expression curves.\n"
+            "or list project maps. Use expression_map(action='read_project') for the pool, optionally pool_ordinal=1 for its first map. Use expression_map(action='import_project', file_path=...) to import a local .expressionmap into the pool. Use expression_map(action='assign', track=..., map=...|pool_ordinal=...|unassign=true) to bind/unbind MIDI or Instrument tracks (or tracks=[...]/'@selected'). Use expression_map(action='read_track', scope='all') or name a track for current assignments. Pool ordinals belong only to this result. For assigned articulations use midi_read_notes(part=..., native_score=true, detail=true). Use expression_map(action='edit_notes') for individual note symbols, edit_directions for continuing articulations, midi_edit_notes for lyric text and note_expression_read for per-note expression curves.\n"
             "- **Sampler Control**. With duplicate names, match a `project_overview` track's `channel_id` to "
             "`plugins_read_slots(kind='instruments')` → `instruments.slots[].channel_id`. "
             "Use the track's `id` for `part_create(track=...)` and the slot's `plugin_id` as P below. "

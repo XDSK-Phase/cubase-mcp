@@ -607,7 +607,7 @@ def select_project_clips(
 ) -> dict:
     """One guarded operation on the exact object set, including MIDI when present."""
     from ..core import batch_scope
-    from ..core.host import selected_clips
+    from ..core.host import clip_edit_selection449
 
     by_midi = {part.id: part.node for part in parts}
     by_audio = {node["native_primary_ref"]: key for key, node in events.items()}
@@ -625,7 +625,8 @@ def select_project_clips(
     if len(by_audio) != len(events) or len(by_midi) != len(parts):
         return dict(result, submitted=False, error="Ambiguous project clip IDs.")
     with batch_scope.fresh_reads():
-        current_midi, current_audio = selected_clips(session, parts, by_audio, project)
+        current_midi, current_audio, suffix449 = clip_edit_selection449(
+            session, parts, by_audio, project, keep=add, glue=False, checkpoint=checkpoint)
     if current_midi is None or current_audio is None:
         return dict(result, submitted=False, error=(
             "Current selection is incomplete or contains other project objects. "
@@ -648,6 +649,7 @@ def select_project_clips(
                f":parts={wire(midi, by_midi)}:audio_events={wire(audio, events)}")
     if include_parts:
         command += f":expected_audio_parts={wire(old_parts, events)}:audio_parts={wire(audio_parts, events)}"
+    command += suffix449
     try:
         reply = session.call(command, writes=True, checkpoint=checkpoint)
     except PreWriteRefusal as exc:
@@ -658,14 +660,19 @@ def select_project_clips(
         return result
     if reply.get("id") is not None:
         result["request_id"] = str(reply["id"])
-    for key in ("other_selected_after", "history_unchanged", "history_grouped", "selection_mutation_calls"):
+    for key in ("other_selected_after", "other_selected_before", "other_selection_preserved",
+                "other_selection_types", "selection_restored", "selection_restore_calls",
+                "history_unchanged", "history_grouped", "selection_mutation_calls"):
         if key in reply:
             result[key] = reply[key]
     result["track_selection_preserved"] = reply.get("selection_tree_and_history_preserved") is True
     observed = _selection_ids(project, reply.get("current_selected_audio_event_ids"))
     observed_midi = _selection_ids(project, reply.get("current_selected_part_ids"))
     observed_parts = _selection_ids(project, reply.get("current_selected_audio_part_ids", None if include_parts else []))
-    if (reply.get("current_selected_set_complete") is True and reply.get("other_selected_after") == 0
+    kept449 = (suffix449.startswith(":other_selection=keep,") and reply.get("other_selection_preserved") is True
+               and reply.get("other_selected_after") == reply.get("other_selected_before") == 1 + suffix449.count(";"))
+    if (reply.get("current_selected_set_complete") is True and
+            (kept449 if suffix449.startswith(":other_selection=keep,") else reply.get("other_selected_after") == 0)
             and observed is not None and observed_midi is not None and observed_parts is not None
             and all(key in events and key not in containers for key in observed)
             and all(key in containers for key in observed_parts) and all(key in by_midi for key in observed_midi)):
@@ -692,7 +699,7 @@ def select_project_clips(
             result["error"] = reply.get("error") or "Cubase reported a different clip selection. No replay."
             return result
     result.update(status="no_change" if reply.get("selection_mutation_calls") == 0 else "applied",
-                  exact_audio_only=bool(observed) and not observed_midi and not observed_parts)
+                  exact_audio_only=bool(observed) and not observed_midi and not observed_parts and not kept449)
     return result
 
 

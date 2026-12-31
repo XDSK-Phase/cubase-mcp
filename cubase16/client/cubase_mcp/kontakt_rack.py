@@ -282,6 +282,10 @@ def _read_host_parameters(
         try:
             page=studio.plugin_parameters_read(**kwargs)
         except (ValueError,RuntimeError,OSError) as exc:
+            if _rack_page16 and getattr(exc, "host_exited", False):
+                return dict(_rack_page16=True, status="incomplete", reason="host_exited",
+                            host_exited=True, request_id=str(exc.request_id), error=str(exc),
+                            do_not_replay=True, automatic_retry_allowed=False)
             if _rack_page16 and isinstance(exc, ModalDialogUp):
                 page = dict(_interrupted(exc), request_id=str(exc.request_id), modal_dialog_open=True, do_not_replay=True)
             elif _rack_page16 and getattr(exc, "outcome", None) in _PENDING:
@@ -565,7 +569,7 @@ def _inspect_one_track(
     param_offset: int = 0,
     query: str | None = None,
     include_unbound: bool = False,
-    slot_filter: int | None = None,
+    slot_filter: int | str | None = None,
     kind_filter: str = "all",
     checkpoint: Any = None,
 ) -> dict[str, Any]:
@@ -632,7 +636,11 @@ def _inspect_one_track(
         slots = []
     reported_count = len(slots)
     if slot_filter is not None:
-        slots = [s for s in slots if s["slot_index"] == slot_filter]
+        if isinstance(slot_filter,str):
+            from .kontakt_panel import _key
+            slots = [s for s in slots if _key(s.get("instrument_name") or "") == _key(slot_filter)]
+        else:
+            slots = [s for s in slots if s["slot_index"] == slot_filter]
 
     # Attach curated library profile (CSS / SCS / NOIRE) OR explicit unknown per slot
     for s in slots:
@@ -783,6 +791,9 @@ def _inspect_one_track(
         "rack_slots": public_slots,
         "controls": {
             "host_automation": host_params,
+            **({"slot_filter": slot_filter, "matched_slots": len(slots),
+                "host_automation_scope": "whole Kontakt instance, not individual instruments"}
+               if slot_filter is not None else {}),
             "nks_mapped_controls": nks_controls,
             "midi_and_velocity_controls": midi_controls,
             "keyswitches": keyswitches,
@@ -2133,7 +2144,7 @@ def run_kontakt_rack(
         slot = slot.strip()
         if slot.isdecimal():
             slot = int(slot)
-        elif not slot or action not in ("load_slot", "load_snapshot","set_routing") or mode == "append_slot":
+        elif not slot or action not in ("load_slot", "load_snapshot","set_routing","controls","inspect") or mode == "append_slot":
             raise ValueError("Use an exact title for replacement, snapshot or set_routing.")
     if not isinstance(slot, str) and (type(slot) is not int or slot < 1):
         raise ValueError("Use the one-based Kontakt slot number.")
@@ -2179,26 +2190,26 @@ def run_kontakt_rack(
         if action == "inspect":
             return _inspect_one_track(
                 studio, project_id, tinfo,
-                read_state=read_state,
+                read_state=read_state or isinstance(slot,str),
                 read_panel=read_panel,
                 param_limit=param_limit,
                 param_offset=param_offset,
                 query=query,
                 include_unbound=include_unbound,
-                slot_filter=slot if mode == "single_slot" else None,
+                slot_filter=slot if isinstance(slot,str) or mode == "single_slot" else None,
                 kind_filter=control_kind,
                 checkpoint=checkpoint,
             )
         if action == "controls":
             inv = _inspect_one_track(
                 studio, project_id, tinfo,
-                read_state=read_state,
+                read_state=read_state or isinstance(slot,str),
                 read_panel=read_panel,
                 param_limit=param_limit,
                 param_offset=param_offset,
                 query=query,
                 include_unbound=include_unbound,
-                slot_filter=slot if slot is not None and mode == "single_slot" else None,
+                slot_filter=slot if isinstance(slot,str) or mode == "single_slot" else None,
                 kind_filter=control_kind,
                 checkpoint=checkpoint,
             )

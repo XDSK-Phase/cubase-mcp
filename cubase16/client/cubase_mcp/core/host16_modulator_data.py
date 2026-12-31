@@ -61,8 +61,9 @@ def data_ids(s, plugin_id) -> dict | None:
         try:
             r = s.native(f"inspect_track_modulators:serial={native.rpartition('-')[2]}")
             cid = _instance_class(r, parsed)
-        except BridgeError:
-            pass
+        except BridgeError as exc:
+            if getattr(exc, "host_exited", False):
+                raise
         known = {**known, plugin_id: DATA.get(cid, {}) if cid is not None else None}
         s.turn.modulator_data = known
     return known[plugin_id]

@@ -3283,6 +3283,10 @@ static void apply(FILE* f,const char* op) {
 }
 } } // wr::note433
 
+namespace wr {
+#include "host16/host16_neon450.inc"
+} // namespace wr
+
 #include "host16/host16_modulators.inc"
 #include "host16/host16_op_levels.inc"   // R19-I: operation -> switch, level, state (inspect_write_ladder)
 #include "host16/host16_transaction.inc"   // lane transaction: one call = one undo step
@@ -3375,6 +3379,14 @@ static void emitEnabledOperations(FILE* f, int& enabled) {
         js(f,"apply_16_note_expression_values");
         if (enabled++) fputc(',', f);
         js(f,"apply_16_note_articulations");
+        if (enabled++) fputc(',', f);
+        js(f,"assign_track_expression_map");
+        if (enabled++) fputc(',', f);
+        js(f,"import_expression_map_file");
+        if (enabled++) fputc(',', f);
+        js(f,"load_track_preset_file");
+        if (enabled++) fputc(',', f);
+        js(f,"save_track_preset_file");
         if (enabled++) fputc(',', f);
         js(f,"apply_16_note_expression_initialize");
         if (enabled++) fputc(',', f);

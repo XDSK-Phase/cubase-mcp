@@ -140,7 +140,9 @@ struct Programs {
             if (!u.bind(7)) return "program_name_method_unverified";
             for (int i=w.offset;i<list.programCount && i-w.offset<w.limit;++i) {
                 if (!((i-w.offset)%64)) if (const char* why=s.checkpoint()) return why;
-                Name x; x.index=i; char16_t name[128]{};
+                Name x; x.index=i;
+                std::vector<char16_t> nameStorage(4096);
+                auto* name=nameStorage.data();
                 if (!u.call<GetName>(7,"getProgramName",[&](GetName fn,void* p){x.result=fn(p,w.list,i,name);}))
                     return "program_name_read_failed";
                 if (x.result!=0) complete=false;

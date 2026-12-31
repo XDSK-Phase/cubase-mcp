@@ -11,7 +11,7 @@ from .mailbox import BridgeError, ModalDialogUp
 from .prewrite_refusals import PreWriteRefusal
 
 WRITE = "edit_arranger_chain"
-APPEND, REPEATS = True, False
+APPEND, REPEATS = True, True
 
 
 def _chain(p, name):
@@ -58,7 +58,7 @@ def _plan(p, action, marker):
         try:
             if isinstance(row,dict) and ("entry_id" in row or "before_entry_id" in row):
                 if set(row)!={"entry_id","before_entry_id"}:
-                    raise ValueError("Use entry_id with before_entry_id to move a whole item, including its repeats.")
+                    raise ValueError("Use entry_id with before_entry_id to move a whole item, or entry_id with repeats to change repeat count.")
                 chain,item,section=_entry442(p,row["entry_id"])
                 other,anchor,destination=_entry442(p,row["before_entry_id"])
                 if chain!=other:
@@ -199,6 +199,9 @@ def _readback(p,raw,track,op,chain,section,entry,repeat):
     else:
         if merged or n!=entry or changed!=(previous!=actual) or not changed and actual!=repeat:
             return None
+        item=raw.get("item_ref")
+        if _ref(item):
+            out["entry_id"]=f"{p.id}.order.{ref}.item.{item}.{source}"
         out.update(requested_repeats=repeat, exact=actual==repeat)
     return out
 
@@ -218,7 +221,7 @@ def _chain_read435(s, target, checkpoint):
         raise BridgeError(why or "The current Arranger track was not available.",
                           outcome="not_submitted")
     result = dict(view[0], action="read", marker_type="arranger_chain", project_id=p.id,
-                  status="ok", read_only=True, request_id=str(raw.get("id")))
+                  status="ok", read_only=True, can_set_repeats=REPEATS, request_id=str(raw.get("id")))
     ref = raw["track_ref"]
     if not ref:
         return dict(result, chains=[], active_chain_id=None, entry_count=0)
@@ -245,31 +248,52 @@ def _resolve435(s, target, marker, checkpoint):
     import re
     from . import host16_arranger as sections
     p = s.project
+    if marker is None:
+        return None, target, None
     rows = marker if isinstance(marker,list) else [marker]
-    copies = names = False
+    copies = names = entry_repeats = has_move = has_repeats = False
     normal = []
-    for raw in rows:
+    for i, raw in enumerate(rows):
+        if isinstance(raw, dict) and "repeat_count" in raw:
+            if "repeats" in raw:
+                raise ValueError(f"marker[{i}]: pass repeats (not both repeats and repeat_count).")
+            raw = {**{k: v for k, v in raw.items() if k != "repeat_count"}, "repeats": raw["repeat_count"]}
+        if not REPEATS and isinstance(raw, dict) and "repeats" in raw:
+            raise ValueError(f"marker[{i}]: repeats is read-only here. Set an existing entry’s count in the "
+                             "Cubase Arranger Editor. append_count only adds plays at the end.")
         # Never interpret another project's ID (or a chain/item ID) as a name.
         if isinstance(raw,str) and not re.match(r"^[0-9]+\.[0-9]+\.",raw):
             raw = {"name":raw}
         if isinstance(raw,dict):
             copies |= "copy_entry_id" in raw
             names |= "name" in raw
+            has_move |= "before_entry_id" in raw
+            has_repeats |= ("repeats" in raw or "entry" in raw)
+            entry_repeats |= ("entry_id" in raw and "repeats" in raw)
         normal.append(raw)
-    if not (names or copies):
-        return marker,target,None
+    if has_move and has_repeats:
+        raise ValueError("Do not combine move_before with repeats edits in one marker batch; "
+                         "run move_before and repeats in separate calls so entry positions remain exact.")
+    if not (names or copies or entry_repeats):
+        return normal,target,None
 
     current = None
     entries = {}
-    if copies:
+    entry_index = {}
+    if copies or entry_repeats:
         view = _chain_read435(s,target,checkpoint)
         if view["status"]!="ok":
             raise BridgeError(view["error"], outcome="not_submitted")
-        if view["active_chain_id"] is None:
+        if copies and view["active_chain_id"] is None:
             raise ValueError("There is no active Arranger chain to append to.")
-        current = _chain(p,view["active_chain_id"])
-        entries = {row["entry_id"]:row for chain in view["chains"] for row in chain["entries"]
-                   if "entry_id" in row}
+        if view["active_chain_id"] is not None:
+            current = _chain(p,view["active_chain_id"])
+        for chain in view["chains"]:
+            cid = chain.get("id") or chain.get("chain_id")
+            for idx_e, row in enumerate(chain["entries"], 1):
+                if "entry_id" in row:
+                    entries[row["entry_id"]] = row
+                    entry_index[row["entry_id"]] = (cid, idx_e, row["section_id"])
     else:
         view = sections.handle(s,"read",track=f"{p.id}.{target}" if target else None,
                                checkpoint=checkpoint)
@@ -289,6 +313,15 @@ def _resolve435(s, target, marker, checkpoint):
         if isinstance(row,str):
             row = {"section_id":row}
         if isinstance(row,dict):
+            if "entry_id" in row and "repeats" in row:
+                if row.keys() - {"entry_id", "repeats"}:
+                    bad("Use {entry_id, repeats} without append_count, before_entry_id or other fields.")
+                key = row["entry_id"]
+                found = entry_index.get(key) if isinstance(key, str) else None
+                if found is None:
+                    bad("Use a current entry_id from markers_edit(action='read',marker_type='arranger_chain').")
+                cid, ord_idx, sec_id = found
+                row = {"chain_id": cid, "entry": ord_idx, "section_id": sec_id, "repeats": row["repeats"]}
             if "copy_entry_id" in row:
                 if row.keys()-{"copy_entry_id","chain_id"}:
                     bad("copy_entry_id keeps that entry's repeat count. Use section_id and append_count for a different count.")

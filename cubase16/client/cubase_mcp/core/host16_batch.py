@@ -264,6 +264,8 @@ def _one_by_one(session, commands: list[str]) -> dict:
         try:
             replies.append(dict(session.call(command)))
         except BridgeError as exc:
+            if getattr(exc, "host_exited", False):
+                raise
             replies.append({"ok": False, "error": str(exc)})
     good = sum(r.get("ok") is True for r in replies)
     named = next((r for r in replies if "id" in r), {})

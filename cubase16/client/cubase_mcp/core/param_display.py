@@ -49,7 +49,9 @@ def unit_names(session: MailboxSession, project: Project, plugin_id: str) -> dic
         return {}
     try:
         reply = session.call(f"{PROGRAM_LISTS_OP}:{_head(project, plugin_id)}")
-    except (BridgeError, ValueError):
+    except (BridgeError, ValueError) as exc:
+        if getattr(exc, "host_exited", False):
+            raise
         return {}
     if reply.get("ok") is not True or not _instance(reply, plugin_id):
         return {}
@@ -142,6 +144,8 @@ def parameter_values(session: MailboxSession, project: Project, plugin_id: str, 
     try:
         reply = session.call(wire)
     except BridgeError as exc:
+        if getattr(exc, "host_exited", False):
+            raise
         if "unknown" in str(exc).casefold() or "unsupported" in str(exc).casefold():
             return None
         raise
@@ -487,7 +491,9 @@ def _add_ranges(session: MailboxSession, project: Project, plugin_id: str, param
         try:
             reply = session.call(f"{VALUES_OP}:{_head(project, plugin_id)}:ids={','.join(str(int(i)) for i in part)}"
                                  f":format={enc}")
-        except (BridgeError, ValueError):
+        except (BridgeError, ValueError) as exc:
+            if getattr(exc, "host_exited", False):
+                raise
             continue
         if isinstance(reply, dict) and not _instance(reply, plugin_id):
             raise BridgeError("Plug-in instance changed during parameter read. Refresh plugins_read_slots.")
@@ -532,7 +538,9 @@ def _add_display_per_parameter(session: MailboxSession, project: Project, plugin
                     row["options"] = labels
             if text is None and steps == 0:
                 text = current_text(session, project, plugin_id, pid, float(norm))
-        except (BridgeError, ValueError):
+        except (BridgeError, ValueError) as exc:
+            if getattr(exc, "host_exited", False):
+                raise
             text = None
         if text is not None:
             row["display"] = text
@@ -634,7 +642,9 @@ def _lowest_end(session: MailboxSession, project: Project, plugin_id: str, param
     written and reported as clamped. The end is the one the plug-in itself shows with the lower number."""
     try:
         ends = _formats(session, project, plugin_id, parameter_id, [0.0, 1.0])
-    except BridgeError:
+    except BridgeError as exc:
+        if getattr(exc, "host_exited", False):
+            raise
         ends = []
     nums = [(_number(d), v, d) for v, d in ends if _number(d) is not None or _neg_inf(d)]
     nums = [(-float("inf") if _neg_inf(d) else n, v, d) for n, v, d in nums]
@@ -733,7 +743,9 @@ def _search_by_format(session: MailboxSession, project: Project, plugin_id: str,
             if cell is None:
                 break
             lo, hi = cell
-    except BridgeError:
+    except BridgeError as exc:
+        if getattr(exc, "host_exited", False):
+            raise
         return None
     if best is None:
         return None
@@ -779,7 +791,9 @@ def _scan_labels(session: MailboxSession, project: Project, plugin_id: str, para
     n = int(step_count) if step_count and 0 < int(step_count) <= 256 else SCAN_POINTS
     try:
         rows = _formats(session, project, plugin_id, parameter_id, [i / n for i in range(n + 1)])
-    except BridgeError:
+    except BridgeError as exc:
+        if getattr(exc, "host_exited", False):
+            raise
         return []
     if step_count and 0 < int(step_count) <= 256:
         return rows
@@ -801,7 +815,7 @@ def parse_many(session: MailboxSession, project: Project, plugin_id: str, texts:
     try:
         reply = parameter_values(session, project, plugin_id, sorted(clean), steps=True, parse=clean)
     except BridgeError as exc:
-        if "instance changed" in str(exc).casefold():
+        if getattr(exc, "host_exited", False) or "instance changed" in str(exc).casefold():
             raise
         return None
     except ValueError:

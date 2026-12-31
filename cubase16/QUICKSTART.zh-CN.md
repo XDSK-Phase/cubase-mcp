@@ -2,7 +2,7 @@
 
 [English](QUICKSTART.md) · [16 版客户端说明](README.md) · [安装与回退](native/INSTALL.zh-CN.md) · [仓库首页](../README.zh-CN.md)
 
-**客户端 0.10.0 适配 Windows x64 上的 Cubase Pro 16.0.5.174。** 请自行准备该版本的授权宿主。发行源码包含 Python 客户端和原生桥源码，桥需要在本机构建。另见[使用说明](../NOTICE.md)和[贡献者记录](../CONTRIBUTORS.md)。
+**客户端 0.10.1 适配 Windows x64 上的 Cubase Pro 16.0.5.174。** 请自行准备该版本的授权宿主。发行源码包含 Python 客户端和原生桥源码，桥需要在本机构建。另见[使用说明](../NOTICE.md)和[贡献者记录](../CONTRIBUTORS.md)。
 
 第一次可以直接请助手“找出两条都叫 Atlas 的采样器轨。各自用哪份采样，起止位置和音高包络是什么？先别改，也别播放。”助手可以在一个批次里读出轨道和乐器槽，再用通道 ID 区分同名实例。
 
@@ -79,12 +79,15 @@ Set-Location -LiteralPath .\native
 
 ## 实测范围
 
-标准版 full 列出 83 个工具。我们用 356 项具体操作记录覆盖范围。查看 [分项实测表](COVERAGE.md) 可以分清哪些操作有结果、哪些还缺证据。测试范围限 Windows x64 的 Cubase Pro 16.0.5.174。
+标准版 full 列出 83 个工具。查看 [分项实测表](COVERAGE.md) 可见原 356 项基线中 344 项已实机通过（334 项盲测 + 10 项补测），并单列 0.10.1 第一阶段新增的 7 项去重原生能力（轨道预设原生保存与无窗口直载、表情映射工程导入/指派/更换/解除，以及分轨队列停止后续文件）。测试范围限 Windows x64 的 Cubase Pro 16.0.5.174。
 
 - 只查工程身份时可用 `project_overview(identity_only=true)`。在一个批次里，后续步骤可以用 `${ctx.project_id}` 引用名为 ctx 的这一步。已有文件路径不代表没有新修改，普通概览中的 `project.document.modified` 才表示修改状态，未知时为 null。
-- 选择片段、做共享复制或粘合时，如果当前处在范围工具，服务可调用原生对象选择工具并保持它。粘合一个组之后，用 `${joined.merged_part_id}` 接着改新乐句。多个组看 `merged_part_ids`。
+- 选择片段、做共享复制或粘合时，如果当前处在范围工具或选中了标记，服务可自动切回对象选择并清理非片段选区，无需先手动点空白处。粘合一个组之后，用 `${joined.merged_part_id}` 接着改新乐句，多个组看 `merged_part_ids`。
+- `track_preset` 现支持原生保存 `.trackpreset` 文件与无窗口按文件直载（直接调用、`--background-only` 与 `cubase_batch` 行为一致），支持自动恢复同名多副本的独立内部编组路由，并兼容中文界面 Cubase 保存的预设文件。
+- `expression_map` 现支持将 `.expressionmap` 原生导入工程池并对单轨/多轨/`@selected` 进行指派、更换与解除；含已有奏法与持续方向（如 `Arco`）的片段现可直接写入多参数 Note Expression。
+- `markers_edit(marker_type="arranger_chain", action="edit")` 现支持按 `entry_id` 原位修改既有播放链条目的重复次数，并支持一步原生撤销。
 - 保存新副本时优先指定 `mode="headless_save_copy"` 和全新的 `target_path`。只给名称时使用已配置的工程输出目录。保留自动备份需先用 `--project-backup-source` 指定已有工程。
-- 实时电平与整段响度是两种读数。总响度表没有初始化时，可以主动选 `mixer_meters_read(scope="range_loudness", play_from="1:1", play_seconds=8)`，这会让 Cubase 导出这段供测量。
+- 实时电平与整段响度是两种读数。总响度表未初始化时会如实返回 `meter_initialized: false` 与 `silent: null`（不会误作静音）；整段测量请显式调用 `mixer_meters_read(scope="range_loudness", play_from="1:1", play_seconds=8)`。
 
 ## 可选功能
 

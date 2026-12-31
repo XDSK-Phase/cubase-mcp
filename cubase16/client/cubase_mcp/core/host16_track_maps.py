@@ -4,6 +4,8 @@ from .host16_context import _bound
 from .mailbox import BridgeError
 
 OP = "inspect_midi_track_routing"
+ASSIGN_OP = "assign_track_expression_map"
+IMPORT_OP = "import_expression_map_file"
 KINDS = {"MMidiTrackEvent":"midi", "MInstrumentTrackEvent":"instrument"}
 
 
@@ -352,3 +354,398 @@ def edit_notes433(studio,only,*,part,notes,project_id,checkpoint,directions=None
         result.update(history_ownership=owned,history_entry_is_ours=owned,one_host_undo_step=reply.get("one_host_undo_step") is True)
         if owned: result["undo_steps"]=1
     return result
+
+
+def _not_submitted_reply(reply):
+    if reply.get("ok") is not False or O.uncertain(reply):
+        return False
+    if reply.get("submitted") is False:
+        return True
+    return (reply.get("submitted") is None and reply.get("executed") is False
+            and reply.get("project_touched") is False and reply.get("host_calls_this_request") == 0)
+
+
+def _resolve_pool_choice(pool_maps, *, pool_ordinal=None, map=None, unassign=False):
+    if type(unassign) is not bool:
+        raise ValueError("unassign must be true or false.")
+    if unassign:
+        if pool_ordinal is not None or map is not None:
+            raise ValueError("Do not combine unassign=true with map or pool_ordinal.")
+        return 0, None
+    if pool_ordinal is None and map is None:
+        raise ValueError("Supply map (project pool name), pool_ordinal (1-based), or unassign=true.")
+    if not isinstance(pool_maps, list) or not pool_maps:
+        raise ValueError("The active project Expression Map pool is empty. Import a .expressionmap into the project first.")
+    if pool_ordinal is not None:
+        if type(pool_ordinal) is not int or not 1 <= pool_ordinal <= len(pool_maps):
+            raise ValueError(f"pool_ordinal must be between 1 and {len(pool_maps)} for the active project pool.")
+        chosen = pool_maps[pool_ordinal - 1]
+        if map is not None:
+            if not isinstance(map, str) or not map.strip() or "\x00" in map:
+                raise ValueError("map must be a non-empty Expression Map name.")
+            if chosen["name"] != map and chosen["name"].strip().casefold() != map.strip().casefold():
+                raise ValueError(f"pool_ordinal={pool_ordinal} refers to {chosen['name']!r}, not {map!r}.")
+        return chosen["pool_ordinal"], chosen["name"]
+    if not isinstance(map, str) or not map.strip() or "\x00" in map:
+        raise ValueError("map must be a non-empty Expression Map name.")
+    exact = [row for row in pool_maps if row["name"] == map]
+    if len(exact) == 1:
+        return exact[0]["pool_ordinal"], exact[0]["name"]
+    if len(exact) > 1:
+        raise ValueError(f"Ambiguous expression map name {map!r} ({len(exact)} exact matches in pool). Pass pool_ordinal.")
+    ci = [row for row in pool_maps if row["name"].strip().casefold() == map.strip().casefold()]
+    if len(ci) == 1:
+        return ci[0]["pool_ordinal"], ci[0]["name"]
+    if len(ci) > 1:
+        raise ValueError(f"Ambiguous expression map name {map!r} ({len(ci)} case-insensitive matches in pool). Pass pool_ordinal.")
+    names = [row["name"] for row in pool_maps]
+    raise ValueError(f"Expression map {map!r} is not in the active project pool. Available maps: {names}.")
+
+
+def assign(studio, s, *, track=None, tracks=None, scope=None, pool_ordinal=None, map=None,
+           unassign=False, project_id=None, checkpoint=None):
+    """Assign a verified project-pool Expression Map (or unassign) on MIDI / Instrument tracks."""
+    from . import batch_scope
+    from .host16_ladder import Ladder
+    if ASSIGN_OP not in s.only.enabled:
+        raise BridgeError("This bridge does not support assigning Expression Maps to tracks.", outcome="not_submitted")
+    if type(unassign) is not bool:
+        raise ValueError("unassign must be true or false.")
+    if unassign and (pool_ordinal is not None or map is not None):
+        raise ValueError("Do not combine unassign=true with map or pool_ordinal.")
+    if not unassign and pool_ordinal is None and map is None:
+        raise ValueError("Supply map (project pool name), pool_ordinal (1-based), or unassign=true.")
+    p = s.project
+    if project_id is not None and p.id != project_id:
+        raise ValueError("The active project differs from project_id.")
+    with batch_scope.fresh_reads():
+        directory = V._directory(s, checkpoint)
+        frame, nodes, _ = directory
+        if scope == "all":
+            if track is not None or tracks is not None:
+                raise ValueError("Use scope='all' without track or tracks.")
+            if frame.get("formal_track_traversal_complete") is not True:
+                raise BridgeError("Cubase could not identify all project tracks.", outcome="not_submitted")
+            refs = [ref for ref, n in nodes.items() if n.get("native_concrete_class") in KINDS]
+        else:
+            refs = V._targets(studio, p, directory, track, tracks, scope)
+            selected = track == "@selected" or tracks in ("@selected", ["@selected"], ("@selected",))
+            scope = "selection" if selected or (track is None and tracks is None) else "tracks"
+        if not refs:
+            raise ValueError("No target tracks selected or specified for Expression Map assignment.")
+        targets = []
+        for ref in refs:
+            node = nodes[ref]
+            cls = node.get("native_concrete_class")
+            kind = KINDS.get(cls) if isinstance(cls, str) else None
+            if not isinstance(cls, str) or node.get("native_concrete_class_verified") is False or kind is None:
+                raise ValueError(
+                    f"Track {p.id}.{ref} ({node.get('name')!r}, class={cls!r}) is not a MIDI or Instrument track. "
+                    "No Expression Map assignment was submitted."
+                )
+            chain = V._path(ref, directory)
+            targets.append((ref, node.get("name"), kind, chain))
+        if not unassign:
+            pool_obs = read_project(s, project_id=project_id, checkpoint=checkpoint)
+            if pool_obs.get("project_maps") is None:
+                raise BridgeError(
+                    f"Project Expression Map pool unavailable ({pool_obs.get('pool_issue')}). No assignment was submitted.",
+                    outcome="not_submitted",
+                )
+            target_ordinal, target_name = _resolve_pool_choice(
+                pool_obs["project_maps"], pool_ordinal=pool_ordinal, map=map, unassign=False
+            )
+            expected_hex = target_name.encode("utf-8").hex()
+        else:
+            target_ordinal, target_name, expected_hex = 0, None, None
+
+    ladder = Ladder(s.real, s.only, p)
+    ladder.stand_ready(ASSIGN_OP)
+
+    from .mailbox import ModalDialogUp
+    from .prewrite_refusals import PreWriteRefusal
+    results = []
+    any_submitted = False
+    unknown_stopped = False
+    busy_stopped = False
+    stop_reason = None
+    stop_dialogs = None
+    stop_error = None
+    for idx, (ref, name, kind, chain) in enumerate(targets):
+        if checkpoint:
+            checkpoint()
+        tid = f"{p.id}.{ref}"
+        tail = ":parents=" + ".".join(chain[:-1]) if len(chain) > 1 else ""
+        exp = f":expected_map_hex={expected_hex}" if expected_hex else ""
+        wire = f"{ASSIGN_OP}:{p.wire}:track_ref={ref}{tail}:pool_ordinal={target_ordinal}{exp}"
+        try:
+            reply = ladder.send(wire, writes=True, checkpoint=checkpoint, allow_raise=False)
+        except (BridgeError, ModalDialogUp, PreWriteRefusal) as exc:
+            is_modal = isinstance(exc, ModalDialogUp)
+            exc_reply = getattr(exc, "reply", None) if isinstance(exc, PreWriteRefusal) else None
+            outcome = "not_submitted" if is_modal else getattr(exc, "outcome", None)
+            if isinstance(exc, PreWriteRefusal):
+                from . import host16_contract as C
+                raw_exc = exc_reply if isinstance(exc_reply, dict) else {}
+                outcome = "unknown" if (C.executed(raw_exc) or O.uncertain(raw_exc)) else "not_submitted"
+            if outcome == "unknown":
+                raw = {"id": getattr(exc, "request_id", None), "error": str(exc)}
+                s.turn.hold(ASSIGN_OP, raw)
+                results.append(dict(track_id=tid, track_name=name, track_kind=kind, status="unknown",
+                                    outcome="unknown", result_unknown=True, automatic_retry_allowed=False,
+                                    do_not_replay=True,
+                                    request_id=str(exc.request_id) if getattr(exc, "request_id", None) else None,
+                                    error=str(exc)))
+                unknown_stopped = True
+                stop_error = str(exc)
+            else:
+                exc_busy = (is_modal or getattr(exc, "busy", False) is True
+                            or (isinstance(exc_reply, dict) and bool(exc_reply.get("busy") or exc_reply.get("busy_reason"))))
+                if not results and not exc_busy and not isinstance(exc, PreWriteRefusal):
+                    raise
+                stop_error = str(exc)
+                row_err = dict(track_id=tid, track_name=name, track_kind=kind,
+                               status="busy" if exc_busy else "not_submitted",
+                               outcome="not_submitted", submitted=False, changed=False,
+                               request_id=str(exc.request_id) if getattr(exc, "request_id", None) else None,
+                               error=stop_error)
+                if is_modal:
+                    busy_stopped = True
+                    stop_reason = "modal_dialog_open"
+                    stop_dialogs = exc.names
+                    row_err.update(busy=True, reason="modal_dialog_open", dialogs=exc.names)
+                elif exc_busy:
+                    busy_stopped = True
+                    stop_reason = (getattr(exc, "reason", None)
+                                   or (exc_reply.get("busy_reason") if isinstance(exc_reply, dict) else None)
+                                   or "host_busy")
+                    row_err.update(busy=True, reason=stop_reason)
+                results.append(row_err)
+            for r_ref, r_name, r_kind, _ in targets[idx + 1:]:
+                results.append(dict(track_id=f"{p.id}.{r_ref}", track_name=r_name, track_kind=r_kind, status="not_run"))
+            break
+        reply = reply if isinstance(reply, dict) else {}
+        rid = reply.get("id")
+        valid_scope = (type(rid) is int and rid > 0 and _bound(p, reply)
+                       and reply.get("operation", ASSIGN_OP) == ASSIGN_OP
+                       and reply.get("track_ref", ref) == ref
+                       and str(reply.get("active_root", p.root)).lower().removeprefix("0x") == p.root)
+        if valid_scope and _not_submitted_reply(reply):
+            stop_error = reply.get("error") or "Expression Map assignment refused before submission."
+            is_busy = bool(reply.get("busy") or reply.get("busy_reason"))
+            row_ns = dict(track_id=tid, track_name=name, track_kind=kind,
+                          status="busy" if is_busy else "not_submitted",
+                          outcome="not_submitted", submitted=False, changed=False, request_id=str(rid),
+                          error=stop_error)
+            if is_busy:
+                busy_stopped = True
+                stop_reason = reply.get("busy_reason") or stop_error
+                row_ns.update(busy=True, reason=stop_reason)
+            results.append(row_ns)
+            for r_ref, r_name, r_kind, _ in targets[idx + 1:]:
+                results.append(dict(track_id=f"{p.id}.{r_ref}", track_name=r_name, track_kind=r_kind, status="not_run"))
+            break
+        if (not valid_scope or reply.get("ok") is not True or reply.get("effect_verified") is not True
+                or O.uncertain(reply)):
+            s.turn.hold(ASSIGN_OP, reply)
+            stop_error = reply.get("error") or "Expression Map assignment outcome unconfirmed. Do not replay."
+            results.append(dict(track_id=tid, track_name=name, track_kind=kind, status="unknown",
+                                outcome="unknown", result_unknown=True, automatic_retry_allowed=False,
+                                do_not_replay=True, request_id=str(rid) if type(rid) is int and rid > 0 else None,
+                                error=stop_error, before=reply.get("before"), after=reply.get("after")))
+            unknown_stopped = True
+            for r_ref, r_name, r_kind, _ in targets[idx + 1:]:
+                results.append(dict(track_id=f"{p.id}.{r_ref}", track_name=r_name, track_kind=r_kind, status="not_run"))
+            break
+        submitted = reply.get("submitted") is True
+        changed = reply.get("changed") is True
+        if submitted:
+            any_submitted = True
+            s.turn.mutated = True
+        hist_obs = reply.get("history_observed") is True
+        raw_one = reply.get("one_host_undo_step")
+        raw_hc = reply.get("history_changed")
+        one_step = raw_one if hist_obs and type(raw_one) is bool else None
+        hist_changed = raw_hc if hist_obs and type(raw_hc) is bool else None
+        row_undo = 0 if not submitted else ((1 if one_step else 0) if one_step is not None else None)
+        results.append(dict(
+            track_id=tid,
+            track_name=name,
+            track_kind=reply.get("track_kind") or kind,
+            request_id=str(rid),
+            status="applied" if changed else "no_change",
+            submitted=submitted,
+            changed=changed,
+            already_at_target=reply.get("already_at_target") is True,
+            effect_verified=True,
+            before=reply.get("before"),
+            after=reply.get("after"),
+            one_host_undo_step=one_step,
+            history_changed=hist_changed,
+            history_observed=hist_obs,
+            undo_steps=row_undo,
+        ))
+
+    changed_count = sum(1 for r in results if r["status"] == "applied")
+    unchanged_count = sum(1 for r in results if r["status"] == "no_change")
+    all_ok = all(r["status"] in ("applied", "no_change") for r in results)
+    submitted_rows = [r for r in results if r.get("submitted") is True]
+    if unknown_stopped:
+        hist_obs_top = False
+        one_step_top = None
+        hist_changed_top = None
+        undo_top = None
+    elif not submitted_rows:
+        hist_obs_top = bool(results) and all_ok and all(r.get("history_observed") is True for r in results)
+        one_step_top = False
+        hist_changed_top = False
+        undo_top = 0
+    else:
+        hist_obs_top = all(r.get("history_observed") is True and r.get("undo_steps") is not None for r in submitted_rows)
+        one_step_top = (any(r.get("one_host_undo_step") is True for r in submitted_rows)
+                        if hist_obs_top else (True if any(r.get("one_host_undo_step") is True for r in submitted_rows) else None))
+        hist_changed_top = (any(r.get("history_changed") is True for r in submitted_rows)
+                            if hist_obs_top else (True if any(r.get("history_changed") is True for r in submitted_rows) else None))
+        undo_top = sum(r["undo_steps"] for r in submitted_rows) if hist_obs_top else None
+    if all_ok:
+        status = "applied" if changed_count else "no_change"
+    elif not any_submitted and not unknown_stopped:
+        status = "busy" if busy_stopped else "not_submitted"
+    else:
+        status = "incomplete"
+    out = dict(
+        action="assign",
+        project_id=p.id,
+        scope=scope,
+        unassign=unassign,
+        target_pool_ordinal=None if unassign else target_ordinal,
+        target_map_name=target_name,
+        native_path=ASSIGN_OP,
+        track_ids=V._ids(p, refs),
+        status=status,
+        changed_count=changed_count,
+        unchanged_count=unchanged_count,
+        effect_verified=all_ok,
+        results=results,
+        history_observed=hist_obs_top,
+        one_host_undo_step=one_step_top,
+        history_changed=hist_changed_top,
+        undo_steps=undo_top,
+        automatic_retry_allowed=False,
+    )
+    if unknown_stopped:
+        out["history_note"] = "Project undo history effect is unknown because an assignment outcome was unconfirmed. Do not replay."
+    elif any_submitted and hist_obs_top and one_step_top is False and hist_changed_top is False:
+        out["history_note"] = (
+            "Cubase's native MMidiTrack::setExpressionMap assignment does not add a project undo history step."
+        )
+    elif any_submitted and not hist_obs_top:
+        out["history_note"] = "Project undo history could not be observed for one or more tracks; undo_steps is unknown."
+    if busy_stopped:
+        out.update(busy=True, reason=stop_reason)
+        if stop_dialogs is not None:
+            out["dialogs"] = stop_dialogs
+    if stop_error:
+        out["error"] = stop_error
+    if unknown_stopped:
+        out.update(outcome="unknown", result_unknown=True, do_not_replay=True)
+    elif status in ("not_submitted", "busy"):
+        out["outcome"] = "not_submitted"
+    return out
+
+
+def import_project(studio, s, *, file_path, project_id=None, checkpoint=None):
+    """Import a local .expressionmap file into the active project's Expression Map pool."""
+    from pathlib import Path
+    from .host16_ladder import Ladder
+    if IMPORT_OP not in s.only.enabled:
+        raise BridgeError("This bridge does not support importing Expression Maps into the project.", outcome="not_submitted")
+    if not isinstance(file_path, str) or not file_path.strip() or "\x00" in file_path:
+        raise ValueError("Supply an existing local .expressionmap file_path.")
+    resolved = Path(file_path).expanduser().resolve()
+    if resolved.suffix.casefold() != ".expressionmap" or not resolved.is_file():
+        raise ValueError(f"Supply an existing .expressionmap file. Got {str(resolved)!r}.")
+    p = s.project
+    if project_id is not None and p.id != project_id:
+        raise ValueError("The active project differs from project_id.")
+    from collections import Counter
+    before_names: Counter = Counter()
+    pre_pool_observed = False
+    pre_pool_count: int | None = None
+    try:
+        pre_pool = read_project(s, project_id=project_id, checkpoint=checkpoint)
+        pool_rows = pre_pool.get("project_maps")
+        if isinstance(pool_rows, list):
+            for row in pool_rows:
+                if isinstance(row, dict) and isinstance(row.get("name"), str):
+                    before_names[row["name"]] += 1
+            pre_pool_observed = True
+            pre_pool_count = len(pool_rows)
+        elif pre_pool.get("pool_state") in ("empty", "absent", "empty_pool_observed", "pool_attribute_not_observed"):
+            pre_pool_observed = True
+            pre_pool_count = 0
+    except BridgeError:
+        pass
+    ladder = Ladder(s.real, s.only, p)
+    ladder.stand_ready(IMPORT_OP)
+    path_hex = str(resolved).encode("utf-8").hex()
+    base = dict(action="import_project", project_id=p.id, file_path=str(resolved), native_path=IMPORT_OP)
+    try:
+        reply = ladder.send(f"{IMPORT_OP}:{p.wire}:path_hex={path_hex}",
+                            writes=True, checkpoint=checkpoint, allow_raise=False)
+    except BridgeError as exc:
+        if exc.outcome != "unknown":
+            raise
+        raw = {"id": exc.request_id, "error": str(exc)}
+        s.turn.hold(IMPORT_OP, raw)
+        return O.unknown(raw, **base)
+    reply = reply if isinstance(reply, dict) else {}
+    rid = reply.get("id")
+    valid_scope = (type(rid) is int and rid > 0 and _bound(p, reply)
+                   and reply.get("operation", IMPORT_OP) == IMPORT_OP
+                   and str(reply.get("active_root", p.root)).lower().removeprefix("0x") == p.root)
+    if valid_scope and _not_submitted_reply(reply):
+        return dict(base, status="refused", outcome="not_submitted", submitted=False, request_id=str(rid),
+                    error=reply.get("error") or "Expression Map import refused before submission.",
+                    automatic_retry_allowed=False)
+    maps = reply.get("project_maps")
+    before = reply.get("pool_count_before")
+    after = reply.get("pool_count_after")
+    if (not valid_scope or reply.get("ok") is not True or reply.get("submitted") is not True
+            or O.uncertain(reply) or not isinstance(maps, list)
+            or type(before) is not int or type(after) is not int or after <= before or len(maps) != after):
+        s.turn.hold(IMPORT_OP, reply)
+        return O.unknown(reply, **base)
+    s.turn.mutated = True
+    added = None
+    added_note = None
+    if before == 0:
+        added = list(maps)
+    elif pre_pool_observed and pre_pool_count == before and sum(before_names.values()) == before:
+        remaining = Counter(before_names)
+        added = []
+        for row in maps:
+            nm = row.get("name") if isinstance(row, dict) else None
+            if isinstance(nm, str) and remaining[nm] > 0:
+                remaining[nm] -= 1
+            else:
+                added.append(row)
+    else:
+        added_note = (
+            "Pre-import pool snapshot was unavailable or differed from native pool_count_before; "
+            "compare project_maps directly rather than assuming all entries are new."
+        )
+    out = dict(
+        base,
+        status="applied",
+        submitted=True,
+        request_id=str(rid),
+        pool_count_before=before,
+        pool_count_after=after,
+        added_maps=added,
+        project_maps=maps,
+        automatic_retry_allowed=False,
+    )
+    if added_note:
+        out["added_maps_note"] = added_note
+    return out

@@ -14,7 +14,7 @@ from .track_preset_inventory import describe, snapshot, binding_changes
 from .track_preset_native import inspect_job, run_command
 from .preset_outputs import _same_bus_title
 from .preset_outputs import internal_outputs, _peer_cache, inspect_links305
-from ..core.host16_track_preset import served, wired, either
+from ..core.host16_track_preset import served, wired, either, direct_load450, LOAD_DIRECT
 
 read_routing = either(read_routing)
 
@@ -235,42 +235,90 @@ def _watch(studio, session, project, before, row, preview, timeout, checkpoint):
         delay = min(.55, delay * 1.6)
 
 
-def _load_one(studio, session, project, row, preview, stamp, timeout, checkpoint, previous, *, recent_peers=None):
+def _same_membership(a, b):
+    return (set(a["track_ids"]) == set(b["track_ids"])
+            and set(a["channel_ids"]) == set(b["channel_ids"])
+            and a["missing_prior_ids"] == b["missing_prior_ids"])
+
+
+def _saved_outputs_summary(preview):
+    links = dict(internal=[], external=[], unresolved=[], missing_metadata=[])
+    if not isinstance(preview, dict) or preview.get("status") != "available":
+        return links
+    for item in preview.get("tracks") or ():
+        i, dest = item["index"], item.get("output") or {}
+        scope = dest.get("scope")
+        if scope == "internal":
+            links["internal"].append(dict(index=i, target_index=dest["track_index"], name=dest.get("name")))
+        elif scope == "external":
+            links["external"].append(dict(index=i, name=dest.get("name")))
+        else:
+            links["unresolved" if dest else "missing_metadata"].append(i)
+    return links
+
+
+def _load_one(studio, session, project, row, preview, stamp, timeout, checkpoint, previous, *,
+              recent_peers=None, restore_outputs=True):
     path = row["path"]
+    if preview.get("status") == "available":
+        row["file_saved_outputs"] = _saved_outputs_summary(preview)
     _guard(session, project)
-    chosen = select_preset(session, project, path, timeout=timeout, checkpoint=checkpoint)
-    if chosen.get("status") != "selected":
-        row.update(browser=chosen, error=chosen.get("error") or "No exact MediaBay selection.")
-        if chosen.get("busy"):
-            row.update(busy=True, reason=chosen.get("reason"))
-        return
-    if not os.path.samefile(chosen["path"], path):
-        raise BridgeError("MediaBay selection does not identify the requested file.")
-    if chosen.get("activations"):
-        row["browser_activations"] = chosen["activations"]
-    if chosen.get("project_view"):
-        row["project_view_preserved_at_selection"] = True
-    before = snapshot(studio, session, project)
-    _guard(session, project)
-    if _stamp(path) != stamp:
-        raise BridgeError("Track preset changed during selection. Search for the current file again.")
-    row.update(status="incomplete", outcome="unknown", automatic_retry_allowed=False)
-    try:
-        job = run_command(session, project, "create", timeout=timeout,
-                          checkpoint=checkpoint, selection=chosen,
-                          remember=lambda ticket: setattr(studio, "_last_track_preset_job", ticket))
-    except (BridgeError, ModalDialogUp) as exc:
-        if isinstance(exc, ModalDialogUp) or exc.outcome == "not_submitted":
-            row.update(status="not_submitted", outcome="not_submitted")
-        raise
-    row["job"] = job
+    direct = project.supports(LOAD_DIRECT)
+    if direct:
+        row["load_method"] = "native_file_direct"
+        before = snapshot(studio, session, project)
+        _guard(session, project)
+        if _stamp(path) != stamp:
+            raise BridgeError("Track preset changed before native load. Search for the current file again.")
+        row.update(status="incomplete", outcome="unknown", automatic_retry_allowed=False)
+        try:
+            job = direct_load450(session, project, path, checkpoint=checkpoint)
+        except (BridgeError, ModalDialogUp) as exc:
+            if isinstance(exc, ModalDialogUp) or exc.outcome == "not_submitted":
+                row.update(status="not_submitted", outcome="not_submitted")
+            raise
+        row["native_load"] = job
+        if job.get("request_id"):
+            row["request_id"] = job["request_id"]
+    else:
+        row["load_method"] = "mediabay_command"
+        chosen = select_preset(session, project, path, timeout=timeout, checkpoint=checkpoint)
+        if chosen.get("status") != "selected":
+            row.update(browser=chosen, error=chosen.get("error") or "No exact MediaBay selection.")
+            if chosen.get("busy"):
+                row.update(busy=True, reason=chosen.get("reason"))
+            return
+        if not os.path.samefile(chosen["path"], path):
+            raise BridgeError("MediaBay selection does not identify the requested file.")
+        if chosen.get("activations"):
+            row["browser_activations"] = chosen["activations"]
+        if chosen.get("project_view"):
+            row["project_view_preserved_at_selection"] = True
+        before = snapshot(studio, session, project)
+        _guard(session, project)
+        if _stamp(path) != stamp:
+            raise BridgeError("Track preset changed during selection. Search for the current file again.")
+        row.update(status="incomplete", outcome="unknown", automatic_retry_allowed=False)
+        try:
+            job = run_command(session, project, "create", timeout=timeout,
+                              checkpoint=checkpoint, selection=chosen,
+                              remember=lambda ticket: setattr(studio, "_last_track_preset_job", ticket))
+        except (BridgeError, ModalDialogUp) as exc:
+            if isinstance(exc, ModalDialogUp) or exc.outcome == "not_submitted":
+                row.update(status="not_submitted", outcome="not_submitted")
+            raise
+        row["job"] = job
     if job.get("busy"):
         row.update(busy=True, reason=job.get("reason"))
     if job["state"] == "not_submitted" and not job.get("dispatch_attempted"):
         row.update(status="not_submitted", outcome="not_submitted", error=job.get("error"))
         return
     if job["state"] != "returned" or not job.get("dispatch_attempted"):
-        row.update(error=job.get("error") or "Load still pending. Use action='job' and inspect the project.")
+        if direct:
+            row.update(error=job.get("error") or
+                       "Direct native track preset load outcome is unknown. Inspect project_overview before loading again.")
+        else:
+            row.update(error=job.get("error") or "Load still pending. Use action='job' and inspect the project.")
         return
     inv, delta = _watch(studio, session, project, before, row, preview, timeout, checkpoint)
     if not delta["track_ids"] and not delta["channel_ids"]:
@@ -294,7 +342,7 @@ def _load_one(studio, session, project, row, preview, stamp, timeout, checkpoint
                 for i,j in saved.items()]
     closing = snapshot(studio, session, project)
     _guard(session, project)
-    if closing.delta(before) != delta:
+    if not _same_membership(closing.delta(before), delta):
         row.update(error="Track or mixer membership changed during verification.", closing=closing.delta(before))
         return
     claims = ()
@@ -307,7 +355,7 @@ def _load_one(studio, session, project, row, preview, stamp, timeout, checkpoint
                    changed_links=changed)
         row["issues"].append("native_links_changed_before_routing")
         return
-    if not job.get("error") and row["issues"] and _stamp(path) == stamp and job.get("native_result") == 0:
+    if restore_outputs and not job.get("error") and row["issues"] and _stamp(path) == stamp and job.get("native_result") == 0:
         options = {"recent_peers": recent_peers} if recent_peers is not None else {}
         internal_outputs(session, project, closing, row, preview, checkpoint, previous, create=True, **options)
         if row.get("unconfirmed_internal_output"):
@@ -331,7 +379,7 @@ def _load_one(studio, session, project, row, preview, stamp, timeout, checkpoint
             settled = snapshot(studio, session, project)
             final = settled.delta(before)
             _guard(session, project)
-            if final != delta:
+            if not _same_membership(final, delta):
                 row.update(error="Track or mixer membership changed after preset routing.", closing=final)
                 return
             if changed := binding_changes(closing, settled, delta, claimed_outputs=claims):
@@ -339,6 +387,17 @@ def _load_one(studio, session, project, row, preview, stamp, timeout, checkpoint
                            changed_links=changed)
                 row["issues"].append("native_links_changed_after_routing")
                 return
+    elif not restore_outputs:
+        row["restore_outputs_skipped"] = True
+        row["restored_internal_outputs"] = []
+    if direct:
+        row.setdefault("restored_internal_outputs", [])
+    if (not restore_outputs and not job.get("error") and _stamp(path) == stamp
+            and job.get("native_result") == 0 and row["issues"]
+            and all(i.endswith((":internal_output_unverified", ":ambiguous_bus_identity", ":external_output_unverified"))
+                    for i in row["issues"])):
+        row.update(status="applied", outcome="created_without_output_restore", outputs_restored=False)
+        return
     if job.get("error") or row["issues"] or _stamp(path) != stamp:
         row.update(error=job.get("error") or "New IDs observed. Preset topology could not be fully confirmed.")
         return
@@ -365,7 +424,7 @@ def _load_one(studio, session, project, row, preview, stamp, timeout, checkpoint
 
 
 
-def _load(studio, session, project, paths, previews, timeout, checkpoint):
+def _load(studio, session, project, paths, previews, timeout, checkpoint, *, restore_outputs=True, allow_mediabay=True):
     results, prior = [], {}
     reply = dict(project_id=project.id, status="applied", results=results, automatic_retry_allowed=False)
     for index, path in enumerate(paths, 1):
@@ -374,12 +433,18 @@ def _load(studio, session, project, paths, previews, timeout, checkpoint):
                    expected_track_count=preview.get("track_count"))
         results.append(row)
         try:
-            if not all(project.supports(op) for op in ("track_preset_native", "inspect_track_preset_job")):
-                raise BridgeError("This bridge does not advertise track_preset_native. "
-                                  "Use MediaBay to create the tracks or load the matching bridge.")
+            direct_ok = project.supports(LOAD_DIRECT)
+            if not direct_ok and not allow_mediabay:
+                raise BridgeError("Loading through MediaBay requires a foreground-capable profile.",
+                                  outcome="not_submitted")
+            if not (direct_ok or all(project.supports(op) for op in ("track_preset_native", "inspect_track_preset_job"))):
+                raise BridgeError("This bridge does not advertise native track preset loading. "
+                                  "Use MediaBay to create the tracks or load the matching bridge.",
+                                  outcome="not_submitted")
             # Repeated loads within one request already have a final refresh pass below.
             options = {"recent_peers": {}} if len(paths) == 1 and hasattr(type(session), "bound_project16") else {}
-            _load_one(studio, session, project, row, preview, stamp, timeout, checkpoint, prior, **options)
+            _load_one(studio, session, project, row, preview, stamp, timeout, checkpoint, prior,
+                      restore_outputs=restore_outputs, **options)
         except (BridgeError, ModalDialogUp, OSError, ValueError) as exc:
             _error(row, exc)
         finally:
@@ -390,7 +455,17 @@ def _load(studio, session, project, paths, previews, timeout, checkpoint):
                          error=row.get("error"), stopped_at=index,
                          recovery="Check job and new IDs first. Cubase owns undo. No automatic retry, track "
                                   "deletion, project switch or plug-in replacement was performed.")
-            if row["status"] == "not_submitted" and "browser" in row and "job" not in row:
+            if row["status"] == "not_submitted" and row.get("load_method") == "native_file_direct":
+                reply["recovery"] = ("Direct native track preset load stopped before submission. "
+                                     "No tracks were created for this instance. Resolve the refusal "
+                                     "and submit only the outstanding instances.")
+            elif row.get("load_method") == "native_file_direct" and row.get("outcome") != "new_ids_observed" and not row.get("restored_internal_outputs"):
+                rid_note = f" (request_id={row['request_id']})" if row.get("request_id") else ""
+                reply["recovery"] = (f"Direct native track preset load outcome is unknown{rid_note}. "
+                                     "Do not load the preset again blindly. Inspect current project tracks "
+                                     "with project_overview first. Cubase owns undo. No automatic retry, "
+                                     "track deletion, project switch or plug-in replacement was performed.")
+            elif row["status"] == "not_submitted" and "browser" in row and "job" not in row:
                 reply["recovery"] = ("MediaBay selection stopped before Create for this instance. "
                                      "There is no creation job for it. Resolve the selection issue "
                                      "and submit only the outstanding instances.")
@@ -411,7 +486,7 @@ def _load(studio, session, project, paths, previews, timeout, checkpoint):
     # The final creation can retarget a previous output. Check the earlier instances once,
     # with their own channel IDs. Refresh stale display caches for new homonyms
     # during load, so later inspect never needs a mutating prepare request.
-    if len(results) > 1 and reply["status"] == "applied":
+    if restore_outputs and len(results) > 1 and reply["status"] == "applied":
         try:
             bus_labels = [c["name"].strip().casefold() for instance in results for c in instance["channels"]
                           if c["role"] in ("GroupChannel", "FxChannel")]
@@ -462,7 +537,14 @@ def _load(studio, session, project, paths, previews, timeout, checkpoint):
 
 
 def exchange(studio, action="search", *, preset=None, roots=None, query="", preview=False, offset=0, limit=20,
-             track_ids=None, channel_ids=None, job_id=None, timeout=15., checkpoint=None):
+             track_ids=None, channel_ids=None, job_id=None, timeout=15., checkpoint=None,
+             output_path=None, tracks=None, overwrite=False, restore_outputs=True, allow_mediabay=True):
+    if output_path is not None or tracks is not None or overwrite:
+        raise ValueError("output_path, tracks and overwrite are only valid with action='save' on Cubase 16.")
+    if type(restore_outputs) is not bool:
+        raise ValueError("restore_outputs must be true or false.")
+    if restore_outputs is False and action != "load":
+        raise ValueError("restore_outputs is only valid with action='load'.")
     if action == "search":
         if (preset is not None and preview and not (query or track_ids or channel_ids or job_id)
                 and str(getattr(studio, "_session_host_version", lambda: "")()).partition(".")[0] == "16"):
@@ -471,7 +553,7 @@ def exchange(studio, action="search", *, preset=None, roots=None, query="", prev
             raise ValueError("Use query for search. Pass preset to load or inspect.")
         return search_track_presets(query, roots=roots, offset=offset, limit=limit, preview=preview)
     if action not in ("load", "inspect", "job"):
-        raise ValueError("Choose search, load, inspect or job.")
+        raise ValueError("Choose search, load, inspect, job, save or restore_outputs.")
     if query or preview or offset:
         raise ValueError("query, preview and offset are search options.")
     if action != "inspect" and (track_ids or channel_ids):
@@ -498,7 +580,8 @@ def exchange(studio, action="search", *, preset=None, roots=None, query="", prev
     with batch_scope.fresh_reads(), studio.mailbox.session() as session:
         project = active_project(session)
         if action == "load":
-            result = _load(studio, session, project, paths, previews, timeout, checkpoint)
+            result = _load(studio, session, project, paths, previews, timeout, checkpoint,
+                           restore_outputs=restore_outputs, allow_mediabay=allow_mediabay)
             if hasattr(type(session), "bound_project16"):
                 for item in result["results"]:
                     if "channels" in item:

@@ -2709,7 +2709,7 @@ static void handle(FILE* f,const char* wire) {
 // Not instantiated until a separately confirmed .174 adapter is supplied.
 // All Input references are equality keys only. Resolve in the current snapshot.
 namespace pr { namespace chain424 {
-static constexpr bool enableAppend=true,enableRepeats=false;
+static constexpr bool enableAppend=true,enableRepeats=true;
 using Frame=tr::order394::Frame394;
 using Chain=tr::order394::Chain;
 using Item=tr::order394::Item;
@@ -3262,15 +3262,15 @@ static void perform(FILE* f,const char* wire) {
         fputs(",\"chain_ref\":",f); harmony::hexId(f,r.list);
         fputs(",\"active_chain_ref\":",f); harmony::hexId(f,current.active);
         fputs(",\"section_ref\":",f); harmony::hexId(f,r.section);
-        if (op.op==Op::Append && r.changed) {
+        if ((op.op==Op::Append && r.changed) || op.op==Op::Repeats) {
             const auto* observedList=findList(current,r.list);
-            const auto* appended=observedList?itemAt(current,*observedList,r.entry):nullptr;
-            if (appended) {
+            const auto* observedItem=observedList?itemAt(current,*observedList,r.entry):nullptr;
+            if (observedItem) {
                 unsigned occurrences=0;
                 for (unsigned i=0;i<observedList->count;++i)
-                    if (current.items[observedList->first+i].ref==appended->ref) ++occurrences;
+                    if (current.items[observedList->first+i].ref==observedItem->ref) ++occurrences;
                 if (occurrences==1) {
-                    fputs(",\"item_ref\":",f); harmony::hexId(f,appended->ref);
+                    fputs(",\"item_ref\":",f); harmony::hexId(f,observedItem->ref);
                 }
             }
         }
@@ -3304,14 +3304,53 @@ struct BindAppend426 {
     }
 };
 
+struct BindRepeats451 {
+    uintptr_t target=0;
+    int32_t whole=0;
+    double fraction=0.0;
+    const char* prepare(const Operation& op) {
+        if (!op.trackPrimary || !op.list || !op.item || !op.sectionPrimary)
+            return "arranger_repeat_target_required";
+        if (!std::isfinite(op.repeats) || op.repeats<0.0 || op.repeats>=2147483648.0)
+            return "arranger_repeat_value_out_of_range";
+        if (!ae::is(op.list,0x42c3728) || !ae::is(op.item,0x42c3658) ||
+            !ae::holds(op.item+16,op.sectionPrimary))
+            return "arranger_repeat_item_identity_mismatch";
+        constexpr uintptr_t kSetRepeatRva=0x1c93e40;
+        constexpr size_t kSetRepeatLen=190;
+        constexpr uint64_t kSetRepeatFnv=0x83c996b7a2dc76edull;
+        target=state.base+kSetRepeatRva;
+        if (rc::imageClass(state.report.image,target)!=rc::AddressClass::ImageCode ||
+            rc::imageClass(state.report.image,target+kSetRepeatLen-1)!=rc::AddressClass::ImageCode)
+            return "arranger_repeat_unavailable";
+        static unsigned char body[kSetRepeatLen];
+        if (!rd(target,body,kSetRepeatLen) || cg::fnv1a64(body,kSetRepeatLen)!=kSetRepeatFnv)
+            return "arranger_repeat_pin_mismatch";
+        const double floored=std::floor(op.repeats);
+        whole=static_cast<int32_t>(floored);
+        fraction=op.repeats-floored;
+        return nullptr;
+    }
+    void issue(const Operation& op) {
+        using SetRepeat=void(__fastcall*)(void*,void*,void*,int32_t,double);
+        reinterpret_cast<SetRepeat>(callAddress(target))(reinterpret_cast<void*>(op.trackPrimary),
+                                                         reinterpret_cast<void*>(op.list),
+                                                         reinterpret_cast<void*>(op.item),
+                                                         whole,fraction);
+    }
+};
+
 struct BindExisting426 {
     BindAppend426 append;
+    BindRepeats451 repeats;
     const char* prepare(const Operation& op) {
         if (op.op==Op::Append) return append.prepare(op);
+        if (op.op==Op::Repeats) return repeats.prepare(op);
         return "arranger_order_action_unavailable";
     }
     void issue(const Operation& op) {
-        if (op.op==Op::Append) return append.issue(op);
+        if (op.op==Op::Append) append.issue(op);
+        else if (op.op==Op::Repeats) repeats.issue(op);
     }
 };
 static void handle(FILE* f,const char* wire) { perform<BindExisting426>(f,wire); }

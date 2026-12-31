@@ -2280,10 +2280,10 @@ def routing_read_available(only, name, args, kwargs) -> bool:
 
 
 def routing_read_route(name, studio, only, args, kwargs) -> dict:
-    from ..facade16 import _with_session
+    from ..facade16 import _with_session, _polish_routing_read
     a = _routing_args(*args, **kwargs)
-    return _with_session(studio, only, name, lambda s: routing_read(
-        s, a["target"], a["route"], a["send_number"], prepare=True, checkpoint=a["checkpoint"]))
+    return _polish_routing_read(_with_session(studio, only, name, lambda s: routing_read(
+        s, a["target"], a["route"], a["send_number"], prepare=True, checkpoint=a["checkpoint"])))
 
 
 def _routing_args(target, route, *, send_number=None, prepare_choices=True, checkpoint=None) -> dict:

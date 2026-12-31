@@ -469,6 +469,21 @@ def _copy_result16(out):
         if created:
             out.update(do_not_replay=True, retryable=False)
             out["copy_coverage"] = {"state":"incomplete", "copy_indices":affected}
+            # Only a stage after an applied creation proves that this
+            # Part was made. The user may since have changed or removed it.
+            ids = [c["part_id"] for c in out.get("copies", ()) if c.get("part_id")]
+            item = stopped if many else out
+            coverage = out["copy_coverage"]
+            if (item and item.get("new_part_id") and item.get("failed_stage")
+                    and item["failed_stage"] not in ("part_create", "source")):
+                ids.append(item["new_part_id"])
+                counts = None
+                if item.get("destination_counts_read"):
+                    counts = {key:item.get(key + "_copied") for key in ("notes", "controls", "lane_events")}
+                coverage.update(unfinished_part_id=ids[-1], destination_counts=counts,
+                                inspect={"tool":"midi_read_notes", "part":ids[-1]})
+            if ids:
+                coverage.update(created_part_ids=ids, created_part_count=len(ids))
     _score_receipt304(out, [*rows, out] if many else rows, stopped, missed, affected)
     return out
 

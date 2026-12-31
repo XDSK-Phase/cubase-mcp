@@ -331,7 +331,10 @@ def _expression_owners(info):
     # Keep the native event IDs and parent indices available. Do not modify the
     # captured packet in place; a batched consumer may still inspect the original.
     points = [dict(p) for p in info["points"]]
+    note_start = {n["id"]: n.get("project_start_tick", n.get("start_tick")) for n in info.get("notes") or () if isinstance(n, dict) and "id" in n}
     direct = 0
+    observed_ids = {}
+    value_points = []
     for i, p in enumerate(points):
         ix = p["parent_point_index"]
         parent = points[ix] if 0 <= ix < i else None
@@ -339,14 +342,34 @@ def _expression_owners(info):
         if p["node_kind"] == "container":
             continue
         p["point_id"] = p["event_id"]
-        if parent is None or parent["class"] != "MidiStreamArticulation" or parent["note_id"] != p["note_id"]:
-            continue
-        p["stream_id"] = parent["event_id"]
-        raw = p.get("native_note_expression_parameter_u32")
-        if (p["class"] == "MNoteChangeEvent" and parent["parent_point_index"] == -1
-                and type(raw) is int and 0 <= raw <= 0xffffffff):
-            direct += 1
-    info.update(points=points, direct_native_change_count=direct)
+        if parent is not None and parent["class"] == "MidiStreamArticulation" and parent["note_id"] == p["note_id"]:
+            p["stream_id"] = parent["event_id"]
+            raw = p.get("native_note_expression_parameter_u32")
+            if (p["class"] == "MNoteChangeEvent" and parent["parent_point_index"] == -1
+                    and type(raw) is int and 0 <= raw <= 0xffffffff):
+                p["parameter_id"] = raw
+                direct += 1
+                observed_ids[raw] = None
+        vp = {
+            "point_id": p["point_id"],
+            "note_id": p["note_id"],
+            "parameter_id": p.get("parameter_id", p.get("native_note_expression_parameter_u32")),
+            "normalized_value": p.get("normalized_value"),
+            "stored_native_position": p.get("stored_native_position"),
+            "stream_id": p.get("stream_id"),
+        }
+        if p["note_id"] in note_start and note_start[p["note_id"]] is not None:
+            vp["note_start_tick"] = note_start[p["note_id"]]
+        value_points.append(vp)
+    info.update(points=points, value_points=value_points, direct_native_change_count=direct,
+                observed_parameter_ids=list(observed_ids),
+                value_point_summary={
+                    "value_point_count": len(value_points),
+                    "container_count": info.get("container_count"),
+                    "observed_parameter_ids": list(observed_ids),
+                    "time_note": ("stored_native_position is note-relative native units; pass musical position "
+                                  "or {'project_tick': ...} to note_expression_edit. Unknown VST3 parameter names are not guessed."),
+                })
 
 
 def _point_values(info, entry):
@@ -686,6 +709,13 @@ def note_expression_read(studio, only, *, part=None, channel=None, include_catal
                         and isinstance(att.get("native_class_family"),str)):
                     owner_info.update(track=att["track_ref"], kind=att["native_class_family"])
                     result["track_id_at_part_read"] = project.id + "." + owner_info["track"]
+            if result.get("complete") and result.get("value_point_count") == 0:
+                result["observed_parameter_ids"] = []
+                result["parameter_id_example"] = dict(
+                    parameter_id=0, tested_on="Cubase 16.0.5.174", scope="native_storage_only",
+                    usage=("Choose a note_id." if result["note_count"] else "Create or select a MIDI note first.")
+                          + " Use note_expression_edit(action='initialize') with part, note_id, "
+                            "parameter_id=0 and points=[{position, normalized}]. Plugin meaning is unverified.")
             out.update(project_id=project.id, part_expression=result)
             if not result["complete"]:
                 out["status"] = "incomplete"

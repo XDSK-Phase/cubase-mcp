@@ -145,6 +145,10 @@ def verify_wav_against_baseline(
         "owner": owner if match else None,
         "attempt": attempt if match else None,
         "caller_terminal": terminal if match else "UNKNOWN",
+        "requested_terminal": terminal,
+        **({"terminal_note": "Caller context differs from the baseline." if mismatch else
+            "To associate a terminal signal, supply the same nonempty owner and attempt on baseline and verify."}
+           if not match and terminal != "UNKNOWN" else {}),
         "host_success_verified": False,
     }
     if baseline.existed:
@@ -275,12 +279,14 @@ class WavBaselineStore:
     def __init__(self, max_entries: int = 128) -> None:
         self._entries: dict[str, WavBaseline] = {}
         self._max_entries = max_entries
+        self._exports = {}
 
     def capture(self, path: str | Path, *, owner: str | None = None, attempt: str | None = None) -> dict[str, Any]:
         b = capture_wav_baseline(path, owner=owner, attempt=attempt)
         if len(self._entries) >= self._max_entries:
             oldest = next(iter(self._entries))
             del self._entries[oldest]
+            self._exports.pop(oldest, None)
         self._entries[b.baseline_id] = b
         return {
             "baseline_id": b.baseline_id,
@@ -291,6 +297,32 @@ class WavBaselineStore:
             "ready_for_new_export": not b.existed,
             "warning": "Destination already exists and will be refused by verify()." if b.existed else None,
         }
+
+    def awaiting(self, path):
+        return tuple(key for key, b in self._entries.items() if not b.existed and b.path == path)
+
+    def observe_export(self, keys, target, project_id, out):
+        if (out.get("status") != "completed" or out.get("ok") is not True or out.get("verification_issues")
+                or not out.get("request_id") or type(out.get("job_id")) is not int
+                or not isinstance(out.get("target_path"), str) or Path(out["target_path"]) != target):
+            return
+        product = out.get("product_at_finish")
+        if not isinstance(product, dict) or product.get("readable") is not True:
+            return
+        digest = product.get("sha256")
+        if not isinstance(digest, str) or len(digest) != 64:
+            return
+        evidence = {"project_id": project_id, "request_id": str(out["request_id"]), "job_id": out["job_id"],
+                    "sha256": digest.lower(), "frames": product.get("frames"), "bytes": product.get("bytes"),
+                    "channels": product.get("channels"), "sample_rate": product.get("sample_rate"),
+                    "bits_per_sample": product.get("bits")}
+        for key in keys:
+            b = self._entries.get(key)
+            if b and not b.existed and b.path == target:
+                if key in self._exports and self._exports[key] != evidence:
+                    self._exports[key] = None  # multiple receipts for the same path
+                else:
+                    self._exports[key] = evidence
 
     def verify(
         self,
@@ -305,4 +337,19 @@ class WavBaselineStore:
             raise ValueError(
                 f"Unknown baseline_id {baseline_id!r}. Capture a baseline with action='baseline' before exporting."
             )
-        return verify_wav_against_baseline(b, owner=owner, attempt=attempt, terminal=terminal)
+        result = verify_wav_against_baseline(b, owner=owner, attempt=attempt, terminal=terminal)
+        if baseline_id not in self._exports:
+            return result
+        evidence = self._exports[baseline_id]
+        if evidence is None:
+            result["export_comparison"] = {"match": None, "reason": "multiple_export_receipts_for_path"}
+        elif result.get("file") != "NEW_STRUCTURALLY_COMPLETE":
+            result["export_comparison"] = {"match": None, "reason": "no_complete_new_wav"}
+        else:
+            checked = [k for k in ("sha256", "frames", "bytes", "channels", "sample_rate", "bits_per_sample")
+                       if evidence.get(k) is not None and result.get(k) is not None]
+            differences = [k for k in checked if result[k] != evidence[k]]
+            result["export_comparison"] = {
+                "basis": "same_session_product_at_finish", "match": not differences if "sha256" in checked else None,
+                "checked": checked, "differences": differences, **evidence}
+        return result

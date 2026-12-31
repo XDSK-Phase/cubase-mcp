@@ -167,10 +167,14 @@ def _split_steps(out, scope):
     owners = getattr(scope, "_step_aliases222", None) or {}
     at = {str(i): place for place, own in owners.items() for i in own or ()}
     dedicated = _split_track309(out, owners) if ids and owners else {}
+    expanded = {s.get("step") for s in out.get("steps") or () if isinstance(s, dict) and s.get("items")}
     rows = []
     for request_id in ids:
-        place = at.get(str(request_id))
-        rows.insert(0, {**({"step": place[0]} if place else {}), **_registered_hint222(request_id), **dedicated.get(place,{})})
+        place = getattr(scope, "_registered_places447", {}).get(str(request_id)) or at.get(str(request_id))
+        where = {"step": place[0]} if place else {}
+        if place and place[0] in expanded:
+            where["item"] = place[1]
+        rows.insert(0, {**where, **_registered_hint222(request_id), **dedicated.get(place,{})})
     return rows
 
 

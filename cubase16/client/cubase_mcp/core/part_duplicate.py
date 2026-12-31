@@ -529,6 +529,8 @@ def populate(studio, created: dict, receipt: dict, music: Music, include_control
                 raise BridgeError("The active project changed before reading the copied Part.")
             observed = (read_music(session, target, include_controls, verify_seconds=True)
                         if music.linear_edges else read_music(session, target, include_controls))
+        if hasattr(music, "insert_flags"):
+            result["destination_counts_read"] = True
         result.update(notes_copied=len(observed.notes), controls_copied=len(observed.controls),
                       lane_events_copied=len(observed.lanes))
         mapped = [(c, v, ch, roundtrips.get(t, t)) for c, v, ch, t in music.controls]

@@ -2,7 +2,7 @@
 
 **English** · [简体中文](CHANGELOG.zh-CN.md) · [Upgrade and rollback](docs/UPGRADE-2.0.md) · [Test results](docs/VALIDATION.md)
 
-All versions below target **Cubase Pro 15.0.30.287 on Windows x64**. The table links to each GitHub release or early source preview. Headings link to the changes since the previous version. Dates use UTC.
+All versions below target **Cubase Pro 15.0.30.287 on Windows x64**. For **Cubase Pro 16.0.5.174** (`0.10.1`), see [cubase16/CHANGELOG.md](cubase16/CHANGELOG.md). The table links to each GitHub release or early source preview. Headings link to the changes since the previous version. Dates use UTC.
 
 | Version | Main change | `full` tools | Public bridge ID | Fixes |
 | --- | --- | ---: | --- | ---: |

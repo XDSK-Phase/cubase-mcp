@@ -777,14 +777,24 @@ def _acknowledge(studio, only, action, *, category=None, command=None, allow_unv
 def _listing(s):
     """The receipts of the other families as before; an open plug-in result comes first, because it blocks them too."""
     from .host16_audio_recovery import inspect
+    checked = ["plugin_slot", "audio_event", "wav_import"]
+    handles = ("Checks unsettled plug-in slot, audio-event, and WAV-import receipts only. "
+               "MIDI, track, mixer, and timeline edits report status inline or via project_history(request_id=...).")
     mine = open_receipt(s)
     if mine is None:
-        return inspect(s)
+        res = inspect(s)
+        if isinstance(res, dict):
+            res = {**res, "checked_scopes": checked, "handles_receipts": handles}
+            if res.get("status") == "no_open_audio_receipt":
+                res.setdefault("note", "No open plug-in, audio-event, or WAV-import receipt is pending. "
+                                       "Read-only check; no recovery action was executed.")
+        return res
     try:
         others = inspect(s)
     except (BridgeError, ValueError) as exc:
         others = {"error": str(exc)}
-    out = {"project_id": s.project.id, "read_only": True, "submitted": False, "scope": "plugin_slot", "status": "receipt_open",
+    out = {"project_id": s.project.id, "read_only": True, "submitted": False, "scope": "plugin_slot",
+           "checked_scopes": checked, "handles_receipts": handles, "status": "receipt_open",
            "pending_receipt": mine, "do_not_replay": True}
     return out if others.get("status") == "no_open_audio_receipt" else {**out, "other_receipts": others}
 

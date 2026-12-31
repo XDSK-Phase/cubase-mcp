@@ -54,7 +54,8 @@ def _new_points(session, project, only, points, parameter_id, initialize):
             point = AgentNoteExpressionPointInput.model_validate(point)
         pid = point.parameter_id if initialize and point.parameter_id is not None else parameter_id
         if type(pid) is not int or not 0 <= pid <= 0xffffffff:
-            raise ValueError(f"points[{len(parsed)}] requires a native parameter_id here or at the top level.")
+            raise ValueError(f"points[{len(parsed)}] requires a native parameter_id here or at the top level. "
+                             "First curve example on Cubase 16.0.5.174: parameter_id=0 (native storage only).")
         if not initialize and point.parameter_id is not None and point.parameter_id != parameter_id:
             override = True  # As in 15, only initialize selects its parameter per point.
         parsed.append((point.position,pid,point.normalized))
@@ -95,7 +96,8 @@ def plan(session, project, only, census, kwargs, action):
     if not isinstance(note,str) or not NE._HANDLE.fullmatch(note):
         raise ValueError("Supply a note_id from the target Part.")
     if not initialize and (type(param) is not int or not 0 <= param <= 0xffffffff):
-        raise ValueError("Supply the top-level native parameter_id.")
+        raise ValueError("Supply the top-level native parameter_id. See part_expression.observed_parameter_ids "
+                         "or, for an empty note, part_expression.parameter_id_example in note_expression_read.")
     prior = {p["event_id"] for p in census["points"]} | {n["note_id"] for n in census["notes"]}
     if new_param and deleted:
         raise ValueError("add_parameter does not support simultaneous deletes.")

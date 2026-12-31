@@ -187,10 +187,11 @@ def routed16(name: str, *, first: bool = False):
                             active_project(session)
                     except ReadChainOnly as exc:
                         only = exc
-            if name == "track_preset" and (args[0] if args else kwargs.get("action")) == "restore_outputs":
+            if name == "track_preset" and (args[0] if args else kwargs.get("action")) in ("restore_outputs", "save"):
+                act_tp = args[0] if args else kwargs.get("action")
                 only = _census16(self)
                 if only is None:
-                    raise BridgeError("restore_outputs requires an active Cubase 16 project. No routing was sent.",
+                    raise BridgeError(f"{act_tp} requires an active Cubase 16 project. Nothing was sent.",
                                       outcome="not_submitted")
             if name == "undo_edit" and kwargs.get("request_id") is not None:
                 from .core.host16_receipts import CONSUMED
@@ -322,7 +323,7 @@ def routed16(name: str, *, first: bool = False):
 # W11 Glue. Keep the entire selection compare/exchange and stage inside a single
 # native operation. No select-on-failure fallback, no unscoped retain or undo.
 def _glue16(view, parts, *, checkpoint=None):
-    from .core.host import active_project, checked, track_rows_wire, midi_parts, selected_clips
+    from .core.host import active_project, checked, track_rows_wire, midi_parts, clip_edit_selection449
     from .core.host16_context import _bound
     from .core.batch_scope import fresh_reads
     from .adapters.track_ops import resolve_audio_events
@@ -343,9 +344,10 @@ def _glue16(view, parts, *, checkpoint=None):
             midi = {p.id: p for p in available}
             if len(audio) != len(events) or len(midi) != len(available):
                 raise ValueError("Ambiguous project clip IDs.")
-            old, other = selected_clips(session, available, audio, project)
+            old, other, suffix449 = clip_edit_selection449(
+                session, available, audio, project, keep=False, glue=True, checkpoint=checkpoint)
             if old is None or other is None:
-                raise ValueError("Current project clip selection is incomplete.")
+                raise ValueError('Glue was not submitted. The current selection includes an unrecognized object outside track-level MIDI/audio clips, markers, cycle markers, and arranger sections. Do not repeat the batch. If replacing the current selection is intended, choose Object Selection (arrow) in the Project window, click empty space in the event area to deselect objects, then select only the intended clips. Refresh their IDs with arrangement_read before continuing.')
         containers = {k for k,v in events.items() if v["typed_content_identity"]["kind"] == "audio_part"}
         def items(seq):
             return ";".join(seq) or "none"
@@ -356,7 +358,7 @@ def _glue16(view, parts, *, checkpoint=None):
                 + items(midi[k].path + "," + midi[k].ref for k in old)
                 + ":expected_audio=" + a(False)
                 + ":parts=" + items(p.path + "," + p.ref for p in targets)
-                + ":audio_events=none:expected_audio_parts=" + a(True) + ":audio_parts=none")
+                + ":audio_events=none:expected_audio_parts=" + a(True) + ":audio_parts=none" + suffix449)
         reply = session.native(wire, writes=True, checkpoint=checkpoint)
         return _glue_result16(project, targets, reply, _bound(project, reply))
 
@@ -366,6 +368,11 @@ def _glue_result16(project, targets, reply, bound):
     rid = str(reply.get("id") or "")
     row.update(project_id=project.id, source_part_ids=[p.id for p in targets],
                request_id=rid or None, status="incomplete", merged_part_id=None)
+    if (reply.get("error") == "current_selection_contains_objects_outside_requested_clip_scope"
+            and reply.get("submitted") is False and reply.get("submit_count") == 0
+            and reply.get("project_touched") is False and not reply.get("result_unknown")):
+        row.update(native_error=reply["error"], automatic_retry_allowed=False,
+                   error='Glue was not submitted. A selected object is unrecognized (outside track-level MIDI/audio clips, markers, cycle markers, and arranger sections). Do not repeat the batch. If replacing the current selection is intended, choose Object Selection (arrow) in the Project window, click empty space in the event area to deselect objects, then select only the intended clips. Refresh their IDs with arrangement_read before continuing.')
     merged = reply.get("merged_Part_id")
     expected = [p.ref for p in targets]
     def valid(ref):
@@ -1613,11 +1620,98 @@ def mixer_send_edit(studio, only, channel, send_number, *, enabled=None, level_d
     return {**out, "clamped": clamp} if clamp else out
 
 
+_MIDI_PORT_NOISE = frozenset((
+    "native_vtable_rva", "flags_hex", "native_string_flags_hex", "raw_code_units_hex",
+    "counter_is_current_WinMM_ordinal_or_persistent_identity",
+))
+
+
+def _trim_midi_noise(obj):
+    if isinstance(obj, list):
+        return [_trim_midi_noise(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _trim_midi_noise(v) for k, v in obj.items() if k not in _MIDI_PORT_NOISE}
+    return obj
+
+
+def _summarize_midi_track_row(row):
+    if not isinstance(row, dict) or "track_id" not in row:
+        return row
+    def port_brief(p):
+        if not isinstance(p, dict):
+            return p
+        out = {}
+        for k in ("display_name", "name", "destination_kind", "instrument_track_id",
+                  "instrument_track_name", "plugin_id", "port_ref"):
+            if p.get(k) is not None:
+                out[k] = p[k]
+        inner = p.get("port")
+        nsn = p.get("native_stored_name")
+        if "name" not in out and isinstance(nsn, dict) and isinstance(nsn.get("label"), str) and nsn["label"]:
+            out["name"] = nsn["label"]
+        elif "name" not in out and isinstance(inner, dict):
+            ins = inner.get("native_stored_name")
+            if inner.get("name"):
+                out["name"] = inner["name"]
+            elif isinstance(ins, dict) and isinstance(ins.get("label"), str) and ins["label"]:
+                out["name"] = ins["label"]
+        return out
+    mi = row.get("midi_input")
+    in_conns = (mi.get("connections") or []) if isinstance(mi, dict) else []
+    cur_dests = row.get("current_destinations")
+    if cur_dests is None and isinstance(row.get("midi_output"), dict):
+        cur_dests = row["midi_output"].get("connections") or []
+    summary = {
+        "track_id": row.get("track_id"),
+        "output_channel": row.get("output_channel"),
+        "current_input": [port_brief(c) for c in in_conns],
+        "current_destinations": [port_brief(c) for c in (cur_dests or ())],
+        "available_inputs": [port_brief(c) for c in (row.get("available_input_ports") or ())],
+    }
+    if "available_destinations" in row:
+        summary["available_destinations"] = [port_brief(c) for c in (row.get("available_destinations") or ())]
+    cleaned = _trim_midi_noise(row)
+    return {"summary": summary, **cleaned}
+
+
+def _polish_midi_routes(res):
+    if not isinstance(res, dict):
+        return res
+    if isinstance(res.get("tracks"), list):
+        return {**res, "tracks": [_summarize_midi_track_row(r) for r in res["tracks"]]}
+    return _summarize_midi_track_row(res)
+
+
+def _polish_route_item(item):
+    if not isinstance(item, dict):
+        return item
+    out = {}
+    for k in ("channel_id", "route_id", "route", "send_number", "current", "send_state", "live_send_count", "menu"):
+        if k in item:
+            out[k] = item[k]
+    for k, v in item.items():
+        if k == "native_menu" or k in out:
+            continue
+        out[k] = v
+    return out
+
+
+def _polish_routing_read(res):
+    if not isinstance(res, dict):
+        return res
+    if isinstance(res.get("sends"), list):
+        return {**res, "sends": [_polish_route_item(s) for s in res["sends"]]}
+    if isinstance(res.get("channels"), list):
+        return {**res, "channels": [_polish_routing_read(c) for c in res["channels"]]}
+    return _polish_route_item(res)
+
+
 def _read_midi_routes(studio, only, track, mode):
     from .core import host16_p4 as P
     # Resolve all IDs or unique track names once, use one independently scoped graph per track.
-    return _with_session(studio, only, "midi_routing_read" if mode else "routing_read",
-                         lambda s: studio._midi_routing_targets(s, s.project, track, lambda ref: P.midi(s, ref, mode)))
+    res = _with_session(studio, only, "midi_routing_read" if mode else "routing_read",
+                        lambda s: studio._midi_routing_targets(s, s.project, track, lambda ref: P.midi(s, ref, mode)))
+    return _polish_midi_routes(res)
 
 
 def midi_routing_read(studio, only, track, *, mode="vst_instrument"):
@@ -1661,7 +1755,7 @@ def routing_read(studio, only, target, route, *, send_number=None, prepare_choic
         return _read_midi_routes(studio, only, target, None)
     if route not in ("input", "output", "send"):
         raise ValueError("Use input, output, send or midi_track.")
-    return _with_session(studio, only, "routing_read", lambda s: M.routing_read(s, target, route, send_number))
+    return _polish_routing_read(_with_session(studio, only, "routing_read", lambda s: M.routing_read(s, target, route, send_number)))
 
 
 def routing_set(studio, only, channel, route, destination, *, send_number=None, checkpoint=None):

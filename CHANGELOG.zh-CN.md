@@ -2,7 +2,7 @@
 
 [English](CHANGELOG.md) · **简体中文** · [升级与回退](docs/UPGRADE-2.0.md#中文升级说明) · [实测记录](docs/VALIDATION.md)
 
-以下版本均适配 **Windows x64 的 Cubase Pro 15.0.30.287**。点击表内版本号可查看发布页或早期源码，点击下方各版本标题可对比上一版的改动。日期按 UTC 记录。
+以下版本均适配 **Windows x64 的 Cubase Pro 15.0.30.287**。**Cubase Pro 16.0.5.174**（`0.10.1`）更新日志见 [cubase16/CHANGELOG.zh-CN.md](cubase16/CHANGELOG.zh-CN.md)。点击表内版本号可查看发布页或早期源码，点击下方各版本标题可对比上一版的改动。日期按 UTC 记录。
 
 | 版本 | 主要变化 | `full` 工具数 | 公开版原生桥 ID | 修复数 |
 | --- | --- | ---: | --- | ---: |

@@ -149,7 +149,11 @@ def audition(view,scope,*,channel=None,offset=0,limit=32,samples=1,sample_interv
     if play_from is None or play_seconds is None:
         raise ValueError("Give play_from and play_seconds together.")
     if scope not in ("channels","both"):
-        raise ValueError("Live audition needs channel meters. Use scope='range_loudness' for offline LUFS.")
+        raise ValueError(
+            "Live audition with play_from/play_seconds supports scope='channels' or scope='both' (not 'master_loudness'). "
+            "Use scope='range_loudness' with play_from and play_seconds for offline BS.1770 LUFS/True Peak, "
+            "or call scope='master_loudness' without play_from/play_seconds while Cubase is playing with Meter/Loudness open."
+        )
     if type(samples) is not int or not 1<=samples<=3:
         raise ValueError("samples must be 1..3.")
     asked_seconds=float(play_seconds)

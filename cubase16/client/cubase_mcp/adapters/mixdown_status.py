@@ -40,8 +40,106 @@ def observing_export(studio, project_id: str, status_token: str | None):
             _watching[studio].pop(key, None)
 
 
-def studio_observation(studio, project_id: str | None, status_token: str | None) -> dict:
-    """Read the native mapping only. Never perform a mailbox read, poll or dialog action."""
+def _stop_api():
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    for name, args, ret in (
+        ("CreateEventW", (ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR), wintypes.HANDLE),
+        ("OpenEventW", (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR), wintypes.HANDLE),
+        ("SetEvent", (wintypes.HANDLE,), wintypes.BOOL),
+        ("WaitForSingleObject", (wintypes.HANDLE, wintypes.DWORD), wintypes.DWORD),
+        ("CloseHandle", (wintypes.HANDLE,), wintypes.BOOL),
+    ):
+        fn = getattr(api, name)
+        fn.argtypes, fn.restype = args, ret
+    return api
+
+
+def _stop_name(project_id, token, request):
+    return f"Local\\CubaseMCP.StemRemainder.v1.{project_id}.{token}.{request}"
+
+
+def _remainder_event(project_id, token, request, *, signal):
+    """Only the producer creates the event. An observer cannot create one."""
+    try:
+        api = _stop_api()
+        event = api.OpenEventW(0x0002 if signal else SYNCHRONIZE, False, _stop_name(project_id, token, request))
+        if not event:
+            return False
+        try:
+            return bool(api.SetEvent(event)) if signal else api.WaitForSingleObject(event, 0) == WAIT_TIMEOUT
+        finally:
+            api.CloseHandle(event)
+    except (OSError, AttributeError):
+        return False
+
+
+class _Remainder:
+    def __init__(self, project_id, token):
+        self.project_id, self.token = project_id, token
+        self.api = self.event = None
+        self.requested = False
+
+    def offer(self, request, command):
+        if f":status_token={self.token}:" not in command:
+            return
+        # The existing ladder can raise a level on a proven preflight
+        # refusal. It owns that decision. Follow the actual request ID.
+        if self.event:
+            self.finish()
+        if self.requested:
+            return
+        try:
+            self.api = _stop_api()
+            name = _stop_name(self.project_id, self.token, request)
+            ctypes.set_last_error(0)
+            handle = self.api.CreateEventW(None, True, False, name)
+            if handle and ctypes.get_last_error() == 183:  # do not adopt an existing object
+                self.api.CloseHandle(handle)
+            else:
+                self.event = handle
+        except (OSError, AttributeError):
+            pass  # observation unavailable, leave native export alone
+
+    def finish(self):
+        if self.event:
+            try:
+                self.requested = self.api.WaitForSingleObject(self.event, 0) == 0
+            finally:
+                self.api.CloseHandle(self.event)
+                self.event = None
+
+
+@contextmanager
+def remaining_window(session, project_id, token, enabled):
+    """The event exists only while a non-final file is in the local writer."""
+    window = _Remainder(project_id, token)
+    if not enabled:
+        yield window
+        return
+    prior = getattr(session, "_stem_remainder", None)
+    session._stem_remainder = window
+    try:
+        yield window
+    finally:
+        session._stem_remainder = prior
+        window.finish()
+
+
+def studio_observation(studio, project_id: str | None, status_token: str | None, *,
+                       job_id=None, stop_after_request_id=None) -> dict:
+    """Observe the read-only host mapping. Only an explicit stop can signal a client event."""
+    stopping = stop_after_request_id is not None
+    supplied = project_id is not None and status_token is not None
+    if stopping and (type(job_id) is not int or job_id <= 0 or
+                     not isinstance(stop_after_request_id, str) or
+                     re.fullmatch(r"[1-9][0-9]{0,19}", stop_after_request_id) is None):
+        raise ValueError("Pass stop_remaining_args from mixdown_status, including the current job and request IDs.")
+    if stopping and (project_id is None) != (status_token is None):
+        raise ValueError("For a scoped stop pass both project_id and status_token from this export.")
+    missed = {"status": "unknown", "busy": None, "in_flight_cancel_supported": False,
+              "ok": False, "cancel_applied": False, "remaining_stop_signaled": False,
+              "job_id": job_id, "error": "no_matching_live_stem_remainder",
+              "next": "No stop sent. Check the original batch reply. Never replay an uncertain export."}
     from ..core.mailbox import BridgeError
 
     expected = getattr(studio.mailbox, "expected_project_id", None)
@@ -52,11 +150,37 @@ def studio_observation(studio, project_id: str | None, status_token: str | None)
             candidates = [(pid, tok) for pid, tok in _watching.get(studio, {}).values()
                           if project_id in (None, pid) and expected in (None, pid) and status_token in (None, tok)]
         if len(candidates) != 1:
+            if stopping:
+                return missed
             return {"status": "unknown", "busy": None, "in_flight_cancel_supported": False,
                     "failure": "no_unique_active_export_in_this_session",
                     "next": "Use the exact project_id and status_token or mixdown_poll with the returned job_id."}
         project_id, status_token = candidates[0]
-    return observe_mixdown_status(project_id, status_token)
+    observed = observe_mixdown_status(project_id, status_token)
+    request = observed.get("request_id")
+    if job_id is not None and (type(job_id) is not int or job_id <= 0 or
+            (job_id != observed.get("job_id") and str(job_id) != request)):
+        if stopping:
+            return missed
+        return {"project_id": project_id, "job_id": job_id, "status": "unknown", "busy": None,
+                "in_flight_cancel_supported": False, "failure": "no_matching_live_export_job",
+                "next": "Check the original job result. Do not restart the export."}
+    live = (observed.get("project_id") == project_id and observed.get("busy") is True
+            and type(observed.get("job_id")) is int and observed["job_id"] > 0 and request)
+    if stopping:
+        if not live or job_id != observed["job_id"] or request != stop_after_request_id:
+            return missed
+        if not _remainder_event(project_id, status_token, request, signal=True):
+            return missed
+        return {**observed, "ok": True, "remaining_stop_signaled": True,
+                "cancel_applied": False, "stop_scope": "unstarted_channels_in_this_call",
+                "next": "Stop requested for later files only. Check the original batch for stopped_between_files and not_attempted. The current file can finish."}
+    if live and _remainder_event(project_id, status_token, request, signal=False):
+        args = {"action": "mixdown_cancel", "job_id": observed["job_id"], "stop_after_request_id": request}
+        if supplied:
+            args.update(project_id=project_id, status_token=status_token)
+        observed = {**observed, "stop_remaining_args": args}
+    return observed
 
 
 def validate_token(value: str) -> str:
@@ -148,7 +272,12 @@ def observe_mixdown_status(project_id: str, status_token: str) -> dict:
     finally:
         api.CloseHandle(process)
     phase, request, job, _ = second
+    from time import time_ns
+    now_ns = time_ns()
+    age = round((now_ns - request) / 1e9, 3) if 10**18 <= request <= now_ns else None
     return {
+        "progress": {"basis": "phase_only", "phase": PHASES[phase],
+                     "approx_request_age_seconds": age, "percent": None, "eta_seconds": None},
         "project_id": project_id,
         "status": PHASES[phase],
         "busy": phase < 4,

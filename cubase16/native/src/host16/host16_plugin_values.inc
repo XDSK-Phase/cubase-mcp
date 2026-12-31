@@ -97,9 +97,22 @@ struct Session {
         using Fn=double(*)(void*,uint32_t);
         return call<Fn>(pc::kGet,"getParamNormalized",[&](Fn fn,void* p){value=fn(p,id);});
     }
+    // String128 has 128 UTF-16 units including the terminator. Some
+    // controllers also clear the next unit. Never give the plug-in the
+    // caller's stack array. Reuse private storage, one buffer per Session.
+    std::vector<char16_t> textBuffer447{};
+    unsigned textExtra447=0;
     bool format(uint32_t id,double norm,char16_t* out,int32_t& result) {
         using Fn=int32_t(*)(void*,uint32_t,double,char16_t*);
-        return call<Fn>(pv::kFormat,"getParamStringByValue",[&](Fn fn,void* p){result=fn(p,id,norm,out);});
+        if (textBuffer447.empty()) textBuffer447.resize(4096);
+        auto* scratch=textBuffer447.data();
+        std::fill_n(scratch,128,char16_t{});
+        scratch[128]=char16_t(0xffff);
+        if (!call<Fn>(pv::kFormat,"getParamStringByValue",[&](Fn fn,void* p){result=fn(p,id,norm,scratch);}))
+            return false;
+        if (scratch[128]!=char16_t(0xffff)) ++textExtra447;
+        std::copy_n(scratch,128,out);
+        return true;
     }
     bool parse(uint32_t id,char16_t* text,double& out,int32_t& result) {
         using Fn=int32_t(*)(void*,uint32_t,char16_t*,double*);
@@ -293,6 +306,7 @@ static void read(FILE* f,const char* op,Reader& reader,Scope* observation=nullpt
         static_cast<unsigned long long>(q.epoch),q.wire.section.c_str());
     reader.emit(f,q.wire);
     if (observation) observation->emit(f);
+    if (sdk.textExtra447) fprintf(f,",\"formatter_extended_buffer_writes\":%u",sdk.textExtra447);
     emitCalls(f);
     fputs(",\"references\":{\"acquired\":true,\"released\":true},\"write_attempted\":false,\"setter_called\":false,\"writes_performed\":false,\"project_touched\":false,\"project_saved\":false,\"host_calls_this_request\":0,",f);
     emitPLevel(f); fputs(",\"host_verified_on_build\":false}",f);

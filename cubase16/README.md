@@ -2,7 +2,7 @@
 
 This client targets Cubase Pro **16.0.5.174**. Use a separate environment for each major version. Both clients import as `cubase_mcp`. Read the repository [notice](../NOTICE.md) and [credits](../CONTRIBUTORS.md). Supply your own licensed installation. This source tree contains no DAW, prebuilt bridge, SDK, plug-in, commercial preset or project template.
 
-[中文快速接入](QUICKSTART.zh-CN.md) · [First run](QUICKSTART.md) · [Tested scope and limitations](COVERAGE.md)
+[中文快速接入](QUICKSTART.zh-CN.md) · [First run](QUICKSTART.md) · [Tested scope and limitations](COVERAGE.md) · [Changelog (EN)](CHANGELOG.md) · [更新日志 (ZH)](CHANGELOG.zh-CN.md)
 
 ## Install the client
 

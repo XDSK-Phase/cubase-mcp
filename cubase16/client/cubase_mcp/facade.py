@@ -4731,7 +4731,7 @@ class CubaseStudio:
             project = active_project(session)
             # Replace at the object level exactly once. A group may also
             # select audio. Do not clear audio before submitting this request.
-            if (not audio_requested and parts and not add and project.supports("set_project_clip_selection")
+            if (not audio_requested and parts is not None and not add and project.supports("set_project_clip_selection")
                     and project.supports("clip_selection_audio_parts_v1")):
                 audio_requested = True
                 audio_events = []
@@ -4817,6 +4817,10 @@ class CubaseStudio:
                 clips.setdefault("selected_audio_part_ids", None)
                 clips.setdefault("selected_audio_item_ids", None)
                 out["audio_selection"] = clips
+                if (parts_only16 and clips.get("submitted") is False and
+                        str(clips.get("error")).startswith("Current selection is incomplete or contains other project objects.")):
+                    out.update(submitted=False, automatic_retry_allowed=False,
+                               error="Clip selection was not submitted. " + clips["error"] + " " + 'Do not repeat the batch or try to clear this with project_select. If replacing the current selection is intended, choose Object Selection (arrow) in the Project window, click empty space in the event area to deselect objects, then select only the intended clips. Refresh their IDs with arrangement_read before continuing.')
                 if target_parts is not None:
                     out["part_selection"] = {k: clips[k] for k in (
                         "project_id", "status", "request_id", "requested_part_ids", "selected_part_ids",
@@ -10533,8 +10537,8 @@ class CubaseStudio:
             try:
                 try:
                     out = search()
-                except BridgeError:
-                    if not direct:
+                except BridgeError as exc:
+                    if not direct or getattr(exc, "host_exited", False):
                         raise
                     current_id, refreshed = self._current_plugin_id(session, project, plugin_id)
                     if current_id == plugin_id:
@@ -10542,6 +10546,8 @@ class CubaseStudio:
                     plugin_id = current_id
                     out = search()
             except BridgeError as exc:
+                if getattr(exc, "host_exited", False):
+                    raise
                 # Blind r32: a plugin_id whose last part was guessed. Same instance in that slot -> answer for it.
                 # Deploy 33: any failure - the same instance is also looked for in other slots / a re-issued channel.
                 same, current = self._same_instance_plugin_id(session, project, plugin_id)
@@ -10557,7 +10563,9 @@ class CubaseStudio:
                     peek = search_plugin_parameters(session, project, plugin_id, query="", automatable_only=False,
                                                     include_hidden=include_hidden, offset=0, limit=6)
                     titles = [str(p.get("title") or "") for p in peek.get("parameters") or []]
-                except (BridgeError, ValueError):
+                except (BridgeError, ValueError) as exc:
+                    if getattr(exc, "host_exited", False):
+                        raise
                     titles = []
             if any(_HALION_SLOT_TITLE.match(t) for t in titles):
                 out["note"] = _HALION_PARAMETER_NOTE
@@ -10593,6 +10601,8 @@ class CubaseStudio:
                 try:
                     listing = _published_parameters(session, project, plugin_id, None)
                 except BridgeError as exc:
+                    if getattr(exc, "host_exited", False):
+                        raise
                     listing, listing_error = None, exc
                 if not listing and _PLUGIN_ID_RE.fullmatch(plugin_id or ""):
                     # The listing is unreadable under this id (_published_parameters answers None for that, it does
@@ -10640,6 +10650,8 @@ class CubaseStudio:
             try:
                 out = dict(set_plugin_parameters(session, project, plugin_id, writes, checkpoint))
             except (BridgeError, ValueError) as exc:
+                if getattr(exc, "host_exited", False):
+                    raise
                 if not isinstance(exc, BridgeError) and "instance" not in str(exc):
                     raise
                 if isinstance(exc, BridgeError) and (getattr(exc, "outcome", None) != "not_submitted"
@@ -14704,27 +14716,31 @@ class CubaseStudio:
 
     def track_preset(self, action: str = "search", *, preset=None, roots=None, query="", preview=False,
                      offset=0, limit=20, track_ids=None, channel_ids=None, job_id=None,
-                     timeout=15., checkpoint=None) -> dict:
-        """Search local files or load one or more new track sets via Cubase MediaBay."""
+                     timeout=15., checkpoint=None, output_path=None, tracks=None,
+                     overwrite: bool = False, restore_outputs: bool = True, allow_mediabay: bool = True) -> dict:
+        """Search local files, natively save/load multi-track presets, inspect or restore outputs."""
         from .adapters.track_preset_ops import exchange
         return exchange(self, action, preset=preset, roots=roots, query=query, preview=preview, offset=offset,
                         limit=limit, track_ids=track_ids, channel_ids=channel_ids, job_id=job_id,
-                        timeout=timeout, checkpoint=checkpoint)
+                        timeout=timeout, checkpoint=checkpoint, output_path=output_path, tracks=tracks,
+                        overwrite=overwrite, restore_outputs=restore_outputs, allow_mediabay=allow_mediabay)
 
     def expression_map(
         self, action: str = "read", *, file_path: str | None = None,
         slots=None, edits=None, output_path: str | None = None, in_place: bool = False,
         source_sha256: str | None = None, track_delay_ms: float | None = None,
-        note_shift_ms: float | None = None, track=None, tracks=None, scope=None, project_id=None, pool_ordinal=None, part=None, notes=None, directions=None, checkpoint=None,
+        note_shift_ms: float | None = None, track=None, tracks=None, scope=None, project_id=None,
+        pool_ordinal=None, map: str | None = None, unassign: bool = False,
+        part=None, notes=None, directions=None, checkpoint=None,
     ) -> dict:
-        """File readback and setup-window observation are separate from an active track binding."""
+        """File readback, project pool inspection/import, live track assignment and articulation editing."""
         if directions is not None and action!="edit_directions":
             raise ValueError("Use directions with action='edit_directions'.")
         if action in ("edit_notes","edit_directions"):
             if action=="edit_directions" and (directions is None or notes is not None):
                 raise ValueError("Use part and directions, not notes, for independent directions.")
-            if in_place or any(v is not None for v in (file_path,slots,edits,output_path,source_sha256,
-                                                      track_delay_ms,note_shift_ms,track,tracks,scope,pool_ordinal)):
+            if in_place or unassign or any(v is not None for v in (file_path,slots,edits,output_path,source_sha256,
+                                                      track_delay_ms,note_shift_ms,track,tracks,scope,pool_ordinal,map)):
                 raise ValueError("edit_notes uses the current map of part. Supply notes and optionally project_id.")
             from . import facade16
             from .core import host16_track_maps
@@ -14734,6 +14750,31 @@ class CubaseStudio:
             return host16_track_maps.edit_notes433(self,only,part=part,notes=notes,directions=directions,project_id=project_id,checkpoint=checkpoint)
         if part is not None or notes is not None:
             raise ValueError("part and notes need action='edit_notes'.")
+        if action == "import_project":
+            if in_place or unassign or any(v is not None for v in (slots,edits,output_path,source_sha256,
+                                                      track_delay_ms,note_shift_ms,track,tracks,scope,pool_ordinal,map)):
+                raise ValueError("import_project takes file_path and optional project_id.")
+            from . import facade16
+            from .core import host16_track_maps
+            only = facade16._census16(self)
+            if only is None:
+                raise BridgeError("Importing an Expression Map into the active project requires Cubase 16.", outcome="not_submitted")
+            return facade16._with_session(self, only, "expression_map", lambda s: host16_track_maps.import_project(
+                self, s, file_path=file_path, project_id=project_id, checkpoint=checkpoint))
+        if action == "assign":
+            if in_place or any(v is not None for v in (file_path,slots,edits,output_path,source_sha256,
+                                                       track_delay_ms,note_shift_ms)):
+                raise ValueError("assign binds a project-pool Expression Map to existing MIDI/Instrument tracks. Use track/tracks/scope with map, pool_ordinal, or unassign=true.")
+            from . import facade16
+            from .core import host16_track_maps
+            only = facade16._census16(self)
+            if only is None:
+                raise BridgeError("Assigning an Expression Map to a track requires Cubase 16.", outcome="not_submitted")
+            return facade16._with_session(self, only, "expression_map", lambda s: host16_track_maps.assign(
+                self, s, track=track, tracks=tracks, scope=scope, pool_ordinal=pool_ordinal,
+                map=map, unassign=unassign, project_id=project_id, checkpoint=checkpoint))
+        if map is not None or unassign:
+            raise ValueError("Use map and unassign with action='assign'.")
         if action == "read_project":
             if in_place or any(v is not None for v in (file_path,slots,edits,output_path,source_sha256,
                                                         track_delay_ms,note_shift_ms,track,tracks,scope)):
@@ -14746,7 +14787,7 @@ class CubaseStudio:
             return facade16._with_session(self, only, "expression_map", lambda s: host16_track_maps.read_project(
                 s,project_id=project_id,pool_ordinal=pool_ordinal,checkpoint=checkpoint))
         if pool_ordinal is not None:
-            raise ValueError("Use pool_ordinal with action='read_project'.")
+            raise ValueError("Use pool_ordinal with action='read_project' or action='assign'.")
         if action == "read_track":
             if in_place or any(v is not None for v in (file_path,slots,edits,output_path,source_sha256,
                                                         track_delay_ms,note_shift_ms)):
@@ -14759,7 +14800,7 @@ class CubaseStudio:
             return facade16._with_session(self, only, "expression_map", lambda s: host16_track_maps.read(
                 self,s,track=track,tracks=tracks,scope=scope,project_id=project_id,checkpoint=checkpoint))
         if any(v is not None for v in (track,tracks,scope,project_id)):
-            raise ValueError("For live track maps use expression_map(action='read_track').")
+            raise ValueError("For live track maps use expression_map(action='read_track') or action='assign'.")
         if action in ("setup_state", "open_setup"):
             if (in_place or any(v is not None for v in (file_path, slots, edits, output_path, source_sha256,
                                                         track_delay_ms, note_shift_ms))):
@@ -14861,7 +14902,10 @@ class CubaseStudio:
         if action == "verify":
             if not baseline_id:
                 raise ValueError("action='verify' requires baseline_id returned by action='baseline'.")
-            return self.wav_baselines.verify(baseline_id, owner=owner, attempt=attempt, terminal=terminal)
+            result = self.wav_baselines.verify(baseline_id, owner=owner, attempt=attempt, terminal=terminal)
+            if path and Path(path) != Path(result["path"]):
+                result["path_note"] = "Verified the baseline path shown in the result. The supplied path differs."
+            return result
         if not path:
             raise ValueError("action='inspect' requires path (.wav).")
         return inspect_wav_file(path)
@@ -15557,6 +15601,7 @@ class CubaseStudio:
         status_token: str | None = None,
         project_id: str | None = None,
         expect_sound: bool | None = None,
+        stop_after_request_id: str | None = None,
         track: str | None = None,
         render_type: RenderInPlaceType | None = None,
         mute_source_events: bool = True,
@@ -15574,6 +15619,11 @@ class CubaseStudio:
             bit_depth = str(bit_depth)
         if channel_limit is not None and (channels is None or type(channel_limit) is not int or channel_limit < 1):
             raise ValueError("Use a positive channel_limit with channels for separate WAVs.")
+        if stop_after_request_id is not None:
+            if action != "mixdown_cancel" or channels is not None:
+                raise ValueError("Use stop_after_request_id with mixdown_cancel and the observed job_id.")
+            return studio_observation(self, project_id, status_token, job_id=job_id,
+                                      stop_after_request_id=stop_after_request_id)
         batch_deadline = stems.deadline() if channels is not None else None
         if channels is not None and action != "mixdown_start":
             raise ValueError("Use channels with action='mixdown_start'.")
@@ -15587,7 +15637,7 @@ class CubaseStudio:
         elif action == "render_in_place" and render_type is None:
             render_type = "dry"
         if action == "mixdown_status":
-            return studio_observation(self, project_id, status_token)
+            return studio_observation(self, project_id, status_token, job_id=job_id)
         if action in ("mixdown_start", "render_in_place"):
             self._close_cached_browsers()
         defaults: dict[str, str] = {}
@@ -15668,7 +15718,7 @@ class CubaseStudio:
                     raise ValueError("Use this export's exact job_id, project_id and status_token.")
             out = poll_pending_export(Path(self.mailbox.root), job_id, observe_dialogs=self._export_dialogs,
                                       expect_sound=expect_sound)
-            if out.get("terminal") is True and pending is not None and pending.guard is not None:
+            if out.get("terminal") is True and not out.get("host_exited") and pending is not None and pending.guard is not None:
                 pending.guard.finish_late(out, self, pending.project_id)
             return out
         if project_id is not None and action != "mixdown_start":
@@ -15874,6 +15924,8 @@ class CubaseStudio:
                     if guard.stopped and getattr(exc, "outcome", None) != "unknown":
                         guard.finish({}, self, session, project, checkpoint)
                     raise
+                if started.get("host_exited"):
+                    return started
                 if signal_path is not None and started.get("status") == "completed":
                     path_read = started.get("signal_path") or {}
                     if path_read.get("applied") is not True or path_read.get("after", signal_path) != signal_path:
@@ -17029,6 +17081,15 @@ class CubaseStudio:
                         )
             window_view["visible_bar_min"] = est_min
             window_view["visible_bar_max"] = visible_bars[-1] if visible_bars else None
+            window_view["visible_range_verified"] = bool(visible_bars)
+            if not visible_bars:
+                loc_clause = (" and original locators were restored" if locators_restored is True
+                              else " (locators were left at the requested range)" if locators_restored is None and use_range
+                              else "")
+                window_view["visible_range_note"] = (
+                    f"Zoom command ran{loc_clause}, but visible ruler bar numbers "
+                    "could not be read from the window capture."
+                )
             window_view["lower_zone_visible"] = lower_after
             window_view["capture_path"] = cap_path
             if use_range and visible_bars and est_min is not None:

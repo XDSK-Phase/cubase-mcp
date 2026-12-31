@@ -743,7 +743,7 @@ static void opUndoCreated(FILE* f, const char* op) {
     if (faulted) return lifeUndoFault(f, "w12_create_undo", r);
     const bool read = r.executed && lifeAfter(), moved = read && ls.h1.top.node != ls.h0.top.node, redo = read && ls.h1.redo.entry == ls.h0.top.entry;
     const bool exact = read && confirmMove(r, ls.h0, ls.h1, true);
-    if (exact) ++scount.undone;
+    if (exact) { ++scount.undone; fold16::witnessedStep(ls.h0, ls.h1, true); }
     wuse();
     fprintf(f, "\"ok\":%s,\"read_only\":false,\"method\":", jb(r.executed)); js(f, kMethod);
     fprintf(f, ",\"history_present\":true,\"history_inhibited\":false,\"top_is_bridge_owned\":true,\"undo_called\":%s,\"undo_result\":%s,\"history_top_moved\":%s,\"redo_entry_is_the_undone_entry\":%s,\"verdict\":",

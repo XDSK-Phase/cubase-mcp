@@ -219,11 +219,15 @@ def step_project_history(session, project, action, checkpoint=None, *, expected=
 
 def current_position(history: dict, tops: dict | None) -> dict:
     """Only a live owner and entry match can identify the current Undo or Redo, not a cached label."""
-    out = {"position": "unavailable", "undoable_now": None, "redoable_now": None}
+    out = {"position": "unavailable", "state_summary": "insufficient_live_evidence",
+           "undoable_now": None, "redoable_now": None,
+           "note": "This edit was recorded in history, but current live Undo/Redo stack tops could not be verified. Do not replay."}
     if not tops or tops.get("ok") is not True or not all(tops.get(k) for k in ("pid", "thread", "root")):
         return out
     if history["project_id"] != f"{tops['pid']}.{tops['thread']}.{tops['root']}":
-        return dict(position="different_project_session", undoable_now=False, redoable_now=False)
+        return dict(position="different_project_session", state_summary="recorded_on_other_project",
+                    undoable_now=False, redoable_now=False,
+                    note="This recorded entry belongs to a different project or Cubase session.")
     if not all(side + "_entry" in tops for side in ("undo", "redo")):
         return out
     matches = []
@@ -233,20 +237,31 @@ def current_position(history: dict, tops: dict | None) -> dict:
                     and str(tops.get(side + "_owner_request_id")) == history["owner_request_id"]):
                 matches.append(side)
             elif type(tops.get(side + "_registered")) is not bool:
-                return dict(out, position="unverified_owner")
+                return dict(position="unverified_owner", state_summary="recorded_owner_unverified",
+                            undoable_now=None, redoable_now=None,
+                            note="The recorded entry address matches the current stack top, but live bridge ownership "
+                                 "was not verified (insufficient evidence). Check project state; do not replay.")
     if len(matches) > 1:
         return out
     side = matches[0] if matches else None
     free = tops.get("inhibited_or_active_group") is False
     details = {}
     usage = tops.get(side + "_registration") if side else None
+    if side == "undo":
+        details["state_summary"] = "undoable_now" if free else "at_undo_top_blocked"
+    elif side == "redo":
+        details["state_summary"] = "undone_redoable_now" if free else "undone_at_redo_top_blocked"
+        details["note"] = "This edit has already been undone and sits at the top of the Redo stack."
+    else:
+        details["state_summary"] = "recorded_not_at_top"
+        details["note"] = "This edit was recorded earlier, but a newer entry now sits at the Undo/Redo top."
     if usage in ("consumed", "dedicated", "registered"):
         details["registration"] = usage
         if usage == "consumed":
             details["request_undo_available"] = False
             details["note"] = ("This request was already used. The position describes Cubase history only. "
                                "Use project_undo or project_redo only if you intend to change its current top.")
-        elif usage == "dedicated":
+        elif usage == "dedicated" and side == "undo":
             details["note"] = "Use the undo scope returned by the original operation."
     return dict(**details, position=side or "not_at_top", undoable_now=free and side == "undo",
                 redoable_now=free and side == "redo", inhibited_or_active_group=tops.get("inhibited_or_active_group"))

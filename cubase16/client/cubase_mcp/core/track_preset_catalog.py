@@ -214,9 +214,38 @@ def _metadata(root) -> dict:
     return dict(status="available", media_type=media, track_count=len(tracks), tracks=tracks)
 
 
+_XML_BUILTIN_ENTITIES = frozenset({"amp", "lt", "gt", "quot", "apos"})
+_NAMED_ENTITY_RE = re.compile(rb"&([A-Za-z][A-Za-z0-9]+);")
+_MAX_ENTITY_FALLBACK_BYTES = 64 * 1024 * 1024
+
+
+def _normalize_html_entities(raw: bytes) -> bytes:
+    """Cubase on non-ASCII locales writes HTML4 named entities (e.g. &Icirc;) without a DTD."""
+    from html.entities import name2codepoint
+
+    def replace(match: re.Match[bytes]) -> bytes:
+        name = match.group(1).decode("ascii")
+        if name in _XML_BUILTIN_ENTITIES:
+            return match.group(0)
+        cp = name2codepoint.get(name)
+        return f"&#{cp};".encode("ascii") if cp is not None else match.group(0)
+
+    return _NAMED_ENTITY_RE.sub(replace, raw)
+
+
 def preview_track_preset(path: _Path) -> dict:
     """Read best-effort file hints independently of resolution and host verification."""
     try:
-        return _metadata(ET.parse(path, parser=ET.XMLParser(target=_Metadata())).getroot())
+        try:
+            root = ET.parse(path, parser=ET.XMLParser(target=_Metadata())).getroot()
+        except ET.ParseError as exc:
+            if "undefined entity" not in str(exc).lower():
+                raise
+            p = Path(path)
+            if p.stat().st_size > _MAX_ENTITY_FALLBACK_BYTES:
+                raise
+            raw = p.read_bytes()
+            root = ET.fromstring(_normalize_html_entities(raw), parser=ET.XMLParser(target=_Metadata()))
+        return _metadata(root)
     except (OSError, ET.ParseError, LookupError, ValueError, OverflowError) as exc:
         return dict(status="unavailable", track_count=None, tracks=[], reason=str(exc))

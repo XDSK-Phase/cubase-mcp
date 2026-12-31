@@ -529,6 +529,10 @@ class MailboxSession:
             pending_id = None
         self.last_id = max(time_ns(), self.last_id + 1, (previous or 0) + 1, (pending_id or 0) + 1)
         request_id = self.last_id
+        if writes and command.startswith("start_headless_audio_export:"):
+            stop = getattr(self, "_stem_remainder", None)
+            if stop is not None:
+                stop.offer(request_id, command)
         payload = f"{request_id} {command}\n".encode("ascii")
         deadline = monotonic() + self.timeout
         if self.probe_deadline is not None and not writes:
@@ -597,6 +601,11 @@ class MailboxSession:
             # Deploy 29 D4: most replies land within ~80 ms (DLL 50 ms timer + handler); poll finely for the first
             # 150 ms, then every 25 ms as before.
             fine_until = monotonic() + 0.15
+            # Never test a PID taken only from the preceding mailbox file.
+            # It can be a different Cubase session after a restart.
+            watched_pid = self.identity.pid if self.identity is not None else None
+            next_exit_check = fine_until + .45 if watched_pid else float("inf")
+            host_exited = False
             reply = {}
             bad_text, bad_at = None, 0.0
             check_configuration_dialog = (monotonic() + .65 if writes and
@@ -615,6 +624,17 @@ class MailboxSession:
                 missing = candidate is not None and not candidate
                 del candidate
                 now = monotonic()
+                if now >= next_exit_check:
+                    from .host_identity import confirmed_exit
+                    next_exit_check = now + .50
+                    if confirmed_exit(watched_pid):
+                        # A completed receipt can arrive between poll and exit.
+                        # Process the exact reply first, then the normal archive.
+                        last = _read_reply(self.response)
+                        if last and last.get("id") == request_id and last.get("interim") is not True:
+                            reply = last
+                        host_exited = True
+                        break
                 if check_configuration_dialog is not None and now >= check_configuration_dialog:
                     check_configuration_dialog = now + 1.0
                     if self._configuration_dialog(request_id):
@@ -655,6 +675,8 @@ class MailboxSession:
                     sleep(0.005 if now < fine_until else 0.025)
             if not reply:
                 reply = self._archived_reply(request_id)
+                if reply and reply.get("interim") is True:
+                    reply = {}
                 if reply and getattr(self, "_take_archives403", None) is not None:
                     reply = dict(reply, recovered_from_archive=True)
             if reply:
@@ -711,6 +733,14 @@ class MailboxSession:
                         zero_effect = True      # Cubase was asked whether it would take the change; nothing was made
                 return verified
             from . import host16_ui_lane
+            if host_exited:
+                detail = ("Write outcome unknown. Do not repeat this edit." if writes
+                          else "Read unavailable. Keep prior results. Do not repeat earlier writes.")
+                fault = BridgeError(f"Cubase process {watched_pid} exited without a final reply. "
+                                  f"Request {request_id}. {detail}",
+                                  outcome="unknown" if writes else "not_submitted", request_id=request_id)
+                fault.host_exited = True
+                raise fault
             host16_ui_lane.not_taken(self, request_id, payload)
             message = "Write outcome unknown. Do not repeat this edit." if writes else "Cubase did not reply."
             raise BridgeError(f"{message} Request {request_id}.",

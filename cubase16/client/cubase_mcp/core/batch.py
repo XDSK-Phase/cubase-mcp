@@ -140,7 +140,10 @@ def failure_of(result: Any) -> str | None:
     if not isinstance(result, dict):
         return None
     status = result.get("status")
-    if result.get("busy") is True and result.get("reason") == "modal_dialog_open":
+    # The usual modal handoff still pauses subsequent host calls.
+    if (result.get("busy") is True and result.get("reason") == "modal_dialog_open"
+            and not (result.get("action") == "close" and status == "applied"
+                     and result.get("outcome") == "closed_verified" and result.get("project_closed") is True)):
         return str(result.get("error") or result.get("needs_user") or "Cubase busy (modal_dialog_open).")
     detail = ""
     if "export_diagnosis" in result and result.get("hint"):
@@ -832,6 +835,7 @@ async def run(
     from .transaction import current as current_txn222
     scope222 = current_txn222()
     if scope222 is not None:
+        scope222._registered_places447 = {}
         scope222._step_aliases222 = {}  # only for step lists, never script return values
     results: dict[str, Any] = {}  # full results by step id and index, for refs
     report: list[dict[str, Any]] = []
@@ -926,7 +930,13 @@ async def run(
                         # Only project the final report. Preserve all row fields for ${id.added.0.id} etc.
                         checked = {k: v for k, v in checked.items() if k != "receipt"}
                     start222 = len(scope222.entries) if scope222 is not None else 0
-                    result = await call(name, checked)
+                    if scope222 is not None:
+                        scope222._calling447 = (i, j)
+                    try:
+                        result = await call(name, checked)
+                    finally:
+                        if scope222 is not None:
+                            scope222._calling447 = None
                     if paused(result):
                         calls_run -= 1
             except Exception as exc:  # noqa: BLE001 - ToolError/ValueError text is the model-facing error

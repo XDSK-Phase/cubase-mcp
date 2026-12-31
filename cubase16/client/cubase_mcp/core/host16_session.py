@@ -406,6 +406,11 @@ class Session16:
             self.turn.refusal = exc
         return exc
 
+    def prepare_clip_read449(self, operation, checkpoint):
+        self.turn.check_write()
+        self._prepare_clip_tool(checkpoint)
+        self._prepared_clip449 = (operation, self.project.id)
+
     def _prepare_clip_tool(self, checkpoint):
         """Cubase swaps its clip selection object for a range selection object.
         Select the arrow in that case only. Never send the actual edit twice.
@@ -461,7 +466,9 @@ class Session16:
             self.turn.check_write()
             if (op in ("set_project_midi_part_selection", "glue_midi_parts")
                     and command.startswith(op + ":clips=1:" + self.project.wire + ":hwnd=0:")):
-                self._prepare_clip_tool(checkpoint)
+                ready449 = self.__dict__.pop("_prepared_clip449", None)
+                if ready449 != (op, self.project.id):
+                    self._prepare_clip_tool(checkpoint)
             if op in ("move_insert_slot_to_empty", "reorder_insert_slot", "retain_insert_slot_move"):
                 self.turn.rack_command310 = command
         ladder = self.ladder
@@ -1246,7 +1253,7 @@ class Session16:
         try:
             return self.native(command, writes=True, checkpoint=checkpoint)
         except BridgeError as exc:
-            if exc.outcome == "unknown" and exc.request_id:
+            if exc.outcome == "unknown" and exc.request_id and not getattr(exc, "host_exited", False):
                 # No reply yet is not a lost write: start_audio_export_headless hands back this request as a running job
                 # to poll, and the mailbox sends nothing else before its reply. (15 has no such hold either.)
                 # Only the hold of this very request goes; any other one stays.

@@ -869,7 +869,7 @@ def tree_issues(tree: dict, *, tracks_only=False, arrangement437=False) -> list[
 
 
 def _scope_evidence(tree):
-    if tree.get("formal_track_children_traversal_complete") is True:
+    if tree.get("formal_track_children_traversal_complete") is True or not tree_issues(tree):
         return {}
     return {"formal_track_children_traversal_complete": tree.get("formal_track_children_traversal_complete"),
             "children_unavailable": tree.get("children_unavailable"), "track_tree_scope": "tracks_and_clips"}

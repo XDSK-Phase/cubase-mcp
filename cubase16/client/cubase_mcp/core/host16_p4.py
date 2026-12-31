@@ -721,8 +721,13 @@ def _master_audit(r, project):
     out = parse_master_loudness({k: r.get(k) for k in ("id", "ok", "read_only", "availability", "availability_reason")})
     if r.get("id") is None:
         out["request_id"] = None
-    out.update(project_id=project.id, audit_only=True, live_lufs_supported=False, **{k:r.get(k) for k in flags},
-               native_diagnostics={k:r.get(k) for k in ("meter_created", "controller_calls", "owner_scope_verified")},
+    out.update(project_id=project.id, measurement_kind="live_master_loudness_meter",
+               meter_initialized=False, silent=None,
+               audit_only=True, live_lufs_supported=False, **{k: r.get(k) for k in flags},
+               note=("Cubase's native Master Loudness meter is not initialized (not a silence reading). "
+                     "For offline BS.1770 LUFS/True Peak over a range, use mixer_meters_read("
+                     "scope='range_loudness', play_from=..., play_seconds=...)."),
+               native_diagnostics={k: r.get(k) for k in ("meter_created", "controller_calls", "owner_scope_verified")},
                explicit_measurement=_main_range_hint())
     _main_reference217(r, project, out)
     return out
@@ -780,7 +785,11 @@ def meters(s, scope="both", *, channel=None, offset=0, limit=32, samples=1, samp
             observed.append(frame)
         out["channel_meters"] = channels = {**observed[-1], "samples_observed": len(observed)}
         if samples > 1:
-            channels["observations"] = observed
+            channels["observations"] = [
+                {**obs, "channels": [{k: v for k, v in ch.items() if k != "native_meter_cache"}
+                                     for ch in (obs.get("channels") or ())]}
+                for obs in observed
+            ]
     if scope != "channels":
         from .host16_loudness import observe
         out["master_loudness"] = observe(s, passive=_passive)
@@ -831,7 +840,12 @@ def read_series(studio, only, scope, *, channel=None, offset=0, limit=32, sample
         observed.append(frame)
     out={"project_id":project,"read_only":True}
     if observed:
-        out["channel_meters"]={**frame,"observations":observed,"samples_observed":samples}
+        slim_obs = [
+            {**obs, "channels": [{k: v for k, v in ch.items() if k != "native_meter_cache"}
+                                 for ch in (obs.get("channels") or ())]}
+            for obs in observed
+        ]
+        out["channel_meters"] = {**frame, "observations": slim_obs, "samples_observed": samples}
     if scope!="channels":
         out["master_loudness"]=snap.get("master_loudness",snap)
     if loud:

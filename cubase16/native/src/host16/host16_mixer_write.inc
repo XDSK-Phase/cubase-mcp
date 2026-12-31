@@ -1749,24 +1749,29 @@ bool mx::sendBinding284(SendPass284& pass, bool emit, uintptr_t ch, uintptr_t ho
     if (emit && (prior.channel != ch || prior.holder != holder || prior.owner != m.owner ||
                  prior.index != index || prior.current != m.current)) return false;
 
-    // Labels are optional. Charge all inspected menus to the same per-walk
-    // allowance, even on a partial cache. Never fall back to another slot.
+    // Labels are optional. Skip empty slots (m.current == 0) so unrouted send
+    // slots never exhaust the per-walk menu budget. Resolve a unique menu ID
+    // match even if the host checkmark flag lags immediately after routing_set.
     uint64_t token = 0;
-    if (pass.menuRows < h1::kRows && pass.menuBytes < 65536u &&
+    if (m.current != 0 && pass.menuRows < h1::kRows && pass.menuBytes < 65536u &&
         rdv(m.binding + fact::kBusMenu, m.menu) && m.menu && h1::vtIs(m.menu, fact::kMenuVt0)) {
         uintptr_t parents[h1::kMenuDepth] = {m.menu};
         m.expectedRole = h1::expectedRole(q, m.chVt);
         const auto failed = h1::walk(m, parents, 0, "", true);
         pass.menuRows += 1 + m.rows.size();
         pass.menuBytes += m.bytes;
-        if (!failed && m.idMatched()) {
+        const bool exactMatch = m.idMatched();
+        const bool uniqueIdMatch = !exactMatch && !m.truncated && m.hits == 1 && (m.flags & 1u);
+        if (!failed && (exactMatch || uniqueIdMatch)) {
             h1::Hash cached;
             cached.add(m.menu); cached.add(m.token(q));
             token = cached.h;
             if (emit && token && token == prior.label) {
-                for (const auto& row : m.rows) if (!row.kind && row.id == m.current && (row.flags & 2u) && row.label.ok) {
-                    title = row.label.text;
-                    break;
+                for (const auto& row : m.rows) {
+                    if (!row.kind && row.id == m.current && (!exactMatch || (row.flags & 2u)) && row.label.ok) {
+                        title = row.label.text;
+                        break;
+                    }
                 }
             }
         }

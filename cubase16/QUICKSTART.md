@@ -2,7 +2,7 @@
 
 [简体中文](QUICKSTART.zh-CN.md) · [16 client guide](README.md) · [Installation and recovery](native/INSTALL.md) · [Repository](../README.md)
 
-**Client 0.10.0 targets Cubase Pro 16.0.5.174 on Windows x64.** You need your own licensed installation of that build. This source release includes the Python client and native bridge source. You build the bridge locally. See the [notice](../NOTICE.md) and [credits](../CONTRIBUTORS.md).
+**Client 0.10.1 targets Cubase Pro 16.0.5.174 on Windows x64.** You need your own licensed installation of that build. This source release includes the Python client and native bridge source. You build the bridge locally. See the [notice](../NOTICE.md) and [credits](../CONTRIBUTORS.md).
 
 A first request can be as simple as “Find both Sampler Tracks named Atlas. Tell me which sample each uses, its start and end, and the pitch envelope settings. Leave playback and the project untouched.” The assistant can read both inventories together, then use the channel IDs to distinguish the two instruments.
 
@@ -79,12 +79,15 @@ Open the MCP resource `cubase://guide/quickstart` for positions, batching and re
 
 ## What was tested
 
-The standard full profile offers 83 tools. The [operation checklist](COVERAGE.md) distinguishes completed actions, partial evidence and untested workflows across 356 cases. Testing used Windows x64 and Cubase Pro 16.0.5.174.
+The standard full profile offers 83 tools. The [operation checklist](COVERAGE.md) records 344 of 356 baseline cases verified (334 blind + 10 maintainer checks) alongside 7 deduplicated new 0.10.1 native capabilities (native `.trackpreset` save and headless direct file load, Expression Map project import/assign/replace/unassign, and stopping remaining queued stems). Testing used Windows x64 and Cubase Pro 16.0.5.174.
 
 - Use `project_overview(identity_only=true)` for the project ID. Reference that step as `${ctx.project_id}` if its ID is ctx. A file path alone says nothing about pending edits. Check `project.document.modified` on the full overview. Null means unknown.
-- Operations requiring a clip selection, including shared copies and glue, can switch the Range Tool to Object Selection and leave it active. Reference a single glue result as `${joined.merged_part_id}` for step joined. For groups use `merged_part_ids`.
+- Operations requiring a clip selection, including shared copies and glue, can switch the Range Tool to Object Selection and leave it active, and clear non-clip marker selections without requiring a manual empty click. Reference a single glue result as `${joined.merged_part_id}` for step joined. For groups use `merged_part_ids`.
+- `track_preset` natively saves `.trackpreset` files and loads local `.trackpreset` files without MediaBay UI (consistent across direct calls, `--background-only` and `cubase_batch`), restoring internal group outputs cleanly even for duplicate-named instances and non-ASCII Cubase locales.
+- `expression_map` natively imports `.expressionmap` files into the active project pool and assigns, replaces or unassigns them on MIDI/instrument tracks; Note Expression editing works alongside existing articulations and continuous directions (`Arco`, etc.).
+- `markers_edit(marker_type="arranger_chain", action="edit")` supports in-place repeat-count edits by `entry_id` with single-step native Undo.
 - To pick a destination, call `project_save` with `mode="headless_save_copy"` and a fresh `target_path`. A bare name uses the configured project output root. Auto Save snapshots need `--project-backup-source` pointing at an existing project.
-- Peak levels and integrated loudness answer different questions. If the master meter is uninitialized, an explicit `mixer_meters_read(scope="range_loudness", play_from="1:1", play_seconds=8)` renders that range for measurement.
+- Peak levels and integrated loudness answer different questions. If the master meter is uninitialized, it reports `meter_initialized: false` and `silent: null` (never false silence); call `mixer_meters_read(scope="range_loudness", play_from="1:1", play_seconds=8)` for offline BS.1770 loudness measurement.
 
 ## Optional components
 

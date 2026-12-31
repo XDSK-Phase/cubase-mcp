@@ -236,7 +236,7 @@ def run(targets, notes, render, end, args):
                     | {"channels": ids}, "next": "No files submitted. Check transport before using remaining_args."}
         item.update(channel_id=ch["id"], channel_name=ch.get("name"), requested=names)
         results.append(item)
-        if not can_continue(item):
+        if item.get("remaining_stop_requested") or not can_continue(item):
             break
     remaining = [ch["id"] for ch, _ in targets[len(results):]]
     completed = [r for r in results if r.get("ok") is True and r.get("status") == "completed"]
@@ -259,6 +259,10 @@ def run(targets, notes, render, end, args):
         out.update(status="running", ok=None, terminal=False)
         out.update({k: last[k] for k in ("job_id", "request_id", "observation_args", "target_path", "execution")
                     if k in last})
+    elif remaining and last.get("remaining_stop_requested") and can_continue(last):
+        out.update(status="stopped_between_files", ok=False, terminal=True, outcome="partial",
+                   remaining_stop_applied=True, cancel_applied=False, automatic_retry_allowed=False,
+                   stopped_after_request_id=last.get("request_id"))
     elif len(confirmed) == len(targets):
         out.update(status="completed", ok=True, terminal=True)
     elif len(confirmed) == len(page) and can_continue(last):
@@ -281,6 +285,8 @@ def run(targets, notes, render, end, args):
         out["remaining_args"] = {k: v for k, v in args.items() if v is not None} | {"channels": remaining}
         out["next"] = (out.get("next", "") + " After resolving the current job or handoff, use remaining_args "
                        "for untouched channels only. Do not replay completed or uncertain exports.").strip()
+        if out["status"] == "stopped_between_files":
+            out["next"] = "Stopped before the next channel. Keep finished files. Use remaining_args only if you choose to resume."
         if out["status"] == "page_completed":
             out["next"] = "Page complete. Pass remaining_args to print the next channels when ready."
     return out

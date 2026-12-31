@@ -14,6 +14,8 @@ from time import monotonic, sleep
 from .mailbox import BridgeError
 
 JOB = "inspect_track_preset_job"
+LOAD_DIRECT = "load_track_preset_file"
+SAVE_DIRECT = "save_track_preset_file"
 SELECT, INTERACTION, NATIVE = "set_media_browser_result_selection", "inspect_media_browser_interaction", "track_preset_native"
 FEATURE = "media_browser_write_v1"
 BY_HAND = ("Create the tracks from the preset in MediaBay by hand; then track_preset(action='inspect', preset=..., track_ids=..., "
@@ -33,16 +35,26 @@ def available(only, name, args, kwargs):
     if action == "restore_outputs":
         from .host16_mixer import routing_flags
         return routing_flags(only)["assign"]
-    return action == "inspect" or (action in ("job", "load") and JOB in only.enabled)
+    if action == "save":
+        return SAVE_DIRECT in only.enabled
+    if action == "load":
+        return LOAD_DIRECT in only.enabled or JOB in only.enabled
+    return action == "inspect" or (action == "job" and JOB in only.enabled)
 
 
 def route(name, studio, only, args, kwargs):
     F16 = import_module("..facade16", __package__)
-    if _action(args, kwargs) == "restore_outputs":
+    action = _action(args, kwargs)
+    if action == "restore_outputs":
         return F16._with_session(studio, only, name, lambda s: _restore_outputs317(s, *args, **kwargs))
+    if action == "save":
+        return F16._with_session(studio, only, name, lambda s: _save_preset450(studio, s, *args, **kwargs))
     from ..adapters.track_preset_ops import exchange
-    if _action(args, kwargs) == "load" and not writes(only):   # the build ships this switch closed until live item O9
-        raise F16._refusal(studio, only, "track_preset(action='load')", "media_browser_write_not_observed_on_16", extra=BY_HAND)
+    if action == "load" and LOAD_DIRECT not in only.enabled:
+        if kwargs.get("allow_mediabay") is False:
+            raise BridgeError("Loading through MediaBay requires a foreground-capable profile.", outcome="not_submitted")
+        if not writes(only):   # the build ships this switch closed until live item O9
+            raise F16._refusal(studio, only, "track_preset(action='load')", "media_browser_write_not_observed_on_16", extra=BY_HAND)
 
     def call(view):
         try:
@@ -59,16 +71,229 @@ def writes(only):
 
 
 def served(active_project):
-    """15's active_project, with the job operation in the capabilities when this bridge build runs it."""
+    """15's active_project, with the job and direct file operations in the capabilities when this bridge build runs them."""
     @wraps(active_project)
     def call(session, *args, **kwargs):
         project = active_project(session, *args, **kwargs)
-        if readers(session) is None or project.supports(NATIVE) or not writes(session.only):
+        if readers(session) is None:
             return project
-        session._project = replace(project, capabilities=project.capabilities | {NATIVE, JOB})
+        extra = set()
+        if writes(session.only) and not project.supports(NATIVE):
+            extra.update((NATIVE, JOB))
+        if LOAD_DIRECT in session.only.enabled and not project.supports(LOAD_DIRECT):
+            extra.add(LOAD_DIRECT)
+        if SAVE_DIRECT in session.only.enabled and not project.supports(SAVE_DIRECT):
+            extra.add(SAVE_DIRECT)
+        if not extra:
+            return project
+        session._project = replace(project, capabilities=project.capabilities | extra)
         session.capabilities = session._project.capabilities
         return session._project
     return call
+
+
+def _not_submitted450(reply):
+    from . import host16_outcomes as O
+    if reply.get("ok") is not False or O.uncertain(reply):
+        return False
+    if reply.get("submitted") is False:
+        return True
+    return (reply.get("submitted") is None and reply.get("executed") is False
+            and reply.get("project_touched") is False and reply.get("host_calls_this_request") == 0)
+
+
+def direct_load450(session, project, path, checkpoint=None):
+    """Directly load a local .trackpreset file into the active Cubase 16 project without MediaBay."""
+    from pathlib import Path
+    from . import host16_outcomes as O
+    from .host16_context import _bound
+    from .host16_ladder import Ladder
+    if LOAD_DIRECT not in session.only.enabled:
+        raise BridgeError("This bridge does not support direct native .trackpreset loading.", outcome="not_submitted")
+    resolved = Path(path).expanduser().resolve()
+    if resolved.suffix.casefold() != ".trackpreset" or not resolved.is_file():
+        raise ValueError(f"Supply an existing .trackpreset file. Got {str(resolved)!r}.")
+    ladder = Ladder(session.real, session.only, project)
+    ladder.stand_ready(LOAD_DIRECT)
+    path_hex = str(resolved).encode("utf-8").hex()
+    wire = f"{LOAD_DIRECT}:{project.wire}:path_hex={path_hex}"
+    try:
+        reply = ladder.send(wire, writes=True, checkpoint=checkpoint, allow_raise=False)
+    except BridgeError as exc:
+        if exc.outcome == "unknown":
+            session.turn.mutated = True
+            session.turn.hold(LOAD_DIRECT, {"id": exc.request_id, "error": str(exc)})
+        raise
+    reply = reply if isinstance(reply, dict) else {}
+    rid = reply.get("id")
+    valid_scope = (type(rid) is int and rid > 0 and _bound(project, reply)
+                   and reply.get("operation", LOAD_DIRECT) == LOAD_DIRECT
+                   and str(reply.get("active_root", project.root)).lower().removeprefix("0x") == project.root)
+    submitted = reply.get("submitted") is True
+    if submitted or reply.get("ok") is True:
+        session.turn.mutated = True
+    if valid_scope and _not_submitted450(reply):
+        out = dict(
+            state="not_submitted",
+            dispatch_attempted=False,
+            native_path=LOAD_DIRECT,
+            request_id=str(rid),
+            deserialized=reply.get("deserialized") is True,
+            deserialized_track_count=reply.get("deserialized_track_count", 0),
+            error=reply.get("error") or "Native track preset load refused before submission.",
+        )
+        if reply.get("busy") or reply.get("busy_reason"):
+            out.update(busy=True, reason=reply.get("busy_reason") or reply.get("error"))
+        return out
+    if not valid_scope or O.uncertain(reply) or (reply.get("ok") is not True and not submitted):
+        session.turn.hold(LOAD_DIRECT, reply)
+        raise BridgeError(
+            reply.get("error") or "Direct native track preset load outcome is unknown. Do not replay.",
+            outcome="unknown",
+            request_id=rid if type(rid) is int and rid > 0 else None,
+        )
+    hist_obs = reply.get("history_observed") is True
+    one_step_raw = reply.get("one_host_undo_step")
+    out = dict(
+        state="returned",
+        dispatch_attempted=submitted,
+        native_path=LOAD_DIRECT,
+        request_id=str(rid),
+        deserialized=reply.get("deserialized") is True,
+        deserialized_track_count=reply.get("deserialized_track_count"),
+        gaction_dispatch_ok=reply.get("gaction_dispatch_ok") is True,
+        native_result=reply.get("native_result"),
+        one_host_undo_step=one_step_raw if hist_obs and type(one_step_raw) is bool else None,
+        history_observed=hist_obs,
+        history_step_label=reply.get("history_step_label"),
+    )
+    if reply.get("ok") is not True:
+        out["error"] = reply.get("error") or "Direct native track preset load returned an error."
+    return out
+
+
+def _saved_outputs_map(preview):
+    links = dict(internal=[], external=[], unresolved=[], missing_metadata=[])
+    if not isinstance(preview, dict) or preview.get("status") != "available":
+        return links
+    for item in preview.get("tracks") or ():
+        i, dest = item["index"], item.get("output") or {}
+        scope = dest.get("scope")
+        if scope == "internal":
+            links["internal"].append(dict(index=i, target_index=dest["track_index"], name=dest.get("name")))
+        elif scope == "external":
+            links["external"].append(dict(index=i, name=dest.get("name")))
+        else:
+            links["unresolved" if dest else "missing_metadata"].append(i)
+    return links
+
+
+def _save_preset450(studio, session, action="save", *, preset=None, roots=None, query="", preview=False,
+                    offset=0, limit=20, track_ids=None, channel_ids=None, job_id=None, timeout=15.,
+                    checkpoint=None, output_path=None, tracks=None, overwrite=False, restore_outputs=True,
+                    allow_mediabay=True):
+    """Natively serialize specified active-project tracks (or @selected) to a new .trackpreset file."""
+    import os
+    from pathlib import Path
+    from . import batch_scope, host16_outcomes as O, host16_versions as V
+    from .host16_context import _bound
+    from .host16_ladder import Ladder
+    from .track_preset_catalog import preview_track_preset
+    if action != "save":
+        raise ValueError("Internal error: expected action='save'.")
+    if type(restore_outputs) is not bool:
+        raise ValueError("restore_outputs must be true or false.")
+    if roots is not None or query or preview or offset or channel_ids is not None or job_id is not None or restore_outputs is False:
+        raise ValueError("action='save' accepts output_path (or preset), tracks (or track_ids), and overwrite.")
+    if type(overwrite) is not bool:
+        raise ValueError("overwrite must be true or false.")
+    if SAVE_DIRECT not in session.only.enabled:
+        raise BridgeError("This bridge does not support native .trackpreset saving.", outcome="not_submitted")
+    if output_path is not None and preset is not None:
+        if not isinstance(output_path, str) or not isinstance(preset, str) or output_path != preset:
+            raise ValueError("Supply output_path or preset (as a single path) for action='save', not two different values.")
+        raw_path = output_path
+    else:
+        raw_path = output_path if output_path is not None else preset
+    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+        raise ValueError("Supply an absolute destination .trackpreset path in output_path (or preset).")
+    p_obj = Path(raw_path)
+    if len(p_obj.parts) > 1 and p_obj.parts[0].casefold() == "%appdata%" and os.environ.get("APPDATA"):
+        p_obj = Path(os.environ["APPDATA"], *p_obj.parts[1:])
+    if len(p_obj.parts) > 1 and p_obj.parts[0] == "~":
+        p_obj = p_obj.expanduser()
+    if not p_obj.is_absolute():
+        raise ValueError(f"action='save' requires an absolute destination .trackpreset path. Got {raw_path!r}.")
+    target_path = p_obj.resolve()
+    if target_path.suffix.casefold() != ".trackpreset":
+        raise ValueError(f"Destination path must end with .trackpreset. Got {str(target_path)!r}.")
+    if not target_path.parent.is_dir():
+        raise ValueError(f"Destination parent directory does not exist: {str(target_path.parent)!r}.")
+    if target_path.exists():
+        if target_path.is_dir():
+            raise ValueError(f"Destination path is a directory: {str(target_path)!r}.")
+        if not overwrite:
+            raise ValueError(f"Target file already exists: {str(target_path)!r}. Pass overwrite=true to replace it.")
+    if tracks is not None and track_ids is not None:
+        raise ValueError("Pass tracks or track_ids for action='save', not both.")
+    chosen_tracks = tracks if tracks is not None else track_ids
+    used_selection = (chosen_tracks is None or chosen_tracks in ("@selected", ["@selected"], ("@selected",)))
+    project = session.project
+    with batch_scope.fresh_reads():
+        directory = V._directory(session, checkpoint)
+        _, nodes, _ = directory
+        refs = V._targets(studio, project, directory, None, chosen_tracks, None)
+    if not refs:
+        raise ValueError("No tracks selected or specified to save into the .trackpreset file.")
+    ladder = Ladder(session.real, session.only, project)
+    ladder.stand_ready(SAVE_DIRECT)
+    path_hex = str(target_path).encode("utf-8").hex()
+    ow = ":overwrite=1" if overwrite else ""
+    wire = f"{SAVE_DIRECT}:{project.wire}:path_hex={path_hex}:tracks={','.join(refs)}{ow}"
+    base = dict(action="save", project_id=project.id, path=str(target_path), native_path=SAVE_DIRECT,
+                track_ids=V._ids(project, refs), track_names=[nodes[r].get("name") for r in refs],
+                track_count=len(refs), track_id_source="project_selection" if used_selection else "explicit")
+    try:
+        reply = ladder.send(wire, writes=True, checkpoint=checkpoint, allow_raise=False)
+    except BridgeError as exc:
+        if exc.outcome != "unknown":
+            raise
+        raw = {"id": exc.request_id, "error": str(exc)}
+        session.turn.hold(SAVE_DIRECT, raw)
+        return O.unknown(raw, **base)
+    reply = reply if isinstance(reply, dict) else {}
+    rid = reply.get("id")
+    valid_scope = (type(rid) is int and rid > 0 and _bound(project, reply)
+                   and reply.get("operation", SAVE_DIRECT) == SAVE_DIRECT
+                   and str(reply.get("active_root", project.root)).lower().removeprefix("0x") == project.root)
+    if valid_scope and _not_submitted450(reply):
+        return dict(base, status="refused", outcome="not_submitted", submitted=False, request_id=str(rid),
+                    error=reply.get("error") or "Native track preset save refused before submission.",
+                    automatic_retry_allowed=False)
+    file_bytes = reply.get("file_bytes")
+    if (not valid_scope or reply.get("ok") is not True or reply.get("submitted") is not True
+            or reply.get("file_exists") is not True or type(file_bytes) is not int or file_bytes <= 0
+            or O.uncertain(reply)):
+        session.turn.hold(SAVE_DIRECT, reply)
+        return O.unknown(reply, **base)
+    saved_preview = preview_track_preset(target_path)
+    out = dict(
+        base,
+        status="applied",
+        submitted=True,
+        request_id=str(rid),
+        file_bytes=file_bytes,
+        preview=saved_preview,
+        file_saved_outputs=_saved_outputs_map(saved_preview),
+        automatic_retry_allowed=False,
+    )
+    if saved_preview.get("status") != "available":
+        out["preview_warning"] = saved_preview.get("reason") or "Saved file metadata could not be parsed offline."
+    elif saved_preview.get("track_count") != len(refs):
+        out["preview_warning"] = (
+            f"Saved file reports {saved_preview.get('track_count')} tracks for {len(refs)} requested tracks."
+        )
+    return out
 
 
 def wired(function):
@@ -343,13 +568,17 @@ class Readers:
 
 
 def _restore_outputs317(session, action="restore_outputs", *, preset=None, roots=None, query="", preview=False,
-                        offset=0, limit=20, track_ids=None, channel_ids=None, job_id=None, timeout=15., checkpoint=None):
+                        offset=0, limit=20, track_ids=None, channel_ids=None, job_id=None, timeout=15., checkpoint=None,
+                        output_path=None, tracks=None, overwrite=False, restore_outputs=True, allow_mediabay=True):
     """Explicit assignment on an existing instance, without executing a creation job or applying plug-in state."""
     from ..adapters.track_preset_ops import _stamp
     from .track_preset_catalog import preview_track_preset, resolve_track_presets
 
-    if action != "restore_outputs" or job_id is not None or query or preview or offset:
-        raise ValueError("Use search for previews, job for creation progress, or restore_outputs to assign outputs.")
+    if type(restore_outputs) is not bool:
+        raise ValueError("restore_outputs must be true or false.")
+    if (action != "restore_outputs" or job_id is not None or query or preview or offset
+            or output_path is not None or tracks is not None or overwrite or restore_outputs is False):
+        raise ValueError("Use search for previews, job for creation progress, save to write a file, or restore_outputs to assign outputs.")
     paths = resolve_track_presets(preset, roots=roots) if preset else []
     if len(paths) != 1 or not (track_ids or channel_ids):
         raise ValueError("Use one preset and its instance's track_ids or channel_ids. Batch separate instances.")

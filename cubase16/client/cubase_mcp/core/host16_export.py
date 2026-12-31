@@ -369,7 +369,7 @@ def _mixdown(v, *, status_token=None, directory, file_stem, sample_rate, bit_dep
     from ..adapters import mixdown_channels as stems
     from ..adapters.export_guard import signal_report
     from ..adapters.export_ops import poll_audio_export_headless, start_audio_export_headless
-    from ..adapters.mixdown_status import observing_export
+    from ..adapters.mixdown_status import observing_export, remaining_window
     from ..facade import free_export_stem, renamed_output
     if sum(x is not None for x in (channels, channel, track)) > 1:
         raise ValueError("Choose channel, track or channels=[names or IDs, ...] for this mixdown.")
@@ -399,11 +399,17 @@ def _mixdown(v, *, status_token=None, directory, file_stem, sample_rate, bit_dep
             path = SIGNAL.get(render_type) or ("complete_master_fx" if row["role"] == "OutputChannel" else "complete")
             # The 16 ladder dispatches on the underlying mailbox. The deadline
             # applies only to its start request, alongside its shorter reply budget.
+            baselines = getattr(v.studio, "wav_baselines", None)
+            target = Path(folder) / (stem + ".wav")
+            waiting = baselines.awaiting(target) if baselines is not None else ()
             with (observing_export(v.studio, project.id, status_token) as token,
-                  stems.budget(getattr(s, "real", s), end_by)):
+                  stems.budget(getattr(s, "real", s), end_by),
+                  remaining_window(getattr(s, "real", s), project.id, token, not last) as window):
                 out = start_audio_export_headless(
                     s, project, folder, stem, sample_rate, bit_depth, int(row["id"].rsplit("-", 1)[1]), str(row["role"]),
                     begin, length, checkpoint, status_token=token, signal_path=path, expect_sound=expect_sound)
+            if window.requested:
+                out["remaining_stop_requested"] = True
             read = out.get("signal_path") or {}
             if out.get("status") == "completed" and (read.get("applied") is not True or read.get("after", path) != path):
                 out.update(incomplete_signal_path=True,
@@ -423,7 +429,6 @@ def _mixdown(v, *, status_token=None, directory, file_stem, sample_rate, bit_dep
                         out["automatic_retry_allowed"] = False
             if (renamed := renamed_output(folder, wanted, stem)):
                 out["renamed_output"] = renamed
-            target = Path(folder) / (stem + ".wav")
             if channels is not None or auto_verify:
                 stems.verify(out, row, target, auto_verify)
             # A contradictory poll must not attribute another job's WAV to
@@ -433,6 +438,8 @@ def _mixdown(v, *, status_token=None, directory, file_stem, sample_rate, bit_dep
                 out.update(signal_check="target_unconfirmed", automatic_retry_allowed=False)
             else:
                 signal_report(out, expect_sound, expected_path=str(target))
+            if waiting:
+                baselines.observe_export(waiting, target, project.id, out)
             if notes:
                 out["range_defaults"] = notes
             if render_type is not None:
@@ -631,7 +638,7 @@ class _Print16:
 
     def _stop(self, step, reply, error=None):
         keep = ("failed_request_id", "pending_receipt", "pending_batch", "receipt_pending",
-                "uncertain_operation", "execution_status", "job_id", "status_token")
+                "uncertain_operation", "execution_status", "job_id", "status_token", "host_exited")
         self.stopped = {"step": step, "error": str(error or reply.get("error") or reply.get("status")),
                         **{k: reply[k] for k in keep if reply.get(k) is not None}}
         rid = reply.get("failed_request_id") or reply.get("request_id")
@@ -796,6 +803,8 @@ class _Print16:
                 if PENDING_EXPORTS.get(job) is not known:
                     return {**got, "status":"unknown"}
                 break
+            if later.get("host_exited") is True:
+                return later
             if later.get("terminal") is True:
                 if (later.get("start_request_job_id") != job or later.get("target_path") not in (None, known.target_path)
                         or later.get("status") == "completed" and later.get("target_path") != known.target_path):
@@ -1195,7 +1204,10 @@ def _finish_print(host, out) -> None:
         if host.modal:
             out.update(busy=True, reason="modal_dialog_open", dialogs=host.dialogs, next="Leave the dialog to the user and wait. "
                        "Then read project_history and project_overview. " + back.replace("Then send", "Send"))
-        if step == "export" and host.export_open and stop.get("job_id") is not None:
+        if step == "export" and stop.get("host_exited"):
+            out.update(reason="host_exited", error=error,
+                       next="Inspect any existing WAV separately. Do not repeat this export.")
+        elif step == "export" and host.export_open and stop.get("job_id") is not None:
             out["next"] = (f"Cubase may still be rendering: poll audio_export_render(action='mixdown_poll', job_id={stop['job_id']}) until terminal, "
                            "or read action='mixdown_status' with observation_args. " + back).rstrip()
     if out["status"] == "incomplete" and not (host.event and host.stopped is None and host.halted is None and back):
@@ -1338,12 +1350,17 @@ def _render_in_place(v, *, track, channel, directory, render_type, mute_source_e
 def run(v, action, *, directory=None, file_stem=None, sample_rate=48000, bit_depth="24", channel=None, channels=None,
         start=None, end=None, start_seconds=None, length_seconds=None, auto_verify=True, job_id=None, status_token=None,
         project_id=None, expect_sound=None, track=None, render_type=None, mute_source_events=True, auto_retain=True,
-        receipt=None, checkpoint=None, _signal_path=None, channel_limit=None):
+        receipt=None, checkpoint=None, _signal_path=None, channel_limit=None, stop_after_request_id=None):
     if channel_limit is not None and (channels is None or type(channel_limit) is not int or channel_limit < 1):
         raise ValueError("Use a positive channel_limit with channels for separate WAVs.")
     if channels is not None and action != "mixdown_start":
         raise ValueError("Use channels with action='mixdown_start'.")
     from ..adapters.mixdown_status import studio_observation, validate_token
+    if stop_after_request_id is not None:
+        if action != "mixdown_cancel":
+            raise ValueError("Use stop_after_request_id with mixdown_cancel and the observed job_id.")
+        return studio_observation(v.studio, project_id, status_token, job_id=job_id,
+                                  stop_after_request_id=stop_after_request_id)
     if action == "mixdown_start":
         if status_token is not None:
             validate_token(status_token)
@@ -1357,7 +1374,7 @@ def run(v, action, *, directory=None, file_stem=None, sample_rate=48000, bit_dep
                                 project_id=project_id, checkpoint=checkpoint, start=start, end=end, start_seconds=start_seconds,
                                 length_seconds=length_seconds, bit_depth=bit_depth, file_stem=file_stem)
     if action == "mixdown_status":
-        return studio_observation(v.studio, project_id, status_token)      # memory only, as the 15 body
+        return studio_observation(v.studio, project_id, status_token, job_id=job_id)
     # poll, cancel and the render's undo are the 15 bodies
     return v.audio_export_render(action, job_id=job_id, status_token=status_token, project_id=project_id,
                                  expect_sound=expect_sound, receipt=receipt, checkpoint=checkpoint)

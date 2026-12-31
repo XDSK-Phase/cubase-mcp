@@ -258,6 +258,37 @@ def _process_image313(pid: int) -> str | None:
     return None
 
 
+def confirmed_exit(pid: int) -> bool:
+    """Only an invalid process ID or a signalled Windows process proves exit.
+
+    This path observes one PID already verified by this live exchange's
+    session. Denied access, a long render, hangs and missing events are
+    inconclusive. Use no system-wide process enumeration or project query.
+    """
+    if not _census_is_system() or type(pid) is not int or not 0 < pid <= 0xffffffff:
+        return False
+    import ctypes
+    from ctypes import wintypes as w
+    try:
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+        k.OpenProcess.restype = w.HANDLE
+        k.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+        k.WaitForSingleObject.restype = w.DWORD
+        k.CloseHandle.argtypes = [w.HANDLE]
+        k.CloseHandle.restype = w.BOOL
+        ctypes.set_last_error(0)
+        h = k.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE only
+        if not h:
+            return ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER
+        try:
+            return k.WaitForSingleObject(h, 0) == 0
+        finally:
+            k.CloseHandle(h)
+    except (AttributeError, OSError, OverflowError, ValueError):
+        return False
+
+
 def census_says_gone(pid: int) -> bool:
     """R11-C4: the census proves `pid` no longer runs - it lists Cubase processes but not this one, or it is the
     system census and lists none. A substitute census that lists nothing proves nothing (offline tests, no census)."""

@@ -45,6 +45,8 @@ def _mixdown_terminal(reply: dict) -> tuple[str | None, str | None]:
 
 def _export_diagnosis(reply: dict, state: str | None, failure: str | None) -> dict:
     """D83 emits no input provenance. A stock flag conflates cancellation with ordinary failure."""
+    if state == "completed" and reply.get("stock_cancel_flag_with_complete_file") is True:
+        return {"stock_cancel_flag_note": "Raw export flag with a complete file. It does not establish cancellation."}
     if state not in ("failed", "canceled", None) or reply.get("terminal") is False:
         return {}
     if state is None and reply.get("ok") is True:
@@ -134,6 +136,14 @@ def _submit_mixdown(session, wire, checkpoint):
             session.timeout = previous_timeout
 
 
+def _exited_export(request_id, target, error):
+    return {"status": "incomplete", "ok": False, "host_exited": True, "reason": "host_exited",
+            "outcome": "unknown", "result_unknown": True, "request_id": str(request_id),
+            "target_path": target, "do_not_replay": True, "automatic_retry_allowed": False,
+            "retryable": False, "error": error,
+            "next": "The process exited. Inspect any existing WAV separately. Do not repeat this export."}
+
+
 def start_audio_export_headless(
     session: MailboxSession,
     project: Project,
@@ -205,6 +215,8 @@ def start_audio_export_headless(
     except BridgeError as exc:
         if exc.outcome != "unknown" or not exc.request_id:
             raise
+        if getattr(exc, "host_exited", False):
+            return _exited_export(exc.request_id, str(Path(dir_clean) / f"{stem_clean}.wav"), str(exc))
         # No reply within the budget: the export is still running on Cubase's thread (or ended in a stock message
         # box). Hand back a pollable job instead of an unknown outcome; nothing is repeated.
         pending = PendingExport(int(exc.request_id), project.id, project.pid, project.thread, token,
@@ -343,6 +355,18 @@ def poll_pending_export(mailbox_root: Path, request_id: int,
     waited = round(monotonic() - pending.started, 1)
     try:
         reply = _archived_start_reply(mailbox_root, pending)
+        if not reply:
+            from ..core.host_identity import confirmed_exit
+            if confirmed_exit(pending.pid):
+                _LOOKED.pop(request_id, None)
+                reply = _archived_start_reply(mailbox_root, pending)
+                if not reply:
+                    out = _exited_export(request_id, pending.target_path,
+                                         "Cubase exited without a final export receipt.")
+                    out.update(terminal=True, start_request_job_id=request_id, seconds_since_start=waited)
+                    PENDING_EXPORTS.pop(request_id, None)
+                    _LOOKED.pop(request_id, None)
+                    return out
         if reply:
             out = _start_result(reply)
             out.update(terminal=True, job_id=reply.get("job_id"), start_request_job_id=request_id,
@@ -393,6 +417,11 @@ def poll_audio_export_headless(session: MailboxSession, project: Project, job_id
     if type(job_id) is not int or job_id <= 0:
         raise ValueError("job_id must be a positive integer.")
     reply = session.call(f"poll_headless_audio_export:expected_pid={project.pid}:job_id={job_id}")
+    if (("job_id" in reply and (type(reply["job_id"]) is not int or reply["job_id"] != job_id)) or
+            ("project_root" in reply and reply["project_root"] != getattr(project, "root", None))):
+        return {"ok": False, "terminal": None, "status": "unknown", "job_id": job_id,
+                "request_id": str(reply["id"]), "error": "mixdown_job_or_project_mismatch",
+                "next": "Check the original project and job ID. Do not replay the export."}
     state, failure = _mixdown_terminal(reply)
     return {
         "ok": bool(reply.get("ok")),
@@ -413,6 +442,8 @@ def poll_audio_export_headless(session: MailboxSession, project: Project, job_id
         "product_now": reply.get("product_now"),
         "product_unchanged_since_finish": reply.get("product_unchanged_since_finish"),
         **_bridge_times(reply),
+        **{k: reply[k] for k in ("elapsed_ms", "expected_frames", "execution", "sample_rate",
+                                  "start_seconds", "length_seconds") if k in reply},
         "frame_delta_vs_expected": reply.get("frame_delta_vs_expected"),
         "verification": reply.get("verification"),
         "error": reply.get("error") or failure,
@@ -464,6 +495,24 @@ def cancel_audio_export_headless(session: MailboxSession, project: Project, job_
     }
 
 
+def _render_track_id(project, ref):
+    pid = getattr(project, "id", None)
+    if pid and isinstance(ref, str) and _HEX_REF.fullmatch(ref):
+        return f"{pid}.{ref}"
+    return None
+
+
+def _render_tracks(project, rows):
+    products = []
+    for row in rows or ():
+        if isinstance(row, dict):
+            full = _render_track_id(project, row.get("track_ref"))
+            if full:
+                row = {**row, "track_id": full}
+        products.append(row)
+    return products
+
+
 def run_render_in_place(
     session: MailboxSession,
     project: Project,
@@ -499,22 +548,35 @@ def run_render_in_place(
         "receipt": receipt,
         "render_type": render_type,
         "source_track_ref": source_track_ref,
+        "source_track_id": _render_track_id(project, source_track_ref),
+        "mute_source_events_requested": mute_source_events,
+        "source_event_mute_read_back": reply.get("source_event_mute_read_back"),
+        "product_event_and_pool_clip_read_back": reply.get("product_event_and_pool_clip_read_back"),
         "history_label": reply.get("history_label"),
         "native_called": reply.get("native_called"),
         "native_returned": reply.get("native_returned"),
         "source_event_count": reply.get("source_event_count"),
         "reimport_results_enabled": reply.get("reimport_results_enabled"),
         "native_output_directory_verified": reply.get("native_output_directory_verified"),
-        "product_tracks": reply.get("product_tracks") or [],
+        "product_tracks": _render_tracks(project, reply.get("product_tracks")),
         "product_files": reply.get("product_files") or [],
         "source_track_present": reply.get("source_track_present"),
-        "dialog_path_used": bool(reply.get("dialog_path_used")),
+        "dialog_path_used": reply.get("dialog_path_used"),
         "error": reply.get("error"),
     }
+    if (reply.get("track_tree_why") or reply.get("tree_read") is False
+            or reply.get("error") == "project_track_tree_unreadable_after_render"):
+        out["unverified_track_tree"] = {k: reply[k] for k in ("source_track_present", "track_tree_why")
+                                         if k in reply}
+        out["source_track_present"] = None
     if isinstance(reply.get("failure_recovery"), dict):
         out["failure_recovery"] = reply["failure_recovery"]
     if reply.get("ok") is not True or not receipt:
         return out
+    # Optional follow-up only. Cubase may mute individual events differently.
+    ids = [out["source_track_id"]] + [r.get("track_id") for r in out["product_tracks"] if isinstance(r, dict)]
+    if all(ids) and len(ids) == 1 + len(out["product_tracks"]):
+        out["arrangement_read_args"] = {"tracks": ids}
     if not auto_retain:
         out["status"] = "rendered_pending_receipt"
         return out
@@ -547,15 +609,25 @@ def undo_render_in_place_native(
         raise ValueError("receipt must be a positive integer.")
     reply = session.call(f"undo_render_in_place:{project.wire}:receipt={receipt}", writes=True, checkpoint=checkpoint)
     ok = reply.get("ok") is True and reply.get("track_event_undo_verified") is True
+    # On an unsuccessful 16 tree read, source=false and remaining=0 can
+    # be placeholders (or pre-undo counts). Keep raw fields for diagnosis.
+    uncertain_tree = (reply.get("tree_read") is False or
+                      (not ok and reply.get("source_track_present") is False
+                       and reply.get("tree_read") is not True))
     return {
         "status": "undone" if ok else "incomplete",
         "request_id": str(reply["id"]),
         "receipt": receipt,
-        "own_entry_moved_to_redo": bool(reply.get("own_entry_moved_to_redo")),
+        "own_entry_moved_to_redo": reply.get("own_entry_moved_to_redo"),
         "receipt_released": reply.get("receipt_released"),
-        "product_tracks_remaining": reply.get("product_tracks_remaining"),
-        "source_track_present": reply.get("source_track_present"),
-        "disk_and_pool_rolled_back": bool(reply.get("disk_and_pool_rolled_back")),
+        "product_tracks_remaining": None if uncertain_tree else reply.get("product_tracks_remaining"),
+        "source_track_present": None if uncertain_tree else reply.get("source_track_present"),
+        **({"unverified_track_tree": {k: reply[k] for k in ("source_track_present", "product_tracks_remaining")
+                                      if k in reply}} if uncertain_tree else {}),
+        "source_event_mute_read_back": reply.get("source_event_mute_read_back"),
+        "disk_and_pool_rolled_back": reply.get("disk_and_pool_rolled_back"),
+        **{k: reply[k] for k in ("native_undo_called", "native_undo_returned", "track_event_undo_verified",
+                                 "undo_submitted", "result_unknown", "do_not_replay") if k in reply},
         "product_files": reply.get("product_files") or [],
         "error": reply.get("error"),
     }

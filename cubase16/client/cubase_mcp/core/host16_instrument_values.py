@@ -355,6 +355,8 @@ def priority(s, parsed, wanted, titles, *, covered=None):
         if not isinstance(lanes, list) or found != bool(lanes):
             lanes, why, again = [], "incomplete lane list", True
     except BridgeError as exc:
+        if getattr(exc, "host_exited", False):
+            raise
         from .host16_reads import gap_reason
         why, was = gap_reason(exc), getattr(exc, "native_reply", None) or {}
         # A good reply that did not reach every track: the look at one lane cannot answer either.
@@ -399,7 +401,9 @@ def priority(s, parsed, wanted, titles, *, covered=None):
                 raise BridgeError(why)
             if present:
                 current[pid] = {"native_key": pid + FIRST_PLUGIN_KEY, "point_count": n}
-        except BridgeError:
+        except BridgeError as exc:
+            if getattr(exc, "host_exited", False):
+                raise
             unchecked[pid] = reason
     s.turn.curve_unchecked = {**{k: v for k, v in earlier.items() if k not in wanted}, **unchecked}
     conflicts = []

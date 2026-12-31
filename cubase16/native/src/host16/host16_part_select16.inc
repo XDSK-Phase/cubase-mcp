@@ -45,6 +45,88 @@ static char clipRole(const tr::TNode& n) {
     const auto kind=ttp::kElementClasses[n.cls].elem;
     return kind==ttp::Elem::AudioEvent ? 'e' : kind==ttp::Elem::AudioPart ? 'a' : 0;
 }
+// P449. Only an old, already selected leaf can be named here. No clip
+// target is inferred from this list. walk() verified the owner list, both
+// object views, links and role. These IDs remain local to one operation.
+static char otherKind449(const tr::TNode& n) {
+    if (n.parent<=0 || n.trackSlot) return 0;
+    const auto& p=tr::nodeAt(tr::S(),tr::parentIndex(n));
+    if (p.kind!=tr::Kind::Track || p.cls<0 || !p.iterator) return 0;
+    const char* owner=ttp::kTrackClasses[p.cls].shortName;
+    if (n.kind==tr::Kind::Opaque && n.arrangerSection437 && !strcmp(owner,"MPlayRangeTrackEvent")) return 's';
+    if (n.kind!=tr::Kind::Element || n.cls<0 || strcmp(owner,"MMarkerTrackEvent")) return 0;
+    const auto role=ttp::kElementClasses[n.cls].elem;
+    return role==ttp::Elem::Marker?'m':role==ttp::Elem::RangeMarker?'r':0;
+}
+static std::string member449(const tr::TNode& n) {
+    const char kind=otherKind449(n);
+    if (!kind) return {};
+    const auto& tree=tr::S();
+    const auto& p=tr::nodeAt(tree,tr::parentIndex(n));
+    wc::Fnv h;
+    h.add(kind); h.add(p.obj); h.add(p.cls); h.add(p.gvt); h.add(n.obj);
+    h.add(contentOf(tree,n));
+    // Bind every owner and index (including the track and root), not just
+    // the ordinal on the immediate list. Selection itself is compared below.
+    for (auto* x=&n; x->parent>=0; ) {
+        h.add(x->index);
+        x=&tr::nodeAt(tree,tr::parentIndex(*x));
+        h.add(x->obj);
+    }
+    char value[24]={};
+    snprintf(value,sizeof(value),"%c%016llx",kind,static_cast<unsigned long long>(h.h));
+    return value;
+}
+struct Other449 {
+    bool keep=false;
+    std::string expected;
+    std::unordered_set<uintptr_t> members;
+    bool parse(const char*& args,std::string& base) {
+        constexpr char key[]=":other_selection=";
+        const char* tail=strstr(args,key);
+        if (!tail) return true;
+        const char* word=tail+sizeof(key)-1;
+        if (!strncmp(word,"keep,",5)) { keep=true; word+=5; }
+        else if (!strncmp(word,"replace,",8)) word+=8;
+        else return false;
+        if (!*word || strchr(word,':')) return false;
+        expected=word; base.assign(args,static_cast<size_t>(tail-args)); args=base.c_str();
+        return true;
+    }
+    bool match(const std::vector<uintptr_t>& ids) {
+        if (expected.empty()) return ids.empty();
+        std::string actual;
+        for (const uintptr_t id:ids) {
+            const auto* n=nodeOfObj(id-ttp::kGeneric);
+            const std::string key=n?member449(*n):std::string{};
+            if (key.empty() || !members.insert(id).second) return false;
+            if (!actual.empty()) actual+=';';
+            actual+=key;
+        }
+        return actual==expected;
+    }
+    bool current(uintptr_t obj) const {
+        if (!members.count(obj+ttp::kGeneric)) return false;
+        const auto* n=nodeOfObj(obj);
+        if (!n || !otherKind449(*n)) return false;
+        const auto& p=tr::nodeAt(tr::S(),tr::parentIndex(*n));
+        uintptr_t vt=0,owner=0,list=0;
+        if (!rdv(obj,vt) || !rdv(obj+ttp::kOwner,owner) || !owner ||
+            !rdv(p.obj+ttp::kContainer,list) || owner!=list) return false;
+        return n->arrangerSection437 ? vt==n->opaqueVt299 : tr::elementClassOf(obj,vt)==n->cls;
+    }
+};
+// P437 sections have a verified selected bit outside PNode.flags. Do not
+// let a section appear between selection setup and Glue's actual command.
+static bool sectionsClear449() {
+    const auto& s=tr::S();
+    if (s.arranger394) for (unsigned i=1;i<s.count;++i) {
+        const auto& n=tr::nodeAt(s,i);
+        if (n.arrangerSection437 && n.selected) return false;
+    }
+    return true;
+}
+
 struct ClipLists {
     std::vector<uintptr_t> midi, events, parts, other;
     void split(const uintptr_t* list,unsigned count) {
@@ -64,8 +146,11 @@ struct ClipLists {
     }
 };
 struct Plan {
+    Other449 other;
     ps::Request groups[6];
     bool parse(const char* args,ps::Request& all) {
+        std::string base449;
+        if (!other.parse(args,base449)) return false;
         const char* labels[]={":expected_selected=",":expected_audio=",":parts=",":audio_events=",":expected_audio_parts=",":audio_parts="};
         const char* start=strstr(args,labels[0]);
         if (!start || !strstr(args,":hwnd=0:expected_selected=")) return false;
@@ -130,7 +215,10 @@ static void opInspect(FILE* f, const char* args) {   // 15 inspectProjectSelecte
     const tr::Snapshot& s = tr::snaps[1]; unsigned k = 0;
     for (unsigned i = 1; i < s.count; ++i) {
         const tr::TNode& n = tr::nodeAt(s, i); if (!selected(n)) continue;
-        fprintf(f, "%s{\"primary_token\":\"%llx\",\"selected_known\":true,\"selected\":true,\"concrete_MIDI_Part_role\":%s}", k++ ? "," : "", static_cast<unsigned long long>(n.obj), jb(isPart(n)));
+        fprintf(f, "%s{\"primary_token\":\"%llx\",\"selected_known\":true,\"selected\":true,\"concrete_MIDI_Part_role\":%s", k++ ? "," : "", static_cast<unsigned long long>(n.obj), jb(isPart(n)));
+        if (const auto extra=member449(n); !extra.empty())
+            fprintf(f,",\"other_selection_v1\":\"%s\"",extra.c_str());
+        fputc('}',f);
     }
     fprintf(f, "],\"native_count\":%u,\"error\":null}]}],\"error\":null,\"undo_kind\":\"NA_no_edit_transaction\",\"host_calls_this_request\":0}", k);
 }
@@ -622,7 +710,7 @@ static const char* effect(Events& events) {
 static const char* execute(Events& events, TransportMemory& t, History& h, History& hp) {
     static History h1;
     auto stable=[&] {
-        return bound() && readTree(pNow,j.root) && pNow.token==mBefore.token && censusComplete() &&
+        return bound() && readTree(pNow,j.root) && pNow.token==mBefore.token && censusComplete() && sectionsClear449() &&
             musicMatches(music,j.sources,j.n) && beforeEditSubmit(11,t,h,hp) && hp.top.entry==h.top.entry && granted(11) && glueTransport312(t);
     };
     if(!stable()) return "Glue_selection_or_context_changed";
@@ -690,8 +778,7 @@ static const char* execute(Events& events, TransportMemory& t, History& h, Histo
     fold16::confirmSubmit222(h, h1, j.label, j.verified && j.owned && j.committed);
     return nullptr;
 }
-static void complete(Events& events, FILE* f,const char* why,unsigned calls,TransportMemory& t,History& h,History& hp,bool fault,const char* selectionMatchesInitial) {
-    if(!why) { mBefore=pNow; why=execute(events,t,h,hp); }
+static void complete(Events& events,FILE* f,const char* why,unsigned calls,bool fault,const char* selectionMatchesInitial) {
     const bool unknown=fault || j.fault || j.unsafe || (j.submitted && !j.verified) || (!j.submitted && calls && !selectionMatchesInitial);
     fprintf(f,"\"native_cleanup_complete\":%s,\"position_cleanup_pending\":%s,\"preparer_cleanup_pending\":%s,\"cursor_changed_after_submit\":%s,",
             jb(!j.timeLive && !j.prepLive),jb(j.timeLive),jb(j.prepLive),jb(j.cursorChanged));
@@ -759,39 +846,55 @@ static void opSelect(FILE* f, const char* args, bool glue=false) {
     ClipLists initial;
     if (ps::clipOpen()) {
         initial.split(before,had);
-        if (!initial.other.empty()) return refuse15(f,"current_selection_contains_objects_outside_requested_clip_scope");
+        if (mixed) {
+            if ((glue && plan.other.keep) || !plan.other.match(initial.other))
+                return refuse15(f,plan.other.expected.empty()?"current_selection_contains_objects_outside_requested_clip_scope":"expected_current_Project_selected_set_changed");
+            for (const auto id:initial.other) {
+                expected.insert(id);
+                if (plan.other.keep) wanted.insert(id);
+            }
+        }
         if (!mixed) { // add MIDI or clear just MIDI. Never deselect unrelated audio.
             had=0; for (auto id:initial.midi) before[had++]=id;
         }
     }
     if (!sameSet(before, had, expected)) return refuse15(f, "expected_current_Project_selected_set_changed", "another selection than expected, or an object that is not a MIDI Part is selected");
-    for (unsigned i = 0; i < had; ++i) { const tr::TNode* n = nodeOfObj(before[i] - ttp::kGeneric); if (!n || (mixed ? !clipRole(*n) : !isPart(*n))) return refuse15(f, "current_selected_non_MIDI_object_restore_scope_unsupported"); }
+    for (unsigned i = 0; i < had; ++i) { const tr::TNode* n = nodeOfObj(before[i] - ttp::kGeneric); if (!n || (mixed ? (!clipRole(*n) && !plan.other.members.count(before[i])) : !isPart(*n))) return refuse15(f, "current_selected_non_MIDI_object_restore_scope_unsupported"); }
     if (const char* gate = editGateRefusal()) return refuse15(f, gate, gateResolver(gate));
     const unsigned long long callsBefore = state.hostCalls; unsigned calls = 0, count = 0; bool began = false, ended = false, fault = false; const char* why = nullptr;
     for (unsigned i = 0; i < had; ++i) if (!wanted.count(before[i])) chosen[count++] = before[i];
-    const unsigned off = count;
+    unsigned off = count;
     for (const auto& w : req.want) if (!expected.count(static_cast<uintptr_t>(w.id))) chosen[count++] = static_cast<uintptr_t>(w.id);
     if (glue) {
         if (const char* err=glue185::preflight(glueStorage,req,plan,t,h,hp)) return refuseBeforeSelection(f,callsBefore,err);
     }
     bool lostBindingAfterCall=false;
-    if (count) {
+    std::vector<uintptr_t> changes449;
+    if (mixed) changes449.reserve(count);
+    std::unordered_set<uintptr_t> rolling449;
+    Store original449;
+    auto apply449 = [&](bool restoring) -> const char* {
         Store s, again;
         auto bind = [&](Store& dest) { return findStore(root, dest, ps::clipOpen(), req.hwnd); };
-        if (const char* bad = bind(s)) return refuseBeforeSelection(f, callsBefore, bad);
-        if (glue && !s.matches(glue185::j.store)) return refuseBeforeSelection(f,callsBefore,"Glue_project_view_changed");
+        if (const char* bad = bind(s)) return bad;
+        if (restoring && !s.matches(original449)) return "selection_owner_changed";
+        if (!restoring) original449=s;
+        if (glue && !s.matches(glue185::j.store)) return "Glue_project_view_changed";
         const uintptr_t tBegin = target("g.sel.begin", 0), tEnd = target("g.sel.end", 0), tOn = target("g.sel.select", ps::rows::kSelectSlot), tOff = target("g.sel.deselect", ps::rows::kDeselectSlot);
         const uintptr_t tHold = target("g.sel.hold", ps::rows::kHoldSlot), tDrop = target("g.sel.drop", ps::rows::kDropSlot);
-        if (!tHold || !tDrop || !tBegin || !tEnd || !tOn || !tOff) return refuseBeforeSelection(f, callsBefore, "unsupported_project_part_selection_binary", gateLog.why);
+        if (!tHold || !tDrop || !tBegin || !tEnd || !tOn || !tOff) return "unsupported_project_part_selection_binary";
         if (!freshProject(root, ws.scopeEpoch) || !beforeEditSubmit(11, t, h, hp))
-            return refuseBeforeSelection(f, callsBefore, "context_history_tree_or_track_selection_changed");
+            return "context_history_tree_or_track_selection_changed";
         using Notify = void (*)(void*); using Count = unsigned (*)(void*); using Change = bool (*)(void*, void*); void* const store = reinterpret_cast<void*>(s.store);
         bool lostBinding=false;
         auto here = [&] { // 15 bindWindow. Never query again after a lost recipient or a getter fault.
             if (!lostBinding) lostBinding=bind(again)!=nullptr || !s.matches(again);
             return !lostBinding;
         };
-        if (s.front && !here()) return refuseBeforeSelection(f, callsBefore, "fresh_Project_window_unit_store_binding_changed");
+        if (s.front && !here()) return "fresh_Project_window_unit_store_binding_changed";
+        auto valid449 = [&](uintptr_t obj) {
+            return currentClip(obj,mixed) || (mixed && plan.other.current(obj));
+        };
         auto change = [&] {
             if (!here()) { why = "fresh_Project_window_unit_store_binding_changed"; return; }
             if(glue && !glue185::glueTransport312(t)) { why="Glue_transport_owner_or_recording_changed_before_select"; return; }
@@ -799,14 +902,18 @@ static void opSelect(FILE* f, const char* args, bool glue=false) {
             if (ps::clipOpen() && (!freshProject(root,ws.scopeEpoch) || !readTree(pNow,root) ||
                 pNow.token!=mBefore.token || !beforeEditSubmit(11,t,h,hp)))
                 why="context_history_or_selection_changed_after_begin";
+            if (!why && mixed && tr::S().arranger394 &&
+                !sameSet(now,selection(now),restoring?rolling449:expected))
+                why="context_history_or_selection_changed_after_begin";
             for (unsigned i = 0; i < count && !why; ++i) {
                 const uintptr_t part = chosen[i] - ttp::kGeneric; uint32_t flags = 0; const bool on = i >= off;
                 if (!here()) { why = "fresh_Project_window_unit_store_binding_changed"; break; }
                 if(glue && !glue185::glueTransport312(t)) { why="Glue_transport_owner_or_recording_changed_during_select"; break; }
-                if (!currentClip(part,mixed) || !rdv(part + ttp::kFlags, flags)) { why = "selected_object_unreadable"; break; }
+                if (!valid449(part) || !rdv(part + ttp::kFlags, flags)) { why = "selected_object_unreadable"; break; }
                 if (((flags & ttp::kSelectedBit) != 0) == on) continue;   // a group of the host has already taken it along
                 ++calls; reinterpret_cast<Change>(callAddress(on ? tOn : tOff))(store, reinterpret_cast<void*>(part)); wcall();
-                if (!currentClip(part,mixed) || !rdv(part + ttp::kFlags, flags) || ((flags & ttp::kSelectedBit) != 0) != on) why = "native_group_or_observer_selection_differs_explicit_target_inspect_no_retry";
+                if (!valid449(part) || !rdv(part + ttp::kFlags, flags) || ((flags & ttp::kSelectedBit) != 0) != on) why = "native_group_or_observer_selection_differs_explicit_target_inspect_no_retry";
+                else if (!restoring && mixed) changes449.push_back(chosen[i]);
             }
             // 15 brackets the original held store. Changing the model or foreground
             // stops further selection but does not cancel a Begin on a still-attached
@@ -822,29 +929,111 @@ static void opSelect(FILE* f, const char* args, bool glue=false) {
         };
         if (!H16_GUARD(body, "host16_part_select")) { fault = true; state.hostFault = true; latch("w11_part_select", "read_chain_guarded_fault_during_host_call"); wdrop("host_fault"); why = "read_chain_guarded_fault_during_host_call"; }
         lostBindingAfterCall=lostBinding;
-    }
-    const bool read = !fault && freshProject(root, ws.scopeEpoch) && readTree(pNow, root) && (!ps::clipOpen() || censusComplete());
+        return nullptr;
+    };
+    if (count) if (const auto* failure=apply449(false))
+        return refuseBeforeSelection(f,callsBefore,failure,!strcmp(failure,"unsupported_project_part_selection_binary") ? gateLog.why : nullptr);
+    bool read = !fault && freshProject(root, ws.scopeEpoch) && readTree(pNow, root) && (!ps::clipOpen() || censusComplete());
     unsigned have = read ? selection(now) : 0;
     ClipLists actual; bool otherKept=true;
     if (read && ps::clipOpen()) {
         actual.split(now,have);
+        otherKept=(!mixed || plan.other.keep) ? actual.other==initial.other : actual.other.empty();
         if (!mixed) {
-            otherKept=actual.events==initial.events && actual.parts==initial.parts;
+            otherKept=otherKept && actual.events==initial.events && actual.parts==initial.parts;
             have=0; for (auto id:actual.midi) now[have++]=id;
         }
     }
-    bool expanded=read && ps::clipOpen() && !wanted.empty() && have>wanted.size() && !why;
+    bool expanded=read && ps::clipOpen() && !req.want.empty() && have>wanted.size() && !why;
     if (expanded) {
         std::unordered_set<uintptr_t> seen(now,now+have);
         for (const auto id:wanted) if (!seen.count(id)) expanded=false;
     }
-    bool effect=read && (sameSet(now,have,wanted) || expanded) && began==ended && !lostBindingAfterCall && !fault && actual.other.empty() && otherKept;
+    bool effect=read && (sameSet(now,have,wanted) || expanded) && began==ended && !lostBindingAfterCall && !fault && otherKept;
     bool kept = read && sameIgnoringSelection(mBefore, pNow) && beforeEditSubmit(11, t, h, hp) && hp.top.entry == h.top.entry, tracks = read && mBefore.count == pNow.count;
     for (unsigned i = 0; tracks && i < pNow.count; ++i) if (static_cast<tr::Kind>(pNow.n[i].kind) == tr::Kind::Track && (pNow.n[i].flags ^ mBefore.n[i].flags) & ttp::kSelectedBit) tracks = false;
     if (ps::clipOpen()) effect=effect && !why && kept && tracks && (!mixed || plan.bound());
     if (effect) why = nullptr; else if (!why) why = read ? "native_group_or_observer_selection_differs_explicit_target_inspect_no_retry" : pNow.error ? pNow.error : "after_state_unreadable";
-    if (glue) return glue185::complete(glueStorage,f,expanded ? "Glue_selection_expanded_no_submit" : why,calls,t,h,hp,fault || began!=ended,
-                                     read && kept && tracks ? jb(sameSet(now, have, expected)) : nullptr);
+
+// The setup may have made a partial selection even though no Glue was sent.
+// Use the same held-store operation for its inverse, never a project undo.
+// Compare only with our last known set. An expanded set, handoff, lost
+// receiver, uncertain execution or any commit attempt precludes restoration.
+    if (glue && !why && expanded) why="Glue_selection_expanded_no_submit";
+    if (glue && !why) {
+        mBefore=pNow;
+        why=glue185::execute(glueStorage,t,h,hp);
+    }
+    const unsigned setupCalls=calls;
+    bool restorationKnown=read && kept && tracks;
+    const bool setupMatched449=restorationKnown && sameSet(now,have,expected);
+    bool restored=setupMatched449;
+    const auto& job449=glue185::j;
+    const bool unresolved449=glue && (job449.submitted || job449.fault || job449.unsafe ||
+                                      job449.timeLive || job449.prepLive);
+    if (mixed && why && calls && !unresolved449 && restorationKnown && !restored) {
+        restorationKnown=false;
+        auto unchanged449=[&]() {
+            if (fault || state.hostFault || !began || !ended || lostBindingAfterCall ||
+                !granted(11) || !freshProject(root,ws.scopeEpoch) || !readTree(pNow,root) ||
+                !censusComplete() || !sameIgnoringSelection(mBefore,pNow) || !plan.bound() ||
+                !beforeEditSubmit(11,t,h,hp) || hp.top.entry!=h.top.entry ||
+                (glue && !glue185::glueTransport312(t))) return false;
+            for (unsigned i=0;i<pNow.count;++i) {
+                if (static_cast<tr::Kind>(pNow.n[i].kind)==tr::Kind::Track &&
+                    ((pNow.n[i].flags^mBefore.n[i].flags)&ttp::kSelectedBit)) return false;
+            }
+            return true;
+        };
+        auto observe449=[&]() {
+            have=selection(now); actual=ClipLists{}; actual.split(now,have);
+            restored=sameSet(now,have,expected); restorationKnown=true;
+        };
+        rolling449=expected;
+        for (const auto id:changes449) {
+            if (!rolling449.erase(id)) rolling449.insert(id);
+        }
+        if (unchanged449()) {
+            observe449();
+            if (!restored && sameSet(now,have,rolling449)) {
+                // The only candidates are IDs this call actually changed.
+                count=0;
+                for (unsigned i=0;i<have;++i) if (!expected.count(now[i])) chosen[count++]=now[i];
+                off=count;
+                for (unsigned i=0;i<had;++i) if (!rolling449.count(before[i])) chosen[count++]=before[i];
+                const char* failed=why;
+                mBefore=pNow;
+                why=nullptr;
+                if (count) {
+                    began=ended=false;
+                    const auto* setup=apply449(true);
+                    restorationKnown=false;
+                    if (!setup && unchanged449()) observe449();
+                }
+                why=failed;
+            }
+        }
+        if (!restorationKnown) {
+            read=false; kept=false; tracks=false;
+            have=0; actual=ClipLists{};
+        }
+    }
+    if (!initial.other.empty() && mixed) {
+        unsigned markers=0,ranges=0,sections=0;
+        for (const auto ch:plan.other.expected) {
+            if (ch=='m') ++markers;
+            if (ch=='r') ++ranges;
+            if (ch=='s') ++sections;
+        }
+        fprintf(f,"\"other_selected_before\":%u,\"other_selection_types\":{\"marker\":%u,\"cycle\":%u,\"section\":%u},"
+                  "\"other_selection_preserved\":%s,",static_cast<unsigned>(initial.other.size()),markers,ranges,sections,
+                  glue && job449.submitted ? "null" : read ? jb(actual.other==initial.other) : "null");
+    }
+    if (mixed && why && setupCalls && !unresolved449)
+        fprintf(f,"\"selection_restore_calls\":%u,\"selection_restored\":%s,",
+                calls-setupCalls,restorationKnown?jb(restored):"null");
+    if (glue) return glue185::complete(glueStorage,f,why,calls,fault || began!=ended,
+                                       restorationKnown ? jb(setupMatched449) : nullptr);
     if (count) wuse();
     fprintf(f, "\"ok\":%s,\"read_only\":false,\"selection_mutation_calls\":%u,\"before_notified\":%s,\"after_notified\":%s,\"effect_verified\":%s,\"current_selected_set_complete\":%s,"
                "\"selection_proof_scope\":\"Project_object_set_typed_tree_track_selection_and_history\",\"selection_tree_and_history_preserved\":%s,\"track_selection_unchanged\":%s,\"history_unchanged\":%s,"

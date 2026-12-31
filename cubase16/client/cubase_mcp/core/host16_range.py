@@ -156,7 +156,8 @@ def _select(session, target, checkpoint, range_action=None, archives=None):
 
     steps={}
     out=dict(project_id=p.id, status="dispatched_unverified", effect_verified=False,
-             selection_time_verified=False, requested_range_seconds={"start":pair[0],"end":pair[1]},
+             selection_verified=False, selection_time_verified=False,
+             requested_range_seconds={"start":pair[0],"end":pair[1]},
              source="current_locators" if requested is None else "specified",
              restore_requested=restore, locator_restore="not_needed", steps=steps,
              range_tool_requested=False, active_tool_verified=False, automatic_retry_allowed=False)
@@ -420,6 +421,12 @@ def _select(session, target, checkpoint, range_action=None, archives=None):
             out["do_not_replay"]=True
         else:
             out["outcome"]="not_submitted"
+    elif range_action is None:
+        loc_note = ("Original locators were preserved." if out.get("locators_preserved") is True
+                    else "Locators remain at the requested range." if not restore
+                    else "Check locator_restore for locator state.")
+        out["note"] = ("Range selection was dispatched via Range Tool + Select in Loop. Cubase does not expose "
+                       f"range-selection readback, so bounds are unverified. {loc_note}")
     return out
 
 

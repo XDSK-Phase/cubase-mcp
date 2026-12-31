@@ -667,7 +667,22 @@ def selected_parts(session: MailboxSession, parts: list[Part]) -> list[str] | No
     return selected_clips(session, parts, {}, None)[0]
 
 
-def selected_clips(session, parts, audio_by_primary, project):
+def clip_edit_selection449(session, parts, by_audio, project, *, keep, glue, checkpoint):
+    context = []
+    if type(session).__name__ == "Session16" and (glue or session.turn.tool == "project_select"):
+        # A switch from Range to Object selection can reveal a different set.
+        # Take the same one observation only after that existing tool choice.
+        session.prepare_clip_read449("glue_midi_parts" if glue else "set_project_midi_part_selection", checkpoint)
+        midi, audio = selected_clips(session, parts, by_audio, project, context=context)
+    else:
+        midi, audio = selected_clips(session, parts, by_audio, project)
+    suffix = ""
+    if context and midi is not None and audio is not None:
+        suffix = ":other_selection=" + ("keep," if keep else "replace,") + ";".join(context)
+    return midi, audio, suffix
+
+
+def selected_clips(session, parts, audio_by_primary, project, *, context=None):
     """One stable native view read. Never infer selection from track focus or a shared name."""
     seed = parts[0] if parts else None
     if not seed and not audio_by_primary:
@@ -685,6 +700,7 @@ def selected_clips(session, parts, audio_by_primary, project):
     midi = {part.node.get("native_primary_ref"): part.id for part in parts}
     selections, audio = set(), set()
     audio_known = True
+    extra_frame = None
     for root in reply.get("roots") or []:
         for view in root.get("track_views") or []:
             if not view.get("unit_is_current"):
@@ -699,9 +715,21 @@ def selected_clips(session, parts, audio_by_primary, project):
             if not midi_set.issubset(midi):
                 return None, None
             selections.add(frozenset(midi[token] for token in midi_set))
-            if any(token not in midi and token not in audio_by_primary for token in selected):
-                audio_known = False  # never present an unrecognized selection as empty
+            outside = selected.difference(midi, audio_by_primary)
+            if outside:
+                keys = tuple(r.get("other_selection_v1") for r in rows
+                             if r["selected"] and r["primary_token"] in outside)
+                if (context is None or len(keys) != len(outside)
+                        or not all(isinstance(key, str) and re.fullmatch(r"[mrs][a-f0-9]{16}", key) for key in keys)):
+                    audio_known = False
+            else:
+                keys = ()
+            if extra_frame is not None and extra_frame != keys:
+                audio_known = False
+            extra_frame = keys
             audio.add(frozenset(audio_by_primary[token] for token in selected if token in audio_by_primary))
+    if context is not None and audio_known and extra_frame:
+        context.extend(extra_frame)
     return (sorted(selections.pop()) if len(selections) == 1 else None,
             sorted(audio.pop()) if audio_known and len(audio) == 1 else None)
 

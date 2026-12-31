@@ -108,17 +108,92 @@ def run(s, action, *, track=None, tracks=None, scope=None, checkpoint=None, **kw
         if reading and not refs:
             raise _bad("Read the native track color by track, tracks, scope='selection' or scope='all'.")
     if reading:
+        nodes_by_ref = {}
+        tree_ok = False
+        try:
+            tree_snap = s.tree()
+            for n in tree_snap.get("nodes") or ():
+                if isinstance(n, dict) and isinstance(n.get("event_ref"), str):
+                    nodes_by_ref[n["event_ref"]] = n
+            tree_ok = bool(nodes_by_ref)
+        except Exception:
+            nodes_by_ref = {}
+        color_cache = {}
+        def read_one(ref_id):
+            if ref_id in color_cache:
+                return color_cache[ref_id]
+            r = s.native(f"{COLOR}:{s.project.wire}:track_ref={ref_id}")
+            if (not R._ok_reply(r, s.project) or r.get("track_ref") != ref_id or r.get("read_only") is not True
+                    or (scoped_read and not _colour_source(s.project, r))
+                    or r.get("two_reads_stable") is not True or r.get("native_mutation_calls") != 0):
+                raise _bad("Current formal track color could not be verified.")
+            color_cache[ref_id] = r
+            return r
         rows = []
         for ref in refs:
-            r = s.native(f"{COLOR}:{s.project.wire}:track_ref={ref}")
-            if (not R._ok_reply(r,s.project) or r.get("track_ref")!=ref or r.get("read_only") is not True
-                    or (scoped_read and not _colour_source(s.project, r))
-                    or r.get("two_reads_stable") is not True or r.get("native_mutation_calls")!=0):
-                raise _bad("Current formal track color could not be verified.")
-            rows.append({"track_id":s.project.id+"."+ref, **{k:r[k] for k in
-                        ("palette_index","index_available","custom_color_property_present",
-                         "color_override_property_present","scope") if k in r}})
-        return {"status":"read","project_id":s.project.id,"tracks":rows}
+            r = read_one(ref)
+            raw_own = r.get("palette_index")
+            own_idx = raw_own if (r.get("index_available") is True and type(raw_own) is int and raw_own >= 0) else None
+            inherited = None
+            ancestor_unverified = False
+            if own_idx is None:
+                if not tree_ok or ref not in nodes_by_ref:
+                    ancestor_unverified = True
+                else:
+                    seen_anc = {ref}
+                    parent_ref = nodes_by_ref[ref].get("parent_event_ref")
+                    while isinstance(parent_ref, str) and parent_ref in nodes_by_ref and parent_ref not in seen_anc:
+                        seen_anc.add(parent_ref)
+                        pnode = nodes_by_ref[parent_ref]
+                        if pnode.get("formal_track_compatible") is True:
+                            try:
+                                pr = read_one(parent_ref)
+                                if pr.get("index_available") is True and type(pr.get("palette_index")) is int and pr["palette_index"] >= 0:
+                                    inherited = {
+                                        "track_id": s.project.id + "." + parent_ref,
+                                        "track_name": pnode.get("name"),
+                                        "palette_index": pr["palette_index"],
+                                    }
+                                    break
+                            except Exception:
+                                ancestor_unverified = True
+                                break
+                        parent_ref = pnode.get("parent_event_ref")
+            if own_idx is not None:
+                source = "track_override"
+                eff_idx = own_idx
+                vis_note = "Explicit track color override palette index observed."
+            elif inherited is not None:
+                source = "inherited_from_folder"
+                eff_idx = inherited["palette_index"]
+                vis_note = f"No track override; inherits folder {inherited['track_name']!r} palette index {eff_idx}."
+            elif ancestor_unverified:
+                source = "ancestor_unverified"
+                eff_idx = None
+                vis_note = "No explicit track color override observed; ancestor folder color could not be verified."
+            else:
+                source = "cubase_default"
+                eff_idx = None
+                vis_note = ("No explicit track or ancestor folder color override is stored; "
+                            "Cubase displays its host default color for this track type (not stored as a palette index).")
+            rows.append({
+                "track_id": s.project.id + "." + ref,
+                "track_name": (nodes_by_ref.get(ref) or {}).get("name"),
+                "color_source": source,
+                "effective_palette_index": eff_idx,
+                "visible_color_known": eff_idx is not None,
+                "own_override": {
+                    "has_override": own_idx is not None,
+                    "palette_index": own_idx,
+                    "custom_color_property_present": r.get("custom_color_property_present"),
+                    "color_override_property_present": r.get("color_override_property_present"),
+                },
+                "inherited_from": inherited,
+                "note": vis_note,
+                **{k: r[k] for k in ("palette_index", "index_available", "custom_color_property_present",
+                                     "color_override_property_present", "scope") if k in r},
+            })
+        return {"status": "read", "project_id": s.project.id, "tracks": rows}
     wire = f"{VIEW}:{s.project.wire}:action={action}:scope={scope}"
     if refs:
         wire += ":tracks="+",".join(refs)

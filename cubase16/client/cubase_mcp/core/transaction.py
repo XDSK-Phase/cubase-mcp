@@ -373,6 +373,9 @@ def _new_registration(scope: DeferralScope, entry: str, reply: dict) -> None:
     # step was removed. Do not rebind its aliases to its successor. A single fold
     # with multiple IDs still follows the existing fold_result path.
     prior = scope.entry_txns.get(entry)
+    place = getattr(scope, "_calling447", None)
+    if place is not None and reply.get("id") is not None and str(reply["id"]) not in (prior or ()):
+        scope._registered_places447.setdefault(str(reply["id"]), place)
     if prior and reply.get("id") is not None and str(reply["id"]) not in prior:
         _split(scope,"a native history entry was replaced",None)
 

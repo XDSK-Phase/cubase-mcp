@@ -258,7 +258,7 @@ def _synth_ui313(args):
     return False
 
 
-def _uses_ui312(name, args, write, audition, *, browser_open=False):
+def _uses_ui312(name, args, write, audition, *, browser_open=False, direct_track_preset=False):
     """Only a call that uses the interactive surface can conflict with pointer capture.
 
     A genuine menu, modal window or recording handoff is handled separately.
@@ -309,7 +309,7 @@ def _uses_ui312(name, args, write, audition, *, browser_open=False):
             return False
         return args.get("foreground", "auto") != "refuse"
     if name == "track_preset":
-        return action == "load"
+        return action == "load" and not direct_track_preset
     if name == "cubase_command":
         return action == "run"
     if name == "expression_map":
@@ -804,7 +804,7 @@ class Turn:
                         and result["audition"].get("stop_request_id") is None)
             self.review_write |= risk.review and not observed
 
-    async def before(self, name, args, write, *, browser_open=False):
+    async def before(self, name, args, write, *, browser_open=False, direct_track_preset=False):
         batch_scope.begin_tool()
         if name == "mixer_meters_read" and args.get("play_from") is None and args.get("play_seconds") is None:
             write = False
@@ -815,7 +815,8 @@ class Turn:
         status = name == "transport_control" and args.get("action") == "status"
         audition = (name == "mixer_meters_read" and args.get("play_from") is not None
                     and args.get("play_seconds") is not None and args.get("scope") != "range_loudness")
-        self.uses_ui312 = not local and _uses_ui312(name, args, write, audition, browser_open=browser_open)
+        self.uses_ui312 = not local and _uses_ui312(
+            name, args, write, audition, browser_open=browser_open, direct_track_preset=direct_track_preset)
         defer = await self._boundary(name, args, write, local, status, audition)
         if defer is not None:
             return defer
