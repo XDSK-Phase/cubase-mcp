@@ -1,0 +1,121 @@
+# Connect your assistant to Cubase 16
+
+[简体中文](QUICKSTART.zh-CN.md) · [16 client guide](README.md) · [Installation and recovery](native/INSTALL.md) · [Repository](../README.md)
+
+**Client 0.10.0 targets Cubase Pro 16.0.5.174 on Windows x64.** You need your own licensed installation of that build. This source release includes the Python client and native bridge source. You build the bridge locally. See the [notice](../NOTICE.md) and [credits](../CONTRIBUTORS.md).
+
+A first request can be as simple as “Find both Sampler Tracks named Atlas. Tell me which sample each uses, its start and end, and the pitch envelope settings. Leave playback and the project untouched.” The assistant can read both inventories together, then use the channel IDs to distinguish the two instruments.
+
+## 1. Install the Python client
+
+Keep the repository's root package for Cubase 15. The 16 package lives in `cubase16/`. Both import `cubase_mcp`, so give each its own virtual environment and MCP service name. Use a fresh environment for an upgrade and keep the previous one for rollback.
+
+Start in `cubase16/` in PowerShell. The package requires Python 3.12 or later. The reference installation used **64-bit Python 3.14**. Run each command separately and stop if it fails.
+
+```powershell
+py -3.14 -m venv .venv16
+$python = (Resolve-Path -LiteralPath .\.venv16\Scripts\python.exe).Path
+& $python -m pip install -c .\constraints-tested.txt .
+& $python -m pip check
+& $python -I -B -m cubase_mcp --help
+$python
+```
+
+Keep the absolute path printed on the last line. Normal pip installation already creates a bytecode cache. No manual compilation is needed for the Python client. The help screen confirms the client entry point. The native bridge is installed separately.
+
+## 2. Build and install the 16 bridge
+
+Open a Visual Studio Developer PowerShell targeting **x64**, with MSVC and the Windows SDK. As an ordinary user, start in `cubase16/`. Build into a new directory. If you choose another name, use it for every `-BuildDir` below.
+
+```powershell
+$python = (Resolve-Path -LiteralPath .\.venv16\Scripts\python.exe).Path
+Set-Location -LiteralPath .\native
+& $python -m pip install -r .\requirements-build.txt
+& $python -B .\build.py --check-sources
+& $python -B .\build.py --out build-16
+.\install.ps1 -Action Check -BuildDir .\build-16
+```
+
+`--check-sources` checks the source without producing a DLL. Review the build and `Check` output. The installer does not check your Cubase executable. Confirm the full host version independently.
+
+Save work and close all Cubase and Nuendo instances. For a first installation, open a 64-bit administrator PowerShell, return to the **same `cubase16/native/` directory**, and run only the installation step there.
+
+```powershell
+.\install.ps1 -Action Install -BuildDir .\build-16
+```
+
+For a bridge already managed by this installer, use `-Action Update` instead of `-Action Install`. Keep `InstalledBuild` and any `BackupId` returned. If a receipt is missing or the installed files differ, leave them intact and follow [installation and recovery](native/INSTALL.md). Keep the 15 bridge, service and mailbox unchanged.
+
+## 3. Connect the service
+
+Choose [Codex TOML](examples/codex.toml) or [MCP JSON](examples/mcpServers.json). Merge the `cubase16` entry into your existing configuration. Replace `<ABSOLUTE_PATH_TO_16_PYTHON_EXE>` with the path from step 1. In JSON, use forward slashes or escape backslashes. Both examples launch the standard server with `-I -B -m cubase_mcp --profile full`.
+
+The default host is 16.0.5.174. If you need a custom executable, pass `--cubase-exe` followed by its absolute path in this service's arguments. Avoid a global `CUBASE_EXE_PATH`, which can redirect the other client.
+
+Start Cubase 16 at the empty Hub. Run the MCP client under the same Windows account. Reconnect and call `cubase_status`. Check `connected`, `host.version`, `cubase_pid` and `build_id`. Match the PID to the intended instance and the build ID to `InstalledBuild`. Resolve mismatches before editing. The version next to `Cubase 16 MCP` at initialization identifies the Python client.
+
+## 4. Make a read-only first call
+
+Open a disposable project of your own. To try the Atlas example, use a project with two Sampler Tracks carrying that name. Pass [read-first.json](examples/read-first.json) as the **arguments** to `cubase_batch`. It requests the arrangement and instrument inventory without playing or saving.
+
+Each tool's output is in `steps[].result`. Find the step by `id` and confirm `status="ok"` before using its result. The example returns two collections.
+
+| Step ID | Collection in that step | Use |
+|---|---|---|
+| `song` | `result.tracks[]` | The track's `id` identifies the target of `part_create`. |
+| `slots` | `result.instruments.slots[]` | The instrument slot's `plugin_id` identifies the parameter target. |
+
+Match the two collections on a shared, nonempty `channel_id`. If a step failed or the match is ambiguous, read the affected inventory again before targeting an instance. Names can repeat, and row order can differ between lists.
+
+For a Sampler Track, pass the slot's `sampler_control.inspect` object unchanged to `plugin_slot_control` when available. The `inspect_preset` result's `sampler_control.source_path` identifies the assigned file. Check sound separately. To inspect specific parameters, substitute that slot's `plugin_id` and call `plugin_parameters_read` with these arguments.
+
+```json
+{"plugin_id":"<PLUGIN_ID>","query":"id:12,21,22,110,111","include_hidden":true}
+```
+
+Check each returned title, display and unit, plus `unavailable_parameters` for omissions. An amount with no unit has no confirmed semitone scale. Envelope percentages alone do not establish milliseconds.
+
+Open the MCP resource `cubase://guide/quickstart` for positions, batching and receipts. One batch can span several native undo steps. If a write has an uncertain outcome, check the [original receipt](README.md#read-saved-receipts-offline) and current project before deciding whether to edit again.
+
+## What was tested
+
+The standard full profile offers 83 tools. The [operation checklist](COVERAGE.md) distinguishes completed actions, partial evidence and untested workflows across 356 cases. Testing used Windows x64 and Cubase Pro 16.0.5.174.
+
+- Use `project_overview(identity_only=true)` for the project ID. Reference that step as `${ctx.project_id}` if its ID is ctx. A file path alone says nothing about pending edits. Check `project.document.modified` on the full overview. Null means unknown.
+- Operations requiring a clip selection, including shared copies and glue, can switch the Range Tool to Object Selection and leave it active. Reference a single glue result as `${joined.merged_part_id}` for step joined. For groups use `merged_part_ids`.
+- To pick a destination, call `project_save` with `mode="headless_save_copy"` and a fresh `target_path`. A bare name uses the configured project output root. Auto Save snapshots need `--project-backup-source` pointing at an existing project.
+- Peak levels and integrated loudness answer different questions. If the master meter is uninitialized, an explicit `mixer_meters_read(scope="range_loudness", play_from="1:1", play_seconds=8)` renders that range for measurement.
+
+## Optional components
+
+### Start a new project
+
+Use your own saved empty 16 project as `template_path` in `project_create` and choose a new destination name. See [project templates](README.md#create-the-first-project). No user projects are included.
+
+### Offline synth workers
+
+For Init capture, preset reload checks and offline audition, follow the [16 worker build and checks](README.md#optional-offline-synth-workers). Use this release's `synth-host/` source, a complete VST 3 SDK and trusted local plug-ins. After building and testing `SynthHost`, run the installer once from `cubase16/`.
+
+```powershell
+$python = (Resolve-Path -LiteralPath .\.venv16\Scripts\python.exe).Path
+& $python -I -B .\synth-host\install.py .\build-synth\host\Release\host.json --install
+```
+
+Set `CUBASE_MCP_SYNTH_HOST` in the 16 service's environment to the printed absolute `host.json` path, then reconnect. Omit `--install` to verify the local build without copying. Offline audition uses a separate instance without the Cubase channel chain.
+
+### Live listening in the official Codex app
+
+Standard stdio keeps listening off. For explicit opt-in, follow the [shared VST3 build instructions](../extensions/codex-listen/README.md) **only for building, validating and installing the listening plug-in**. That page's MCP launch example targets 15.
+
+Keep the matching 16 source checkout. Its `client/codex_listen.py` and `client/gpt/` are separate from the installed wheel. In Codex, replace the existing 16 entry's arguments and merge the environment key below. Use the same Python executable as step 1 and the absolute path to **`cubase16/client/codex_listen.py`**. Keep any other service settings. Avoid two servers controlling the same host.
+
+```toml
+[mcp_servers.cubase16]
+command = '<ABSOLUTE_PATH_TO_16_PYTHON_EXE>'
+args = ['-I', '-B', '<ABSOLUTE_PATH_TO_CUBASE16_CLIENT_CODEX_LISTEN_PY>', '--profile', 'full']
+
+[mcp_servers.cubase16.env]
+CUBASE_CODEX_LISTEN = 'opt-in-v1'
+```
+
+The official Windows Codex app must launch the Python process directly with the full profile. Omit the 15 mailbox. After reconnecting, insert Cubase Listen on the intended bus. Use `audio_listen` with `action="status"` to identify the source, then explicitly enable it with `action="on"`. Use `action="off"` after capture. For standard operation, restore the ordinary arguments and remove the opt-in key.

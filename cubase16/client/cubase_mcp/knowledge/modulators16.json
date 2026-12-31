@@ -1,0 +1,492 @@
+{
+"source": "Parameter tables in the program files of Cubase 16.0.5.174; not seen live. plugin_parameters_read is the truth.",
+"sealed": "modulation-r2 a4bc851ebe5d",
+"modulators": {
+"10A2D66DDD605245A821F29A91CF3B71": {
+"name": "LFO",
+"audio_sidechain": false,
+"midi_input": true,
+"output_parameter_id": 1000,
+"settings": [
+{
+"parameter_id": 1,
+"title": "Waveform",
+"values": [
+"Sine",
+"Triangle",
+"Saw",
+"Pulse",
+"Ramp",
+"Log",
+"S & H 1",
+"S & H 2"
+]
+},
+{
+"parameter_id": 2,
+"title": "Frequency",
+"range": [
+0.01,
+30
+],
+"unit": "Hz"
+},
+{
+"parameter_id": 3,
+"title": "Note",
+"values": [
+"16",
+"12",
+"8",
+"7",
+"6",
+"5",
+"4",
+"3",
+"2",
+"1",
+"1/2",
+"1/4",
+"1/8",
+"1/16",
+"1/32",
+"1/1T",
+"1/2T",
+"1/4T",
+"1/8T",
+"1/16T",
+"1/32T",
+"1/1D",
+"1/2D",
+"1/4D",
+"1/8D",
+"1/16D",
+"1/32D"
+]
+},
+{
+"parameter_id": 20,
+"title": "Phase",
+"range": [
+0,
+360
+],
+"unit": "deg"
+},
+{
+"parameter_id": 21,
+"title": "Random Phase",
+"values": [
+"off",
+"on"
+]
+},
+{
+"parameter_id": 4,
+"title": "Sync Mode",
+"values": [
+"Frequency",
+"Note"
+]
+},
+{
+"parameter_id": 5,
+"title": "Shape",
+"range": [
+0,
+100
+],
+"unit": "%"
+},
+{
+"parameter_id": 6,
+"title": "Retrigger Mode",
+"values": [
+"Free",
+"Sync to Project Start",
+"MIDI"
+]
+},
+{
+"parameter_id": 50,
+"title": "Bypass",
+"values": [
+"off",
+"on"
+]
+},
+{
+"parameter_id": 101,
+"title": "Retrigger",
+"values": [
+"off",
+"on"
+]
+},
+{
+"parameter_id": 102,
+"title": "Hold Modulator Output",
+"values": [
+"off",
+"on"
+]
+}
+]
+},
+"FA926116218E9D4EB7A6521FD796780B": {
+"name": "Shaper",
+"audio_sidechain": false,
+"midi_input": true,
+"output_parameter_id": 1000,
+"settings": [
+{
+"parameter_id": 1,
+"title": "Mode",
+"values": [
+"Loop",
+"One-Shot"
+],
+"automatable": false
+},
+{
+"parameter_id": 2,
+"title": "Frequency",
+"range": [
+0.01,
+30
+],
+"unit": "Hz"
+},
+{
+"parameter_id": 3,
+"title": "Note",
+"values": [
+"16",
+"12",
+"8",
+"7",
+"6",
+"5",
+"4",
+"3",
+"2",
+"1",
+"1/2",
+"1/4",
+"1/8",
+"1/16",
+"1/32",
+"1/1T",
+"1/2T",
+"1/4T",
+"1/8T",
+"1/16T",
+"1/32T",
+"1/1D",
+"1/2D",
+"1/4D",
+"1/8D",
+"1/16D",
+"1/32D"
+]
+},
+{
+"parameter_id": 20,
+"title": "Phase",
+"range": [
+0,
+360
+],
+"unit": "deg"
+},
+{
+"parameter_id": 21,
+"title": "Random Phase",
+"values": [
+"off",
+"on"
+]
+},
+{
+"parameter_id": 4,
+"title": "Sync Mode",
+"values": [
+"Frequency",
+"Note"
+]
+},
+{
+"parameter_id": 6,
+"title": "Retrigger Mode",
+"values": [
+"Free",
+"Sync to Project Start",
+"MIDI"
+]
+},
+{
+"parameter_id": 50,
+"title": "Bypass",
+"values": [
+"off",
+"on"
+]
+},
+{
+"parameter_id": 101,
+"title": "Retrigger",
+"values": [
+"off",
+"on"
+]
+},
+{
+"parameter_id": 102,
+"title": "Hold Modulator Output",
+"values": [
+"off",
+"on"
+]
+},
+{
+"parameter_id": 103,
+"title": "Snap to Grid",
+"values": [
+"off",
+"on"
+]
+},
+{
+"parameter_id": 200,
+"title": "Curve",
+"note": "curve points: data, not a number. The ready-made shapes are buttons in the panel, by hand only. Copying settings to another Shaper leaves the curve out; for a shape by tool use the Step Modulator.",
+"automatable": false
+},
+{
+"parameter_id": 201,
+"title": "Grid Resolution",
+"range": [
+1,
+32
+],
+"automatable": false
+}
+]
+},
+"F3E819643B00034B8EBE4D7A6EA2253D": {
+"name": "Step Modulator",
+"audio_sidechain": false,
+"midi_input": true,
+"output_parameter_id": 1000,
+"settings": [
+{
+"parameter_id": 256,
+"title": "Number of Steps",
+"range": [
+2,
+32
+]
+},
+{
+"parameter_id": 257,
+"title": "Sync Mode",
+"values": [
+"Frequency",
+"Note"
+]
+},
+{
+"parameter_id": 258,
+"title": "Note",
+"values": [
+"1",
+"1/2",
+"1/4",
+"1/8",
+"1/16",
+"1/32",
+"1/64",
+"1/128",
+"1/256",
+"1T",
+"1/2T",
+"1/4T",
+"1/8T",
+"1/16T",
+"1/32T",
+"1/64T",
+"1/128T",
+"1/256T",
+"1D",
+"1/2D",
+"1/4D",
+"1/8D",
+"1/16D",
+"1/32D",
+"1/64D",
+"1/128D",
+"1/256D"
+]
+},
+{
+"parameter_id": 260,
+"title": "Frequency",
+"range": [
+0.01,
+30
+],
+"unit": "Hz"
+},
+{
+"parameter_id": 261,
+"title": "Retrigger Mode",
+"values": [
+"Free",
+"Sync to Project Start",
+"MIDI"
+]
+},
+{
+"parameter_id": 262,
+"title": "Slope",
+"values": [
+"No Slope",
+"Slope on Rising Edges",
+"Slope on Falling Edges",
+"Slope on All Edges"
+]
+},
+{
+"parameter_id": 263,
+"title": "Slope Amount",
+"range": [
+0,
+100
+],
+"unit": "%"
+},
+{
+"parameter_id": 264,
+"title": "Hold Modulator Output",
+"values": [
+"off",
+"on"
+]
+},
+{
+"parameter_id": 265,
+"title": "Retrigger",
+"values": [
+"off",
+"on"
+]
+},
+{
+"parameter_id": "266..297",
+"title": "Step 1..32",
+"range": [
+-1,
+1
+]
+},
+{
+"parameter_id": 298,
+"title": "Bypass",
+"values": [
+"off",
+"on"
+]
+},
+{
+"parameter_id": 299,
+"title": "snap",
+"values": [
+"off",
+"on"
+],
+"automatable": false
+}
+],
+"recipe": "An exact shape on the grid: one plugin_parameters_set with Number of Steps, Sync Mode='Note', Note, Retrigger Mode='Sync to Project Start' and Step 1..n (parameter_id 265+n, normalized=(value+1)/2). Slope smooths the edges."
+},
+"55162173B5B74EB98C6B42CF7E03B6F5": {
+"name": "Macro Knob",
+"audio_sidechain": false,
+"midi_input": false,
+"output_parameter_id": 1000,
+"settings": [
+{
+"parameter_id": 1,
+"title": "Macro Knob",
+"range": [
+-100,
+100
+],
+"unit": "%"
+},
+{
+"parameter_id": 3,
+"title": "Bypass",
+"values": [
+"off",
+"on"
+]
+}
+]
+},
+"99E97C464B60431E8CD41256A4BE9956": {
+"name": "Envelope Follower",
+"audio_sidechain": true,
+"midi_input": false,
+"output_parameter_id": 1000,
+"settings": [
+{
+"parameter_id": 1,
+"title": "Attack",
+"range": [
+0,
+100
+],
+"unit": "%",
+"note": "1 ms per percent: 10 % = 10 ms, 100 % = 100 ms, at least 0.5 ms. Probably a time constant (63 % of the way). Read in code, not seen live"
+},
+{
+"parameter_id": 2,
+"title": "Release",
+"range": [
+0,
+100
+],
+"unit": "%",
+"note": "15 ms per percent: 10 % = 150 ms, 25 % = 375 ms, 100 % = 1500 ms, at least 5 ms. Probably a time constant (63 % of the way). Read in code, not seen live"
+},
+{
+"parameter_id": 3,
+"title": "Threshold",
+"range": [
+0,
+100
+],
+"unit": "%"
+},
+{
+"parameter_id": 4,
+"title": "Gain",
+"range": [
+-100,
+100
+],
+"unit": "%"
+},
+{
+"parameter_id": 5,
+"title": "Bypass",
+"values": [
+"off",
+"on"
+]
+}
+]
+}
+}
+}

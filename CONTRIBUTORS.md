@@ -37,3 +37,9 @@ Thank you to all three for helping turn the workflows I use as a musician into t
 | **GPT**（OpenAI，通过 **ChatGPT** 和 **Codex**） | 负责后续盲测、[主体代码](docs/ARCHITECTURE.md)优化、项目构建和维护。 |
 
 感谢三位一路相助，让我能把自己在音乐制作中的实际需求，一项项变成 Cubase 里用得上的工具。
+
+## Cubase 16 · 0.10
+
+XDSK-Phase directed the 16 port and its production goals. Claude contributed early version mapping, the compatibility work and reviews. GPT through Codex integrated the 15 framework, developed the 16 workflows and coordinated the hands-on tests. We also thank [Johann Hartmann and the cubase-mcp contributors](https://github.com/johannhartmann/cubase-mcp/tree/c2a9763eb94e8c422cb36cdef59c72439fec1c95) for publishing workflows that helped us compare Cubase functionality across builds. These projects are independently maintained.
+
+XDSK-Phase 负责 16 版方向与制作需求。Claude 参与早期版本定位、适配和审查，GPT 通过 Codex 负责整合 15 的框架、扩展 16 的操作和组织实机测试。感谢上方链接中的 Johann Hartmann 及其项目贡献者公开了可用于跨版本对照的工作流程。两个项目各自独立维护。

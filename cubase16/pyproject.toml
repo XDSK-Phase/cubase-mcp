@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cubase-mcp16"
+version = "0.10.0"
+description = "Cubase 16 MCP server for Windows x64"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "anyio>=4.10,<5",
+    "mcp>=2.3,<3",
+    "pydantic>=2.11,<3",
+    "zstandard>=0.22; python_version < '3.14'",
+    "mido>=1.3,<2",
+    "numpy>=2,<3",
+    "scipy>=1.14,<2",
+    "Pillow>=11,<14",
+    "pywin32>=306; sys_platform == 'win32'"
+]
+
+[project.scripts]
+cubase-mcp16 = "cubase_mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["client"]
+include = ["cubase_mcp", "cubase_mcp.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"cubase_mcp" = ["knowledge/modulators16.json"]
+"cubase_mcp.core" = ["plugin_browser_profiles.json", "prewrite_refusals.json", "read_only_ops.json"]

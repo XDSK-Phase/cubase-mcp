@@ -2,6 +2,17 @@
 
 [English](README.md) · **简体中文** · [工具索引](docs/TOOLS.md) · [连接 Cubase](#连接-cubase) · [离线试用](#离线试用) · [反馈](#反馈) · [贡献者](#贡献者)
 
+## 先选你电脑上的 Cubase 版本
+
+| Windows x64 | 对应版本 | 能做什么 | 从这里开始 |
+| --- | --- | --- | --- |
+| Cubase Pro 16.0.5.174 | **0.10** · 83 个标准工具 | MIDI、歌词与奏法、堆栈、编排播放链、音频拉伸、调制、混音和分轨导出 | [中文接入](cubase16/QUICKSTART.zh-CN.md) · [356 项实测表](cubase16/COVERAGE.md) |
+| Cubase Pro 15.0.30.287 | 2.0.0 · 81 个标准工具 | 工程、MIDI、音频、音色、自动化、路由和导出 | [工具清单](docs/TOOLS.md) · [安装](#连接-cubase) |
+
+16 的源码、安装和回退放在 [cubase16/](cubase16/)。15 沿用仓库根目录。两版可以共存，请分别配置 Python 环境、原生桥和服务名。安装前核对完整版本号，其他版本尚未验证。
+
+## Cubase 15 使用说明
+
 通过 Claude、Codex、Cursor 等本地 MCP 客户端操作 **Cubase Pro 15**。默认提供 **81 个工具**、[8 个资源与 6 个提示词](docs/TOOLS.md#mcp-resources-8)。可指定当前选区、轨道名，也能精确到单个音符、自动化点或插件实例。
 
 **实机要求**为 Windows 10/11 x64、指纹匹配的 `Cubase15.exe` **15.0.30.287** 和自行编译的原生桥。[检查兼容性](#连接-cubase) · [使用声明](NOTICE.md)

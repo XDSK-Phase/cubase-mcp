@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "cubase16": {
+      "command": "<ABSOLUTE_PATH_TO_16_PYTHON_EXE>",
+      "args": ["-I", "-B", "-m", "cubase_mcp", "--profile", "full"]
+    }
+  }
+}

@@ -2,6 +2,17 @@
 
 **English** · [简体中文](README.zh-CN.md) · [Tool index](docs/TOOLS.md) · [Connect Cubase](#connect-cubase) · [Try offline](#try-it-offline) · [Feedback](#feedback) · [Contributors](#contributors)
 
+## Choose your Cubase build
+
+| Windows x64 | Release | Coverage | Start here |
+| --- | --- | --- | --- |
+| Cubase Pro 16.0.5.174 | **0.10** · 83 standard tools | MIDI, lyrics, articulations, instrument stacks, Arranger chains, time stretching, modulation, mixing and stems | [Quick start](cubase16/QUICKSTART.md) · [356 operations](cubase16/COVERAGE.md) |
+| Cubase Pro 15.0.30.287 | 2.0.0 · 81 standard tools | Projects, MIDI, audio, patches, automation, routing and export | [Tool index](docs/TOOLS.md) · [Install](#connect-cubase) |
+
+The [cubase16/](cubase16/) directory contains the 16 client, native bridge and rollback instructions. The root tree still serves 15. Both can coexist with separate Python environments, bridges and service names. Check the exact build before installing. Other versions are unverified.
+
+## Cubase 15 guide
+
 Control **Cubase Pro 15** from Claude, Codex, Cursor or another local MCP client. The default profile includes **81 tools**, [8 resources and 6 prompts](docs/TOOLS.md#mcp-resources-8). Target a selection, a named track or an individual note, automation point or plug-in instance.
 
 **Live control** requires Windows 10 or 11 x64 and a matching `Cubase15.exe` **15.0.30.287**. Build the native bridge from source. [Check compatibility](#connect-cubase) · [Usage terms](NOTICE.md)

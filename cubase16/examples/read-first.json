@@ -1,0 +1,6 @@
+{
+  "steps": [
+    {"id": "song", "tool": "project_overview", "args": {"include_inserts": false}},
+    {"id": "slots", "tool": "plugins_read_slots", "args": {"kind": "instruments"}}
+  ]
+}
