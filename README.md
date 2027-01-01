@@ -6,7 +6,7 @@
 
 | Windows x64 | Release | Coverage | Start here |
 | --- | --- | --- | --- |
-| Cubase Pro 16.0.5.174 | **0.10.1** · 83 standard tools | MIDI, lyrics, articulations & Expression Map assignment, Note Expression, native Track Presets, Arranger chain repeats, stacks, modulation, mixing & stems | [Quick start](cubase16/QUICKSTART.md) · [Coverage](cubase16/COVERAGE.md) · [Changelog](cubase16/CHANGELOG.md) |
+| Cubase Pro 16.0.5.174 | **0.10.3** · 83 standard tools | MIDI, lyrics, articulations & Expression Map assignment, Note Expression, native Track Presets, Arranger chain repeats, stacks, modulation, mixing & stems | [Quick start](cubase16/QUICKSTART.md) · [Coverage](cubase16/COVERAGE.md) · [Changelog](cubase16/CHANGELOG.md) |
 | Cubase Pro 15.0.30.287 | 2.0.0 · 81 standard tools | Projects, MIDI, audio, patches, automation, routing and export | [Tool index](docs/TOOLS.md) · [Install](#connect-cubase) |
 
 The [cubase16/](cubase16/) directory contains the 16 client, native bridge and rollback instructions. The root tree still serves 15. Both can coexist with separate Python environments, bridges and service names. Check the exact build before installing. Other versions are unverified.

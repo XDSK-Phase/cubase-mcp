@@ -375,6 +375,9 @@ def overview_document313(session, only, project, *, include_history=False):
     if doc["status"] in ("saved", "unsaved"):
         doc.update(path_state=doc["status"], status_basis="file_path")
     doc.update(_changed313(frame))
+    if doc.get("modified") is None:
+        doc["modified_hint"] = ("The path does not establish whether changes are pending. "
+                                "project_history() can inspect additional terms on the active project.")
     return doc
 
 
@@ -418,14 +421,21 @@ def window_identity(session, only):
                         reply.get("disabled_windows") == 0 and reply.get("untyped_windows") == 0):
                     hub = True
     # This PID-only read does not acquire transport or history. Null is not a stopped or saved state.
-    return {"project":project, "host":only.label, "project_open":bool(seen.roots),
-            "at_hub":False if seen.roots else hub,
-            "project_windows":{"source":life.OBSERVE, "read_only":True, "scope_epoch":seen.epoch,
-              "project_count":len(seen.roots), "open_project_ids":[f"{pid}.{thread}.{r}" for r in seen.roots],
-              "active_project_id":project["id"] if project else None,
-              "window_snapshot_verified":reply.get("window_snapshot_verified") is True,
-              "window_issue":reply.get("window_issue"), "ui_idle":reply.get("ui_idle"),
-              "busy_reason":reply.get("busy_reason")}}
+    open_ids = [f"{pid}.{thread}.{r}" for r in seen.roots]
+    active_id = project["id"] if project else None
+    out = {"project": project, "project_id": active_id, "host": only.label,
+           "project_open": bool(seen.roots), "open_project_count": len(seen.roots),
+           "at_hub": False if seen.roots else hub,
+           "project_windows": {"source": life.OBSERVE, "read_only": True, "scope_epoch": seen.epoch,
+             "project_count": len(seen.roots), "open_project_ids": open_ids,
+             "active_project_id": active_id,
+             "window_snapshot_verified": reply.get("window_snapshot_verified") is True,
+             "window_issue": reply.get("window_issue"), "ui_idle": reply.get("ui_idle"),
+             "busy_reason": reply.get("busy_reason")}}
+    if project is None and open_ids:
+        out["hint"] = ("Open project(s) remain inactive. Call project_switch(target_root=...) "
+                       "with one of project_windows.open_project_ids before editing.")
+    return out
 
 
 def status_handles(raw,activation,out):
@@ -473,7 +483,7 @@ def status_document(session, raw, activation, out):
     out["document_status_basis"] = "file_path"
     out["document_has_path"] = bool(doc["path"]) if doc["status"] in ("saved","unsaved") else None
     out["modified"] = None
-    out["modified_hint"] = "Path only. For unsaved changes see project_overview().project.document.modified."
+    out["modified_hint"] = "Path only. Check project_overview().project.document.modified or project_history().modified. Null means unknown."
     for row in out.get("open_projects") or ():
         if row.get("active") and row.get("project_id") == out.get("project_id") and row.get("project_id"):
             row["path"] = doc["path"]
@@ -490,7 +500,7 @@ def _owner202(value):
     return value if re.fullmatch(r"[1-9][0-9]{0,19}", value) and int(value) < 1 << 64 else None
 
 
-def _top202(entry, label, registered=False, owner=None, use=None):
+def _top202(entry, label, registered=None, owner=None, use=None):
     from .history_entries import describe_top
     # On 16 an omitted owner is unknown. Never attribute a recycled address
     # from a journal row, other session or a matching display label.
@@ -498,6 +508,11 @@ def _top202(entry, label, registered=False, owner=None, use=None):
     top = describe_top(None, {"undo_entry": entry, "undo_registered": owner is not None,
                               "undo_label": label if isinstance(label, str) and label else None,
                               "undo_owner_request_id": owner}, "undo")
+    # W1/W2 snapshots may carry only a label. An omitted or unverified
+    # owner is not an explicit negative for a current, identified head.
+    if not top["registered"] and (registered is not False or not top["entry"]):
+        top["registered"] = None
+        top["registration_observed"] = False
     if top["registered"] and use in ("registered", "consumed", "dedicated"):
         top["registration"] = use
     return top
@@ -506,7 +521,7 @@ def _top202(entry, label, registered=False, owner=None, use=None):
 def _heads202(out, reply):
     for side, state in (("undo", 1), ("redo", 2)):
         valid = reply.get(side+"_state") == state and reply["inhibited_or_active_group"] is False
-        registered = valid and reply.get(side+"_registered") is True
+        registered = reply.get(side+"_registered") if valid else None
         top = _top202(reply[side+"_entry"], reply.get(side+"_label"), registered,
                       reply.get(side+"_owner_request_id"), reply.get(side+"_registration"))
         out[side+"_top"] = top

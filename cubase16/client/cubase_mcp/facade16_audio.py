@@ -737,8 +737,14 @@ def audio_event_edit(studio, only, event, action, position=None, *, right_event=
             return _duplicate_many(view, s, project, path, ref, position, repeat, checkpoint)
         seconds = view._position_seconds(s, project, position, None)
         if action == "duplicate":
-            return A.explain_audio_edit_refusal(
+            result = A.explain_audio_edit_refusal(
                 A.duplicate_audio_event(s, project, path, ref, seconds, checkpoint), action)
+            if result.get("new_event_id") and result.get("status") == "applied":
+                result["new_event_ids"] = [result["new_event_id"]]
+                result.setdefault("copies", [{"event_id": result["new_event_id"],
+                                              "start_seconds": result.get("project_start_seconds"),
+                                              "end_seconds": result.get("project_end_seconds")}])
+            return result
         if action == "split":
             return F._note_split_pieces(A.explain_audio_edit_refusal(A.split_audio_event(
                 s, project, path, ref, seconds, checkpoint,
@@ -1281,6 +1287,7 @@ def _copies_result(s, project, ref, requested, made, pages, stopped, found, why,
                                   or s.turn.pending_receipt is not None and not stopped.get("group_outcome")))
     out = {"status": "applied" if whole else "incomplete" if rows or uncertain else "refused",
            "source_event_id": f"{project.id}.{ref}", "requested_copies": requested, "created": len(rows),
+           "new_event_ids": [c["event_id"] for c in rows],
            "read_back": back, "copies": rows, "undo_steps": len(pages), "native_exchanges": len(pages) + bool(stopped)}
     if not whole and (rows or uncertain):
         out["automatic_retry_allowed"] = False

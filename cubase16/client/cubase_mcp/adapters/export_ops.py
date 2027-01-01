@@ -46,7 +46,7 @@ def _mixdown_terminal(reply: dict) -> tuple[str | None, str | None]:
 def _export_diagnosis(reply: dict, state: str | None, failure: str | None) -> dict:
     """D83 emits no input provenance. A stock flag conflates cancellation with ordinary failure."""
     if state == "completed" and reply.get("stock_cancel_flag_with_complete_file") is True:
-        return {"stock_cancel_flag_note": "Raw export flag with a complete file. It does not establish cancellation."}
+        return {"stock_cancel_flag_note": "Export completed with a complete file. The raw internal flag alone does not indicate a canceled render."}
     if state not in ("failed", "canceled", None) or reply.get("terminal") is False:
         return {}
     if state is None and reply.get("ok") is True:

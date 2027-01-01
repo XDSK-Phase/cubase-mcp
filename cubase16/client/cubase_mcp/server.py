@@ -84,6 +84,7 @@ from .facade import (
     AgentLayerFilterInput,
     AgentMixerEditInput,
     AgentNoteEditInput,
+    AgentNoteExpressionCurveInput,
     AgentNoteExpressionEditInput,
     AgentNoteExpressionPointInput,
     AgentNoteInput,
@@ -503,15 +504,15 @@ class CubaseAgentServer(MCPServer):
                         "note_expression_read(scope='editor_selection', detail=true) or pass part with optional note_ids.")
                 elif tool.name == "note_expression_edit":
                     updates["description"] = (
-                        "On supported Cubase 16 bridges, use one Part or the selected Part. "
-                        "For initialize, pass the ID of a note without expression as note_id and points=[{position, normalized, parameter_id}] "
-                        "(a top-level parameter_id supplies missing row IDs). add_parameter takes note_id, a new "
-                        "top-level parameter_id and points. These and add_points reuse an empty stream, or create "
-                        "storage when absent. add_points/delete_points take note_id, "
-                        "top-level parameter_id and points and/or delete_point_ids. edit_points takes "
-                        "edits=[{note_id, point_id, parameter_id, normalized, position}]. Give normalized, position or "
-                        "both on each row. Use measured MNoteChangeEvent "
-                        "event_id as point_id and native_note_expression_parameter_u32 as parameter_id for existing points. "
+                        "On supported Cubase 16 bridges, use one Part or the selected Part (existing articulations, directions and lyrics are preserved). "
+                        "Easiest multi-curve path: pass action='upsert' (or 'initialize'/'add_points') with note_id and "
+                        "curves=[{parameter_id, points:[{position, normalized}]}] to write one or multiple parameter curves in a SINGLE call "
+                        "(empty notes initialize all curves atomically in one step; existing notes add/update each curve). "
+                        "Single-curve path: initialize takes note_id and points=[{position, normalized, parameter_id}] (top-level parameter_id fills missing row IDs); "
+                        "add_parameter/add_points/delete_points take note_id, top-level parameter_id and points and/or delete_point_ids "
+                        "(add_points/add_parameter also auto-initialize an empty note or reuse an empty stream). "
+                        "edit_points takes edits=[{note_id, point_id, parameter_id, normalized, position}] (normalized, position, or both). "
+                        "Use measured MNoteChangeEvent event_id as point_id and native_note_expression_parameter_u32 as parameter_id for existing points. "
                         "Use a musical position or absolute 'tick:2425' (480/quarter). Stored native positions use the stream clock. "
                         "First curve example: parameter_id=0 was stored and read on Cubase 16.0.5.174. "
                         "Plugin meaning is unverified. An SDK type_id alone does not identify a native lane.")
@@ -630,17 +631,17 @@ class CubaseAgentServer(MCPServer):
                         "Points outside its range are stored but not played, outside_part names them.")
                 elif tool.name == "smf_file_exchange":
                     updates["description"] = desc + (
-                        " inspect with include_lyrics=true returns tracks[].lyrics (FF05) and text_events (FF01) "
+                        " inspect shows pitch bend counts and tempo/meter changes at file ticks. include_lyrics=true returns tracks[].lyrics (FF05) and text_events (FF01) "
                         "with zero-based event_index, file_tick at file PPQ, text in decoder_charset and bytes_hex. "
                         "SMF does not guarantee a text encoding. This is file data only.")
                 elif tool.name == "midi_file_io":
                     updates["description"] = desc + (
-                        " source_track is zero-based. For export_tracks files use 1 for the first musical track "
+                        " export_tracks returns smf_transfer for Cubase-only details and tick rounding. source_track is zero-based. For export_tracks files use 1 for the first musical track "
                         "(0 is conductor). import_into_part accepts SysEx and skips meta events including FF05 lyrics and FF01 text. "
                         "Inspect them first with smf_file_exchange(action='inspect', include_lyrics=true) if needed.")
                 elif tool.name == "midi_transform_notes":
                     updates["description"] = desc + (
-                        " strum changes note timing, not native Strum attributes. changed[].observed is the note readback.")
+                        " strum changes note timing. max_spread_ticks caps each adjacent gap. strum_summary.spread_ticks_max covers the whole chord.")
                 elif tool.name == "automation_read":
                     updates["description"] = desc.replace("Use plugin_id=channel/plugin and",
                         "A plug-in parameter needs no target: plugin_id=channel/plugin and") + (
@@ -703,7 +704,8 @@ class CubaseAgentServer(MCPServer):
                 elif tool.name == "project_close":
                     updates["description"] = (
                         "Close the active project or specify an open project ID with target_root. An inactive target (also the only open project if none is active) is activated first where supported. Default unsaved='refuse' preserves changes. "
-                        "Use quit_cubase=true to exit Cubase.")
+                        "An existing path does not mean the project is clean. On 16, return_to_previous=true requests a return after this call activated another project and closed it or declined unsaved changes. "
+                        "It never saves or discards by itself. Check project_closed and active_project_id separately. Use quit_cubase=true to exit Cubase.")
                 elif tool.name == "part_create":
                     desc += " Use the returned part_id in later steps, e.g. ${p.part_id}."
                     updates["description"] = desc.replace("on a MIDI or Instrument track",
@@ -1050,7 +1052,8 @@ class _UnsettledWrite(ToolError):
         rid = detail.get("request_id")
         if (earlier and not side_effect and isinstance(error, BridgeError) and error.outcome == "not_submitted"
                 and not error.pending_batch and rid and rid.isascii() and rid.isdecimal() and int(rid) > 0
-                and earlier[-1] in (f"set_plugin_parameters (request {rid})", f"set_plugin_parameter (request {rid})")
+                and earlier[-1] in (f"set_plugin_parameters (request {rid})", f"set_plugin_parameter (request {rid})",
+                                    f"export_midi_file_headless (request {rid})")
                 and earlier[-1] not in earlier[:-1]):
             earlier = earlier[:-1]
             detail["request_outcome"] = "not_submitted"
@@ -1322,7 +1325,47 @@ _SLOT_KIND_ALIASES = {
 }
 
 
+_EMPTY_TO_NONE_BY_TOOL: dict[str, frozenset[str]] = {
+    "project_switch": frozenset({"open_path", "target_root"}),
+    "project_close": frozenset({"target_root"}),
+    "project_save": frozenset({"name", "target_path", "project_id"}),
+    "midi_file_io": frozenset({"part", "position"}),
+    "audio_export_render": frozenset({
+        "directory", "file_stem", "channel", "start", "end",
+        "status_token", "stop_after_request_id", "project_id", "track", "render_type",
+    }),
+    "expression_map": frozenset({"file_path", "output_path", "source_sha256", "track", "project_id", "map", "part"}),
+    "part_edit": frozenset({"part", "position", "crossing_note_policy"}),
+    "sidechain_connect": frozenset({"source_channel"}),
+    "mixer_send_edit": frozenset({"destination"}),
+    "tracks_group_to_folder": frozenset({"folder_name"}),
+    "project_select": frozenset({"range_action"}),
+    "track_organize": frozenset({"track", "target_folder", "before_track", "scope"}),
+    "arrangement_read": frozenset({"track"}),
+    "project_history": frozenset({"request_id", "cursor"}),
+    "undo_edit": frozenset({"request_id"}),
+    "mixer_read": frozenset({"channel"}),
+    "mixer_meters_read": frozenset({"channel"}),
+    "plugins_read_slots": frozenset({"channel"}),
+    "track_preset": frozenset({"preset", "job_id"}),
+    "midi_read_notes": frozenset({"part", "track", "part_at", "start", "end"}),
+    "midi_read_controls": frozenset({"part", "track", "part_at", "start", "end"}),
+    "midi_read_lanes": frozenset({"part", "track", "part_at", "start", "end"}),
+    "note_expression_read": frozenset({"part", "channel"}),
+    "note_expression_edit": frozenset({"part", "note_id"}),
+    "midi_add_notes": frozenset({"part", "track"}),
+    "midi_edit_notes": frozenset({"part", "track", "part_at"}),
+    "midi_transform_notes": frozenset({"part", "track", "part_at", "start", "end", "anchor"}),
+    "midi_delete_events": frozenset({"part", "track", "part_at", "start", "end"}),
+    "midi_add_controls": frozenset({"part", "track", "part_at"}),
+    "midi_edit_controls": frozenset({"part", "track", "part_at", "start", "end"}),
+}
+
+
 def _apply_arg_aliases(name: str, args: dict[str, Any], *, partial: bool = False, modulators: bool = False, on15: bool = False) -> dict[str, Any]:
+    empty_fields = _EMPTY_TO_NONE_BY_TOOL.get(name)
+    if empty_fields and any(isinstance(args.get(k), str) and not args[k].strip() for k in empty_fields):
+        args = {k: (None if k in empty_fields and isinstance(v, str) and not v.strip() else v) for k, v in args.items()}
     if name == "project_select" and args.get("range_action") is not None:
         if on15:
             raise ValueError("project_select range_action requires Cubase 16.")
@@ -1796,7 +1839,71 @@ def _run(fn, *args, **kwargs):
                     patch["error"] = enriched
         if patch:
             out = {**out, **patch}
+        _record_native_request452(fn, args, kwargs, out, risk)
     return out
+
+
+_CONFIRMED_WRITE_STATUSES452 = frozenset({"applied", "saved", "saved_copy", "created", "connected", "completed"})
+_REQ_ID_RE452 = re.compile(r"^[1-9][0-9]{0,19}$")
+
+
+def _record_native_request452(fn, args: tuple, kwargs: dict, out: dict, risk) -> None:
+    if (risk.hold or out.get("result_unknown") or out.get("outcome") == "unknown"
+            or out.get("error") or out.get("rename_result_unknown") or out.get("rename_error")):
+        return
+    owner = getattr(fn, "__self__", None)
+    if owner is None:
+        return
+    tool = getattr(fn, "__name__", "")
+    if not tool or tool in ("project_history", "cubase_status", "project_overview"):
+        return
+    top_status = out.get("status")
+    top_ok = top_status in _CONFIRMED_WRITE_STATUSES452
+    proj_id = out.get("project_id")
+    action = (
+        (kwargs.get("action") if isinstance(kwargs, dict) else None)
+        or out.get("action")
+        or (args[1] if tool == "part_edit" and len(args) > 1 and isinstance(args[1], str) else None)
+        or (args[0] if args and isinstance(args[0], str) and tool in (
+            "markers_edit", "note_expression_edit", "track_organize",
+            "audio_export_render", "track_preset", "expression_map", "midi_file_io",
+            "tempo_edit", "time_signature_edit", "transport_control",
+        ) else None)
+    )
+    rids: list[tuple[str, str]] = []
+    if top_ok:
+        for key in ("request_id", "rename_request_id"):
+            val = out.get(key)
+            if isinstance(val, (str, int)) and _REQ_ID_RE452.fullmatch(str(val)):
+                rids.append((str(val), str(top_status)))
+    routing = out.get("routing")
+    if (isinstance(routing, dict) and routing.get("status") in _CONFIRMED_WRITE_STATUSES452
+            and not routing.get("result_unknown") and not routing.get("error")):
+        val = routing.get("request_id")
+        if isinstance(val, (str, int)) and _REQ_ID_RE452.fullmatch(str(val)):
+            rids.append((str(val), str(routing["status"])))
+    for container_key in ("results", "batches", "curve_results"):
+        items = out.get(container_key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict) or item.get("result_unknown") or item.get("outcome") == "unknown" or item.get("error"):
+                continue
+            st = item.get("status")
+            if st in _CONFIRMED_WRITE_STATUSES452 or (container_key == "batches" and top_ok):
+                val = item.get("request_id")
+                if isinstance(val, (str, int)) and _REQ_ID_RE452.fullmatch(str(val)):
+                    rids.append((str(val), str(st or top_status)))
+    if not rids:
+        return
+    log = getattr(owner, "_native_request_log452", None)
+    if not isinstance(log, dict):
+        log = {}
+        setattr(owner, "_native_request_log452", log)
+    for rid, st in rids:
+        log[rid] = {"tool": tool, "action": action, "status": st, "project_id": proj_id}
+    while len(log) > 512:
+        log.pop(next(iter(log)))
 
 
 _ChannelAutoKey16 = Literal[ChannelAutoKey, "send8_level", "send9_level", "send10_level", "send11_level",
@@ -1860,6 +1967,13 @@ def create_server(
     server._lease_mailbox315 = getattr(studio, "mailbox", None)
     server.has_stacks = midi16
     server._args_pin = pin
+
+    def _route_channel(channel, target):
+        if channel and target and channel != target:
+            raise ToolError("channel and target refer to different sources. Supply the same source channel or use just one field.")
+        if not (channel or target):
+            raise ToolError("Give the source channel name or ID in channel (or target).")
+        return channel or target
 
     def _send_contract(fn):
         # The signature is local to this server. Preserve strictness and nullable/required metadata.
@@ -2081,11 +2195,13 @@ def create_server(
         bpm: Annotated[float, Field(ge=6.0, le=60000.0)] | None = None,
         position: ProjectPositionSpec | None = None,
         curve_type: TempoCurveKind | None = None,
+        mode: Literal["track", "fixed"] | None = None,
     ) -> dict[str, Any]:
-        """Use set_tempo for a constant song tempo (fixed mode or a single tempo node). set_fixed_tempo requires fixed mode. For tempo changes edit the specific tempo-track nodes (add_node/edit_node/delete_node) with musical position (preferred) or seconds and curve_type ('jump'|'ramp')."""
+        """set_mode selects mode='fixed' or 'track'. Then set_tempo(bpm) edits fixed BPM or a single tempo node. set_fixed_tempo only writes fixed mode. On a tempo track use add_node/edit_node/delete_node at position, with bpm and curve_type jump or ramp."""
         return _run(
             studio.tempo_edit,
             action,
+            **({"mode": mode} if mode is not None else {}),
             bpm=bpm,
             position=position,
             curve_type=curve_type,
@@ -2273,9 +2389,10 @@ def create_server(
     @server.tool(annotations=wr, structured_output=True)
     def tracks_group_to_folder(
         tracks: Annotated[list[str], Field(min_length=1)],
+        folder_name: str | None = None,
     ) -> dict[str, Any]:
-        """Move one or more root tracks (MIDI, Instrument, Audio, or Folder) into a newly created Folder track."""
-        return _run(studio.tracks_group_to_folder, tracks, checkpoint=check_cancelled)
+        """Move one or more root tracks (MIDI, Instrument, Audio, or Folder) into a newly created Folder track. Optional folder_name immediately renames the new Folder track in the same call."""
+        return _run(studio.tracks_group_to_folder, tracks, folder_name=folder_name, checkpoint=check_cancelled)
 
     def _track_actions399(fn):
         if midi16:
@@ -2308,7 +2425,7 @@ def create_server(
         channel_configuration: Literal["mono", "stereo"] | None = None,
         layers: list[AgentLayerFilterInput] | None = None,
     ) -> dict[str, Any]:
-        """set_color(track,palette_index) incl. FX and folders. read_color(track or tracks) reads assigned indices. Move (no target_folder for root; target_folder may be an Instrument Stack), move_to_new_stack (Cubase 16; a folder holding the tracks as layers), reorder. Automation/folder display and Audio/Group/FX channel_configuration use track, tracks, selection (default) or all. Uses native control or visible lower MixConsole icon."""
+        """read_palette returns project colors in choices (aliased as colors, with palette_index and hex). set_color(track,palette_index) incl. FX and folders. read_color(track or tracks) reads assigned indices. Move (no target_folder for root; target_folder may be an Instrument Stack), move_to_new_stack (Cubase 16; a folder holding the tracks as layers), reorder. Automation/folder display and Audio/Group/FX channel_configuration use track, tracks, selection (default) or all. Uses native control or visible lower MixConsole icon."""
         if layers is not None and action != "set_layer_filters":
             raise ToolError("layers goes with action='set_layer_filters'. Nothing was sent.")
         return _run(
@@ -2768,7 +2885,7 @@ def create_server(
         include_controllers: bool = False,
         slope: Annotated[float, Field(ge=-1.0, le=1.0)] = 0.0,
         position_pct: Annotated[float, Field(ge=-100.0, le=100.0)] = 100.0,
-        max_spread_ticks: Annotated[int, Field(ge=0)] = 30,
+        max_spread_ticks: Annotated[int, Field(ge=0, description="Limit per adjacent pair. Three notes at 48 and strength 1 span 96 ticks at slope 0.")] = 30,
         fixed_note_ends: bool = False,
         velocity_slope: Annotated[int, Field(ge=-126, le=126)] = 0,
     ) -> dict[str, Any]:
@@ -2870,15 +2987,16 @@ def create_server(
 
     @server.tool(annotations=wr, structured_output=True)
     def note_expression_edit(
-        action: Literal["initialize", "add_parameter", "add_points", "delete_points", "edit_points"],
+        action: Literal["initialize", "add_parameter", "add_points", "delete_points", "edit_points", "upsert"],
         part: str | None = None,
         note_id: str | None = None,
         parameter_id: Annotated[int, Field(ge=0)] | None = None,
         points: list[AgentNoteExpressionPointInput] | None = None,
+        curves: list[AgentNoteExpressionCurveInput] | None = None,
         delete_point_ids: list[str] | None = None,
         edits: list[AgentNoteExpressionEditInput] | None = None,
     ) -> dict[str, Any]:
-        """Initialize, add/delete, or edit per-note VST3 Note Expression points at musical positions. Works on notes in MIDI Parts even when articulations, directions or lyrics are present. For initialize/add_parameter/add_points, pass parameter_id (non-negative integer, e.g. 0=Volume, 1=Pan, 2=Tuning or any parameter_id from note_expression_read) and points=[{position, normalized}]. For edit_points, pass edits=[{note_id, point_id, parameter_id, normalized?, position?}]."""
+        """Initialize, upsert, add/delete, or edit per-note VST3 Note Expression points at musical positions while preserving existing articulations, directions and lyrics. Easiest multi-curve path: pass action='upsert' (or 'initialize'/'add_points') with curves=[{parameter_id, points:[{position, normalized}]}] to write one or multiple parameter curves in a SINGLE call (empty notes initialize all curves atomically in one step; existing notes add/update each curve). Single-curve path: pass parameter_id (e.g. 0, 1, 2) and points=[{position, normalized, parameter_id?}]. For edit_points, pass edits=[{note_id, point_id, parameter_id, normalized?, position?}]."""
         return _run(
             studio.note_expression_edit,
             action,
@@ -2886,6 +3004,7 @@ def create_server(
             note_id=note_id,
             parameter_id=parameter_id,
             points=points,
+            curves=curves,
             delete_point_ids=delete_point_ids,
             edits=edits,
             checkpoint=check_cancelled,
@@ -3242,15 +3361,16 @@ def create_server(
     @server.tool(annotations=wr_idem, structured_output=True)
     @_send_contract
     def routing_read(
-        target: str,
         route: Literal["input", "output", "send", "midi_track"],
+        target: str | None = None,
+        channel: str | None = None,
         send_number: Annotated[int, Field(ge=1, le=16)] | None = None,
         prepare_choices: bool = True,
     ) -> dict[str, Any]:
-        """Read input, output or send (1..16 as the host has), including send gain and switch. Refresh the source's native menu in place by default. False reads the existing cache. Use midi_track for MIDI I/O."""
+        """Read input, output or send (1..16 as the host has) for channel (alias target). Use midi_track for MIDI. Refresh the menu unless prepare_choices=false."""
         return _run(
             studio.routing_read,
-            target,
+            _route_channel(channel, target),
             route,
             send_number=send_number,
             prepare_choices=prepare_choices,
@@ -3260,15 +3380,16 @@ def create_server(
     @server.tool(annotations=wr, structured_output=True)
     @_send_contract
     def routing_set(
-        channel: str,
         route: RouteKind,
         destination: str,
+        channel: str | None = None,
+        target: str | None = None,
         send_number: Annotated[int, Field(ge=1, le=16)] | None = None,
     ) -> dict[str, Any]:
-        """Refresh this source's menu in place and route by name or current choice_id. Use cubase_batch to route several channels to a new Group or FX."""
+        """Route channel (alias target) by name or current choice_id. Use cubase_batch for several channels to a Group or FX."""
         return _run(
             studio.routing_set,
-            channel,
+            _route_channel(channel, target),
             route,
             destination,
             send_number=send_number,
@@ -3280,16 +3401,18 @@ def create_server(
     def mixer_send_edit(
         channel: str,
         send_number: Annotated[int, Field(ge=1, le=16)],
+        destination: str | None = None,
         enabled: bool | None = None,
         level_db: Annotated[float | str, BeforeValidator(mixer_db_input)] | None = None,
         pre_fader: Annotated[bool | str, BeforeValidator(send_position)] | None = None,
         pan: Annotated[Annotated[float, Field(ge=0.0, le=1.0)] | str, BeforeValidator(pan_input)] | None = None,
     ) -> dict[str, Any]:
-        """Enable/disable a mixer send (1..16 as the host has), set gain in dB (number or text such as '-16.85 dB'), set pre_fader (true=Pre, false=Post) or send pan (0..1 or L30/C/R50)."""
+        """Configure a mixer send (1..16 as the host has) in one call: optional destination (FX/Group channel name or choice_id) routes the send first, then sets enabled, level_db (number or text like '-16.85 dB'), pre_fader (true=Pre, false=Post), and/or send pan (0..1 or L30/C/R50)."""
         return _run(
             studio.mixer_send_edit,
             channel,
             send_number,
+            destination=destination,
             enabled=enabled,
             level_db=level_db,
             pre_fader=pre_fader,
@@ -3428,15 +3551,15 @@ def create_server(
             " receipt=full by default. ids/summary share identical verified write fields in "
             "native_parameter_defaults. Failed or unconfirmed writes stay full." if writing else
             " receipt=full by default. ids keeps named rows over parameter_defaults. "
-            "summary uses parameter_table (columns, rows, optional extra_by_row) for multi-row reads. "
-            "Single rows and errors stay full.")
+            "summary always uses parameter_table (columns, rows, optional extra_by_row) for 1 or more matched rows. "
+            "Errors and unconfirmed reads stay full.")
         return report
 
     def _batch_report342(fn):
         if midi16:
             fn.__doc__ = (fn.__doc__ or "") + (
                 " Parameter steps default to full. ids shares parameter_defaults or native_parameter_defaults. "
-                "Rows override defaults. summary packs multi-row reads in parameter_table "
+                "Rows override defaults. summary always packs matched rows (1 or more) in parameter_table "
                 "(columns, rows, optional extra_by_row by zero-based string index). "
                 "Step receipt overrides batch. Refs and fields use full results. Code sets its own output.")
         return fn
@@ -3544,8 +3667,11 @@ def create_server(
     def midi_routing_read(
         track: str | list[str],
         mode: Literal["vst_instrument", "mme"] = "vst_instrument",
+        detail: Literal["full", "summary"] = "full",
     ) -> dict[str, Any]:
-        """Read MIDI inputs, output channel and destinations for one track or a list. Default lists instruments and insert MIDI inputs. mode='mme' lists hardware."""
+        """Read MIDI routing for one track or a list. detail='summary' keeps assignments, port choices and warnings. mode='mme' lists hardware."""
+        if detail == "summary":
+            return _run(studio.midi_routing_read, track, mode=mode, detail=detail)
         return _run(studio.midi_routing_read, track, mode=mode)
 
     @server.tool(annotations=wr, structured_output=True)
@@ -4425,10 +4551,16 @@ Only return/print/statuses shown. Script stops on error (try/except ToolFailed).
     def media_preview(
         action: Literal["start", "stop"],
         media_id: str | None = None,
+        start_seconds: float = 0.0,
+        duration_seconds: float | None = None,
+        gain_db: float = 0.0,
     ) -> dict[str, Any]:
-        """Start (media_id = the sound_id from media_search) or stop local Windows auditioning of that WAV."""
+        """Play or stop a WAV locally via Windows. Use sound_id as media_id. Optional clip in seconds, gain_db relative to source (e.g. -18), no system volume changes."""
         if action == "start" and not media_id:
             raise ToolError("action='start' requires media_id from media_search.")
+        if action == "start" and (start_seconds or duration_seconds is not None or gain_db):
+            return _run(studio.media_preview, action, media_id, start_seconds=start_seconds,
+                        duration_seconds=duration_seconds, gain_db=gain_db)
         return _run(studio.media_preview, action, media_id)
 
     @server.tool(annotations=wr, structured_output=True)
@@ -4536,7 +4668,7 @@ Only return/print/statuses shown. Script stops on error (try/except ToolFailed).
         scope: Literal["midi_batch", "track_creation", "track_removal", "project_undo", "project_redo", "mixer_undo", "mixer_redo"],
         request_id: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,19}$")] | None = None,
     ) -> dict[str, Any]:
-        """midi_batch takes the edit or retain ID at the native top (entire group if folded). track_creation/removal take creation/deletion IDs. project_undo/redo and mixer_undo/redo step the named history regardless of owner. mixer_undo with a guarded replacement/removal ID requires that exact slot and step."""
+        """midi_batch covers native edits including audio. Use the returned scope and ID (whole group if folded). track_creation/removal take creation/deletion IDs. project_undo/redo and mixer_undo/redo step the named history regardless of owner. mixer_undo with a guarded replacement/removal ID requires that exact slot and step."""
         return _run(studio.undo_edit, scope, request_id=request_id, checkpoint=check_cancelled)
 
     @server.tool(annotations=destr, structured_output=True)
@@ -4544,10 +4676,11 @@ Only return/print/statuses shown. Script stops on error (try/except ToolFailed).
         unsaved: Literal["refuse", "discard", "save"] = "refuse",
         quit_cubase: bool = False,
         target_root: str | None = None,
+        return_to_previous: bool = False,
     ) -> dict[str, Any]:
         """Close the active project (or target_root from open_projects; an only open inactive one is activated first), or quit Cubase. Save prompts: refuse=Cancel, discard=Don't Save, save=Save. Verified by the open-project list."""
         return _run(studio.project_close, unsaved=unsaved, quit_cubase=quit_cubase, target_root=target_root,
-                    checkpoint=check_cancelled)
+                    checkpoint=check_cancelled, **({"return_to_previous": True} if return_to_previous else {}))
 
     @server.tool(annotations=wr, structured_output=True)
     def project_view_range(
@@ -4558,7 +4691,7 @@ Only return/print/statuses shown. Script stops on error (try/except ToolFailed).
         restore_locators: bool = True,
         verify_capture: bool = True,
     ) -> dict[str, Any]:
-        """Show a specified musical range (e.g. start='1:1', end='25:1') or full project (mode='full') in the active Cubase Project window, optionally collapsing the Lower Zone (hide_lower_zone=true). Reports `project_timeline` (arrangement content & locators) and `window_view` (zoom status, Lower Zone state, and window-verified visible ruler bars) separately."""
+        """Show a specified musical range (e.g. start='1:1', end='25:1') or full project (mode='full') in the active Cubase Project window, optionally collapsing the Lower Zone (hide_lower_zone=true). Reports `project_timeline` (arrangement content & locators) and `window_view` (zoom status, Lower Zone state, and observed bar labels) separately. requested_range_visible=true means the ruler labels bracket the requested bars. Unknown bounds do not imply zoom failed."""
         return _run(
             studio.project_view_range,
             start=start,

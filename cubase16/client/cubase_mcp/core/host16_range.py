@@ -259,8 +259,10 @@ def _select(session, target, checkpoint, range_action=None, archives=None):
             out["request_id"]=str(rid)
         if receipt.get("error") or reply.get("error"):
             detail["error"]=receipt.get("error") or reply.get("error")
-        if step=="range_tool" and reply.get("queued") is True:
+        if step=="range_tool" and (reply.get("queued") is True or receipt.get("dispatch_attempted") is True):
             out["range_tool_requested"]=True
+            from .host16_session import mark_range_tool452
+            mark_range_tool452(p)
         if ((receipt.get("outcome")=="not_submitted" and receipt.get("dispatch_attempted") is False)
                 or (reply.get("ok") is False and reply.get("queued") is not True
                     and (reply.get("submitted") is False or (
@@ -295,6 +297,8 @@ def _select(session, target, checkpoint, range_action=None, archives=None):
                 last=None
                 if step=="range_tool":
                     out["range_tool_requested"]=None
+                    from .host16_session import mark_range_tool452
+                    mark_range_tool452(p)
             rid=getattr(exc,"request_id",None)
             steps[step]=dict(error=str(exc),request_id=str(rid) if rid is not None else None)
             return fail(step,str(exc),uncertain=uncertain)
@@ -322,6 +326,8 @@ def _select(session, target, checkpoint, range_action=None, archives=None):
             detail["error"]=reply.get("error") or "Range command refused."
             return fail(step,detail["error"])
         out.update(range_action_status="unknown",range_tool_requested=True if reply.get("queued") else None)
+        from .host16_session import mark_range_tool452
+        mark_range_tool452(p)
         def missing(reason):
             nonlocal last
             last=None

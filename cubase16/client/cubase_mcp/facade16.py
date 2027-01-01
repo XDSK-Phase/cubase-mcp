@@ -13,7 +13,7 @@ import re
 from .core import host16_versions as _versions399
 from .core import host16_contract as _C, host16_outcomes as _O
 from .core.host16_reads import ReadChainOnly
-from .core.mailbox import BridgeError
+from .core.mailbox import BridgeError, ModalDialogUp
 
 
 def _census16(studio):
@@ -93,6 +93,21 @@ def routed16(name: str, *, first: bool = False):
         @wraps(fn)
         def method(self, *args, **kwargs):
             from .core import host16_synth_live
+            if name in ("routing_read","routing_set"):
+                param, alias = ("target","channel") if name == "routing_read" else ("channel","target")
+                if alias in kwargs:
+                    other = kwargs.pop(alias)
+                    given = args[0] if args else kwargs.get(param)
+                    if other and given and other != given:
+                        raise ValueError("Supply one source channel in channel or target.")
+                    if not args and not given:
+                        kwargs[param] = other
+            if name == "midi_routing_read" and "detail" in kwargs:
+                detail = kwargs.pop("detail")
+                if detail not in ("summary", "full"):
+                    raise ValueError("Use detail='summary' or 'full'.")
+                result = method(self, *args, **kwargs)
+                return _compact_midi_routes(result) if detail == "summary" else result
             only = None
             native_receipt = False
             if name == "markers_edit" and kwargs.get("marker_type")=="arranger_chain":
@@ -247,6 +262,14 @@ def routed16(name: str, *, first: bool = False):
                 if only is None:
                     raise BridgeError("Event transpose needs the Cubase 16 session. Nothing was sent.",
                                       outcome="not_submitted")
+            if (name == "mixer_send_edit" and only is None and kwargs.get("destination") is not None):
+                # Decide 16 before facade.mixer_send_edit could invoke self.routing_set on a 16 host.
+                from .core.host import active_project
+                try:
+                    with self.mailbox.session() as session:
+                        active_project(session)
+                except ReadChainOnly as exc:
+                    only = exc
             if (name == "mixer_meters_read" and only is None and
                     (kwargs.get("play_from") is not None or kwargs.get("play_seconds") is not None or
                      kwargs.get("scope", args[0] if args else None) == "range_loudness")):
@@ -499,7 +522,9 @@ def name_refusals(studio_class) -> None:
     host16_named.install(studio_class)
 
 
-def tempo_edit(studio, only, action, *, project_id=None, bpm=None, position=None, curve_type=None, checkpoint=None):
+def tempo_edit(studio, only, action, *, project_id=None, bpm=None, position=None, curve_type=None, checkpoint=None, mode=None):
+    if action == "set_mode" or mode is not None:
+        raise BridgeError("This bridge has no scoped tempo mode control.", outcome="not_submitted")
     if action=="set":
         raise _refusal(studio, only, "tempo_edit", "pins_not_verified_for_this_build",
                        extra="Read tempo with transport_read. Use action='set_tempo' for a target observation on 16.")
@@ -522,7 +547,49 @@ def project_history(studio, only, request_id=None):
     # Keep 15's explicit journal request. Do not silently answer it with the
     # current project top (which can belong to a completely different request).
     if request_id is not None:
-        return _plain(studio.project_history)(studio,request_id)
+        from .core.history_entries import observe_request_position
+        st = studio.mailbox.request_status(request_id)
+        observe_request_position(studio.mailbox, st)
+        out = {"request_status": st}
+        if isinstance(st, dict) and st.get("status") == "unknown":
+            rec = (getattr(studio, "_native_request_log452", None) or {}).get(str(request_id))
+            live_hist = None
+            try:
+                live = _w().project_history(studio.mailbox, only)
+                if isinstance(live, dict):
+                    live_hist = {
+                        k: live[k] for k in (
+                            "project_id", "undo_available", "redo_available",
+                            "inhibited_or_active_group", "undo_top", "redo_top",
+                            "step_label", "step_was_ours",
+                        ) if k in live
+                    }
+            except (BridgeError, ModalDialogUp, OSError, ValueError):
+                live_hist = None
+            st2 = dict(st)
+            if rec is not None:
+                st2.update(
+                    status="native_request_completed_in_session",
+                    recorded_tool=rec.get("tool"),
+                    recorded_action=rec.get("action"),
+                    recorded_status=rec.get("status"),
+                    project_id=rec.get("project_id"),
+                    native_history_ownership=False,
+                    note="Executed natively on Cubase 16 without a registered client-side inverse or native history-owner tag. Inspect live_project_history.undo_top separately before calling undo_edit(scope='project_undo').",
+                )
+                if live_hist and rec.get("project_id") and live_hist.get("project_id") and rec["project_id"] != live_hist["project_id"]:
+                    st2["project_mismatch"] = True
+                    st2["note"] += " Warning: this request was recorded on a different project than the currently active project."
+            else:
+                st2["note"] = (
+                    "Not registered in the client-side MIDI/history journal. Native Cubase 16 edits without a "
+                    "registered history owner appear only on Cubase's live Undo stack (shown separately under "
+                    "live_project_history when available)."
+                )
+            out = dict(out, request_status=st2)
+            if live_hist is not None:
+                out["live_project_history"] = live_hist
+        return out
     return _w().project_history(studio.mailbox, only)
 
 
@@ -1272,7 +1339,7 @@ def track_organize(studio, only, action, **kw):
 NOT_OPENED = "the running bridge does not report this function as open"
 
 
-def tracks_group_to_folder(studio, only, tracks, *, checkpoint=None):
+def tracks_group_to_folder(studio, only, tracks, *, folder_name=None, checkpoint=None):
     if not tracks:
         raise ValueError("Provide at least one root track ID/name to group into a Folder.")
     raise _refusal(studio, only, "tracks_group_to_folder (a new Folder track)",
@@ -1601,23 +1668,78 @@ def mixer_send_read(studio, only, channel, send_number):
     return _with_session(studio, only, "mixer_send_read", lambda s: M.send_read(s, channel, send_number))
 
 
-def mixer_send_edit(studio, only, channel, send_number, *, enabled=None, level_db=None, pre_fader=None, pan=None,
-                    checkpoint=None):
+def mixer_send_edit(studio, only, channel, send_number, *, destination=None, enabled=None, level_db=None,
+                    pre_fader=None, pan=None, checkpoint=None):
     from . import facade as F
     from .core import host16_mixer as M
     from .core.lenient import clamp_level
     from .core.mixer_text import pan_input, send_position
     pan, pre_fader = pan_input(pan), send_position(pre_fader)
-    if enabled is None and level_db is None and pre_fader is None and pan is None:
-        raise ValueError("Specify at least one of enabled, level_db, pre_fader, or pan.")
+    if destination is None and enabled is None and level_db is None and pre_fader is None and pan is None:
+        raise ValueError("Specify at least one of destination, enabled, level_db, pre_fader, or pan.")
     clamp = None
     if level_db is not None:
         level_db, clamp = clamp_level(level_db, "send_level_db")
-    out = _with_session(studio, only, "mixer_send_edit", lambda s: M.send_edit(
-        s, channel, send_number, enabled=enabled, level_db=level_db, pre_fader=pre_fader, pan=pan,
-        priority_answer=F._automation_priority_answer, checkpoint=checkpoint))
+    routing_res = None
+    channel_for_send = channel
+    if destination is not None:
+        routing_res = studio.routing_set(channel, "send", destination, send_number=send_number, checkpoint=checkpoint)
+        if (not isinstance(routing_res, dict) or routing_res.get("status") not in ("applied", "no_change")
+                or routing_res.get("result_unknown") or routing_res.get("error")):
+            return routing_res if isinstance(routing_res, dict) else {"status": "incomplete", "routing": routing_res}
+        channel_for_send = routing_res.get("channel_id") or channel
+        if enabled is None and level_db is None and pre_fader is None and pan is None:
+            return {"status": routing_res["status"], "send_number": send_number, "routing": routing_res,
+                    **({"project_id": routing_res["project_id"]} if routing_res.get("project_id") else {}),
+                    **({"channel_id": routing_res["channel_id"]} if routing_res.get("channel_id") else {}),
+                    **({"request_id": routing_res["request_id"]} if routing_res.get("request_id") else {})}
+    try:
+        out = _with_session(studio, only, "mixer_send_edit", lambda s: M.send_edit(
+            s, channel_for_send, send_number, enabled=enabled, level_db=level_db, pre_fader=pre_fader, pan=pan,
+            priority_answer=F._automation_priority_answer, checkpoint=checkpoint))
+    except (BridgeError, ValueError) as exc:
+        if routing_res is not None:
+            is_unk = isinstance(exc, BridgeError) and exc.outcome == "unknown"
+            routing_applied = routing_res.get("status") == "applied"
+            outcome = ("unknown" if is_unk else "partial" if routing_applied
+                       else "not_submitted" if (isinstance(exc, ValueError) or exc.outcome == "not_submitted") else "partial")
+            return {"status": "incomplete", "outcome": outcome,
+                    "send_number": send_number, "routing": routing_res,
+                    "routing_already_applied": routing_applied,
+                    "error": str(exc), "do_not_replay": bool(routing_applied or is_unk),
+                    "automatic_retry_allowed": False,
+                    **({"written": True} if routing_applied else {}),
+                    **({"result_unknown": True} if is_unk else {})}
+        raise
     out = M.send_undo(out)
-    return {**out, "clamped": clamp} if clamp else out
+    if clamp:
+        out = {**out, "clamped": clamp}
+    if routing_res is not None:
+        out = {**out, "routing": routing_res}
+        if routing_res.get("status") == "applied":
+            if out.get("status") not in ("applied", "no_change"):
+                is_unk = bool(out.get("result_unknown") or out.get("outcome") == "unknown")
+                out["send_controls_status"] = out.get("status")
+                if isinstance(out.get("message"), str):
+                    out["send_controls_message"] = out["message"]
+                    out["message"] = f"Send destination routing was applied, but send controls were not written: {out['send_controls_message']}"
+                out.update(status="incomplete", written=True, routing_already_applied=True,
+                           outcome="unknown" if is_unk else "partial",
+                           do_not_replay=True, automatic_retry_allowed=False)
+            else:
+                if out.get("status") == "no_change":
+                    out["status"] = "applied"
+                if isinstance(out.get("undo"), dict) and out["undo"].get("tool") == "mixer_send_edit":
+                    out["undo"] = {
+                        "reason": "no_verified_inverse",
+                        "send_controls_undo": out["undo"],
+                        "note": "Send destination routing was also changed; restore destination separately via routing_set.",
+                    }
+                    out["undo_note"] = (
+                        "Send destination routing and send controls were changed separately; restore send destination "
+                        "via routing_set and send controls via undo.send_controls_undo."
+                    )
+    return out
 
 
 _MIDI_PORT_NOISE = frozenset((
@@ -1668,10 +1790,32 @@ def _summarize_midi_track_row(row):
         "current_destinations": [port_brief(c) for c in (cur_dests or ())],
         "available_inputs": [port_brief(c) for c in (row.get("available_input_ports") or ())],
     }
+    output = row.get("midi_output")
+    if isinstance(output, dict) and output.get("complete") is False:
+        summary.update(current_destinations=None, current_destinations_complete=False,
+                       output_issue={k: output.get(k) for k in ("error", "stopped_at")})
     if "available_destinations" in row:
         summary["available_destinations"] = [port_brief(c) for c in (row.get("available_destinations") or ())]
     cleaned = _trim_midi_noise(row)
     return {"summary": summary, **cleaned}
+
+
+def _compact_midi_routes(value):
+    """Trim only raw routing lists, never a refusal or a diagnostic."""
+    if not isinstance(value, dict):
+        return value
+    for field in ("tracks", "results"):
+        if isinstance(value.get(field), list):
+            return {**value, field: [_compact_midi_routes(item) for item in value[field]]}
+    if "summary" not in value and "midi_input" in value and "track_id" in value:
+        value = _summarize_midi_track_row(value)
+    if not isinstance(value.get("summary"), dict):
+        return value
+    keys = {"summary", "mode", "status", "track", "track_id", "track_name", "output_channel", "request_id",
+            "snapshot_token", "snapshot_retained", "snapshot_is_write_authorization", "midi_output_note", "retryable", "automatic_retry_allowed", "result_unknown"}
+    diagnostics = ("error", "warn", "issue", "unverified", "incomplete", "available", "complete", "missing", "partial", "refused")
+    return {k: v for k, v in value.items() if k in keys or not isinstance(v, (list,dict)) or
+            (k not in ("available_input_ports", "available_destinations") and any(t in k for t in diagnostics))}
 
 
 def _polish_midi_routes(res):

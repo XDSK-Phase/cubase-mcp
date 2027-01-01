@@ -536,6 +536,83 @@ def _load(studio, session, project, paths, previews, timeout, checkpoint, *, res
     return reply
 
 
+def _instance_summary452(item: dict) -> dict | None:
+    if not isinstance(item, dict) or item.get("status") != "applied" or not isinstance(item.get("channels"), list):
+        return None
+    channels = item["channels"]
+    by_ch = {c.get("id"): c for c in channels if isinstance(c, dict) and c.get("id")}
+    track_rows = []
+    seen_tids = set()
+    for c in channels:
+        if not isinstance(c, dict):
+            continue
+        tid = c.get("track_id")
+        if tid:
+            seen_tids.add(tid)
+        inst = c.get("instrument") if isinstance(c.get("instrument"), dict) else None
+        inserts = []
+        for ins in c.get("inserts") or ():
+            if isinstance(ins, dict):
+                inserts.append({
+                    "slot": ins.get("slot"),
+                    "plugin_name": ins.get("plugin_name") or ins.get("name"),
+                    "plugin_id": ins.get("plugin_id"),
+                    "bypassed": ins.get("bypassed"),
+                })
+        out_info = c.get("output") if isinstance(c.get("output"), dict) else None
+        binding = c.get("output_binding") if isinstance(c.get("output_binding"), dict) else None
+        row = {
+            "track_id": tid,
+            "channel_id": c.get("id"),
+            "name": c.get("name"),
+            "role": c.get("role"),
+            "output_name": out_info.get("name") if out_info else None,
+            "output_native_id": out_info.get("native_id") if out_info else None,
+            "output_bound_channel_id": binding.get("channel_id") if binding else None,
+        }
+        if inst and inst.get("plugin_id"):
+            row["instrument"] = {
+                "plugin_name": inst.get("plugin_name") or inst.get("name"),
+                "plugin_id": inst.get("plugin_id"),
+            }
+        if inserts:
+            row["inserts"] = inserts
+        track_rows.append(row)
+    for t in item.get("tracks") or ():
+        if isinstance(t, dict) and t.get("id") and t["id"] not in seen_tids:
+            track_rows.append({
+                "track_id": t.get("id"),
+                "channel_id": t.get("channel_id"),
+                "name": t.get("name"),
+                "role": t.get("kind"),
+            })
+    routes = []
+    for r in item.get("restored_internal_outputs") or ():
+        if not isinstance(r, dict):
+            continue
+        src_ch = by_ch.get(r.get("source")) or {}
+        grp_ch = by_ch.get(r.get("group")) or {}
+        cur = r.get("current") if isinstance(r.get("current"), dict) else {}
+        routes.append({
+            "source_track_id": src_ch.get("track_id"),
+            "source_channel_id": r.get("source"),
+            "source_name": src_ch.get("name"),
+            "group_track_id": grp_ch.get("track_id"),
+            "group_channel_id": r.get("group"),
+            "group_name": grp_ch.get("name"),
+            "destination_name": cur.get("name"),
+            "destination_native_id": cur.get("native_id"),
+            "status": r.get("status"),
+        })
+    return {
+        "instance": item.get("instance"),
+        "status": item.get("status"),
+        "outcome": item.get("outcome"),
+        "tracks": track_rows,
+        "internal_routes": routes,
+    }
+
+
 def exchange(studio, action="search", *, preset=None, roots=None, query="", preview=False, offset=0, limit=20,
              track_ids=None, channel_ids=None, job_id=None, timeout=15., checkpoint=None,
              output_path=None, tracks=None, overwrite=False, restore_outputs=True, allow_mediabay=True):
@@ -582,10 +659,16 @@ def exchange(studio, action="search", *, preset=None, roots=None, query="", prev
         if action == "load":
             result = _load(studio, session, project, paths, previews, timeout, checkpoint,
                            restore_outputs=restore_outputs, allow_mediabay=allow_mediabay)
-            if hasattr(type(session), "bound_project16"):
-                for item in result["results"]:
-                    if "channels" in item:
-                        _visible_comparison365(previews[item["path"]][0], item, after_load=True)
+            summaries = []
+            for item in result["results"]:
+                if hasattr(type(session), "bound_project16") and "channels" in item:
+                    _visible_comparison365(previews[item["path"]][0], item, after_load=True)
+                summary = _instance_summary452(item)
+                if summary is not None:
+                    item["instance_summary"] = summary
+                    summaries.append(summary)
+            if summaries:
+                result["instance_summaries"] = summaries
             return result
         delta = dict(track_ids=list(track_ids or []), channel_ids=list(channel_ids or []))
         by_selection = hasattr(type(session), "bound_project16") and track_ids == ["@selected"]

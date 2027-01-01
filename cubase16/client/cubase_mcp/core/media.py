@@ -410,6 +410,31 @@ class LocalMedia:
             return {"status": "started", "media_id": media_id, "name": Path(path).name,
                     "duration_seconds": _wav_duration(Path(path)), "replaced_media_id": replaced}
 
+    def preview_clip(self, path, media_id, start, duration, gain_db):
+        from tempfile import TemporaryDirectory
+        from .wav_preview import render_clip
+        from .wav_timbre import analyze_wav_timbre
+        with self._state:
+            scratch = TemporaryDirectory(prefix="cubase-preview-", ignore_cleanup_errors=True)
+            clip = Path(scratch.name) / "preview.wav"
+            try:
+                result = render_clip(path, clip, start, duration, gain_db)
+                timbre = analyze_wav_timbre(clip)
+                if timbre is not None:
+                    result.update(timbre=timbre, timbre_source="preview_clip")
+                replaced = self._stop_locked()["media_id"]
+                try:
+                    winsound.PlaySound(os.fspath(clip), _PLAY_FLAGS)
+                except RuntimeError as error:
+                    raise RuntimeError("Windows could not start the requested WAV clip.") from error
+            except BaseException:
+                scratch.cleanup()
+                raise
+            self._clip = scratch
+            self._active = media_id
+            return dict(result, status="started", media_id=media_id, name=Path(path).name,
+                        replaced_media_id=replaced)
+
     def _stop_locked(self) -> StopMediaPreviewResult:
         media_id = self._active
         if media_id is None:
@@ -419,6 +444,10 @@ class LocalMedia:
         except RuntimeError as error:
             raise RuntimeError("Windows could not confirm stopping the WAV preview.") from error
         self._active = None
+        scratch = getattr(self, "_clip", None)
+        if scratch is not None:
+            self._clip = None
+            scratch.cleanup()
         return {"status": "stopped", "media_id": media_id}
 
     def stop(self) -> StopMediaPreviewResult:

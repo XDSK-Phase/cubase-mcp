@@ -59,7 +59,7 @@ static bool exact(uintptr_t left, uintptr_t right) {
 static bool isolated(const ac::Frame& l, const ac::Frame& r) {
     return l.complete && r.complete && l.raw.track && l.raw.track == r.raw.track &&
         l.raw.owner && l.raw.owner == r.raw.owner && !(ac::kLocked & (l.raw.flags | r.raw.flags)) &&
-        aj::partialOverlap(l, r) && aj::onlyLink(l, true, r.raw.object) && aj::onlyLink(r, false, l.raw.object) &&
+        aj::partialOverlap(l, r) && !crossAttrs453(l,true,r.raw.object,true) && !crossAttrs453(r,false,l.raw.object,true) &&
         !ac::hasFade(l, aj::kIn) && !ac::hasFade(r, aj::kOut) &&
         l.fade[aj::kOut].object && l.fade[aj::kOut].curve[0].object &&
         r.fade[aj::kIn].object && r.fade[aj::kIn].curve[0].object;
@@ -67,8 +67,8 @@ static bool isolated(const ac::Frame& l, const ac::Frame& r) {
 static bool removed(const ac::Frame& old, const ac::Frame& now, bool left) {
     const auto& inner = now.fade[left ? aj::kOut : aj::kIn];
     // The command may save the old active curve in slot [1]. It is not a live fade.
-    return !now.attributes && !inner.curve[0].object && (!inner.object || inner.raw == ac::kEmptyFadeRaw) &&
-        !unchangedExcept(old, now, (left ? ac::kFadeOut : ac::kFadeIn) | ac::kAttributes);
+    return !ac::linked(now) && !inner.curve[0].object && (!inner.object || inner.raw == ac::kEmptyFadeRaw) &&
+        !unchangedExcept(old, now, (left ? ac::kFadeOut : ac::kFadeIn) | ac::kLinks);
 }
 struct Context {
     uintptr_t root = 0, left = 0, right = 0;
@@ -142,6 +142,10 @@ static const char* before(Context& x) {
     }
     const auto& l = job.target[0].before;
     const auto& r = job.target[1].before;
+    if (const char* why=crossAttrs453(l,true,r.raw.object,true)) return why;
+    if (const char* why=crossAttrs453(r,false,l.raw.object,true)) return why;
+    if (ac::hasFade(l,aj::kIn)) return "Remove_Fades_would_affect_left_in_fade";
+    if (ac::hasFade(r,aj::kOut)) return "Remove_Fades_would_affect_right_out_fade";
     if (!isolated(l,r)) return "isolated_reciprocal_crossfade_without_outer_fades_on_same_track_required";
     x.pair = {l.raw.object,r.raw.object,l.raw.track};
     return stable(x,false);

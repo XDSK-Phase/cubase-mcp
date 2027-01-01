@@ -95,7 +95,15 @@ def plan(session, project, only, census, kwargs, action):
     initialize, new_param = action == "initialize", action == "add_parameter"
     if not isinstance(note,str) or not NE._HANDLE.fullmatch(note):
         raise ValueError("Supply a note_id from the target Part.")
-    if not initialize and (type(param) is not int or not 0 <= param <= 0xffffffff):
+    row_peek = next((n for n in census["notes"] if n["note_id"] == note), None)
+    empty_auto_init = (
+        action in ("add_points", "add_parameter")
+        and bool(points)
+        and not deleted
+        and row_peek is not None
+        and row_peek.get("point_count") == 0
+    )
+    if not initialize and not empty_auto_init and (type(param) is not int or not 0 <= param <= 0xffffffff):
         raise ValueError("Supply the top-level native parameter_id. See part_expression.observed_parameter_ids "
                          "or, for an empty note, part_expression.parameter_id_example in note_expression_read.")
     prior = {p["event_id"] for p in census["points"]} | {n["note_id"] for n in census["notes"]}
@@ -106,14 +114,14 @@ def plan(session, project, only, census, kwargs, action):
     if not points and not deleted:
         raise ValueError("Provide points or delete_point_ids for this Note Expression action.")
     if action != "delete_points" and points and not deleted:
-        row = next((n for n in census["notes"] if n["note_id"] == note),None)
+        row = row_peek
         if row is None:
             raise BridgeError("This note_id does not belong to the target Part.")
         if row["point_count"] == 0:
             # A note with no expression storage and an attached stream with no
             # leaves are different native targets. No ID from an earlier call.
             stream = _empty_target(census,row)
-            inserted, override = _new_points(session,project,only,points,param,initialize)
+            inserted, override = _new_points(session,project,only,points,param,initialize or empty_auto_init)
             first_param = inserted[0][1]
             # Same ordering and ceiling as the P273 empty-stream operation.
             # Validate every user row before a new provider could be attached.

@@ -6,7 +6,7 @@
 
 | Windows x64 | 对应版本 | 能做什么 | 从这里开始 |
 | --- | --- | --- | --- |
-| Cubase Pro 16.0.5.174 | **0.10.1** · 83 个标准工具 | MIDI、歌词与奏法、表情映射导入与指派、单音表情、原生轨道预设保存/直载、编排播放链反复、堆栈、调制、混音和分轨导出 | [中文接入](cubase16/QUICKSTART.zh-CN.md) · [实测覆盖表](cubase16/COVERAGE.md) · [更新日志](cubase16/CHANGELOG.zh-CN.md) |
+| Cubase Pro 16.0.5.174 | **0.10.3** · 83 个标准工具 | MIDI、歌词与奏法、表情映射导入与指派、单音表情、原生轨道预设保存/直载、编排播放链反复、堆栈、调制、混音和分轨导出 | [中文接入](cubase16/QUICKSTART.zh-CN.md) · [实测覆盖表](cubase16/COVERAGE.md) · [更新日志](cubase16/CHANGELOG.zh-CN.md) |
 | Cubase Pro 15.0.30.287 | 2.0.0 · 81 个标准工具 | 工程、MIDI、音频、音色、自动化、路由和导出 | [工具清单](docs/TOOLS.md) · [安装](#连接-cubase) |
 
 16 的源码、安装和回退放在 [cubase16/](cubase16/)。15 沿用仓库根目录。两版可以共存，请分别配置 Python 环境、原生桥和服务名。安装前核对完整版本号，其他版本尚未验证。

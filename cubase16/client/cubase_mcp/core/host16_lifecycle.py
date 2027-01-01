@@ -431,7 +431,7 @@ def _closed_hub_read(port, binding, rid, probe, until, clock, delay, *, recovery
         probe["recheck"] = "read_unavailable"
 
 
-def _closing_sample(port, root=None, *, settling=False):
+def _closing_sample(port, root=None, *, settling=False, for_return=False):
     """_sample for a close. What the ordinary read leaves out in those moments, and while a history group is open, the bridge's
     prompt list still gives: modified. Unknown there too: None, and the close is sent, as on 15."""
     reply = port.observe(root)
@@ -456,11 +456,11 @@ def _closing_sample(port, root=None, *, settling=False):
             and all(reply.get(k,v)==v for k,v in (("expected_pid",port.binding.pid),("thread_id",port.binding.thread)))):
         return None
     if isinstance(reply, dict) and reply.get("ok") is True and reply.get("disabled_windows") == 0:
-        if _trial_port(port):
+        if for_return or _trial_port(port):
             _need(not _host_input(reply), "user_took_over_project", user=True)
         if reply.get("busy_reason") in _NOT_IN_THE_WAY:
             reply = {**reply, "ui_idle": True, "busy_reason": None}
-        if root and reply.get("ui_idle") is True and reply.get("modified") is None and not _nothing_seen(reply):
+        if not for_return and root and reply.get("ui_idle") is True and reply.get("modified") is None and not _nothing_seen(reply):
             seen = port.census() or {}
             if seen.get("active_root") == reply.get("active_root") and seen.get("scope_epoch") == reply.get("scope_epoch"):
                 if _trial_port(port):
@@ -796,11 +796,20 @@ def _question(census):
     return next((w for w in rows if w.get("prompt")), rows[0] if rows else None)
 
 
-def _listed(binding, now):
+def _listed(binding, now, *, include_next_hint: bool = False):
     """The open projects and the active one, in the form of cubase_status on 15 (facade.py:2321-2332, :14907-14914)."""
-    return {"open_projects_after": [{"root": r, "active": r == now.active, "project_id": binding.handle(r)} for r in now.roots],
-            "active_project_after": {"id": binding.handle(now.active), "path": now.path} if now.active else None,
-            "verified_by": "independent inspect_project_windows open-project list"}
+    remaining_ids = [binding.handle(r) for r in now.roots]
+    active_id = binding.handle(now.active) if now.active else None
+    out = {"open_projects_after": [{"root": r, "active": r == now.active, "project_id": binding.handle(r)} for r in now.roots],
+           "active_project_after": {"id": active_id, "path": now.path} if now.active else None,
+           "scope_epoch_after": now.epoch, "remaining_open_project_count": len(remaining_ids),
+           "remaining_project_ids": remaining_ids,
+           "active_project_id": active_id,
+           "verified_by": "independent inspect_project_windows open-project list"}
+    if include_next_hint and remaining_ids and not now.active:
+        out["next_hint"] = ("Remaining open project(s) are currently inactive. "
+                            "Call project_switch(target_root=<project_id>) with one of remaining_project_ids before editing.")
+    return out
 
 
 def _unloading_mixer(rows, w, window):
@@ -813,6 +822,136 @@ def _unloading_mixer(rows, w, window):
             w["handle"] != window and len(_questions(rows)) == 1 and
             not any(x.get("project_title") for x in rows["windows"]))
 
+
+
+def _unknown_return453(result):
+    """Retain the observed close and any preflight sample, never promote either to final."""
+    result.update(active_project_id=None, active_project_after=None, open_projects_after=None,
+                  remaining_project_ids=None, remaining_open_project_count=None, verified_by=None,
+                  final_project_state="unknown", do_not_replay=True, automatic_retry_allowed=False,
+                  final_project_hint="Check cubase_status before editing. The final active project is unknown.")
+    for key in ("scope_epoch_after", "next_hint", "switch_back", "switch_remaining"):
+        result.pop(key, None)
+
+
+def _finish_close453(studio, port, result, ticket, requested, checkpoint):
+    """The close decision is final. An explicit return is a separate, one-shot activation."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from . import cooperation, host16_project as doc
+    binding = port.binding
+    roots, previous = ticket.scope[:2]
+    prior = binding.handle(previous) if previous else None
+    if not isinstance(result, dict) or not result:
+        result = dict(status="incomplete", outcome="unknown", result_unknown=True,
+                      reason="missing_close_receipt", project_closed=None, close_submitted=None,
+                      error="The close receipt is missing. Check cubase_status before editing.")
+        _unknown_return453(result)
+    result["active_project_id_before"] = prior
+    target = result.get("requested_project_id")
+    after = result.get("active_project_id")
+    ids = result.get("remaining_project_ids") or []
+    closed = (result.get("status") == "applied" and result.get("outcome") == "closed_verified"
+              and result.get("project_closed") is True and result.get("close_submitted") is True)
+    refused = (result.get("reason") == "project_has_unsaved_changes" and result.get("project_closed") is False
+               and ((result.get("outcome") == "activated_close_not_submitted" and result.get("close_submitted") is False)
+                    or (result.get("close_outcome") == "not_applied" and result.get("close_submitted") is True)))
+    moved = (prior and target and target != prior and result.get("activation_submitted") is True
+             and (result.get("activation") or {}).get("status") == "applied"
+             and (result.get("activation") or {}).get("project_id") == target)
+    if requested and moved:
+        result["observed_after_close"] = {k: result.get(k) for k in (
+            "active_project_id", "open_projects_after", "scope_epoch_after", "verified_by")}
+    if not (closed or refused) or any(result.get(k) for k in (
+            "result_unknown", "observe_only", "busy", "handed_back", "stopped_on", "close_transition",
+            "deferred_by_user_activity", "recovered_from_archive")) or any(
+                prompt.get("dialog_closed") is not True for prompt in result.get("prompts") or []):
+        if requested:
+            result["return_to_previous"] = {"status": "not_run", "reason": "close_not_settled_or_user_control"}
+            if moved:
+                _unknown_return453(result)
+            if closed and moved:
+                result.update(status="incomplete", outcome="return_not_run", do_not_replay=True,
+                              error="The target closed. Return skipped while Cubase or the user still has control.")
+        return result
+    if not moved:
+        # In a later, independent close do not infer a prior project from a previous call.
+        if closed and not after and len(ids) == 1:
+            result["switch_remaining"] = {"tool": "project_switch", "args": {"target_root": ids[0]}}
+        if requested:
+            result["return_to_previous"] = {"status": "not_applicable", "reason": "no_temporary_activation"}
+        return result
+    if prior == after:
+        result["return_to_previous"] = {"status": "already_active", "project_id": prior}
+        return result
+    expected = {binding.handle(root) for root in roots}
+    if closed:
+        expected.discard(target)
+    if not requested:
+        if after == (None if closed else target) and set(ids) == expected and prior in ids:
+            result["switch_back"] = {"tool": "project_switch", "args": {"target_root": prior}}
+        return result
+    guard = SimpleNamespace(activation_started=False)
+    result.pop("next_hint", None)
+    try:
+        guard.session = port.session
+        _need(after == (None if closed else target) and prior in ids and set(ids) == expected,
+              "active_project_or_list_changed")
+        turn = cooperation.current()
+        _need(not turn or not (turn.busy or turn.takeover), "user_or_pending_operation")
+        current = _closing_sample(port, port.reviewed.scope[1] if refused else None, for_return=True)
+        result["observed_before_return"] = dict(_listed(binding, current),
+            observation_point="before_return_census_and_activation_guard")
+        _need(current.epoch == result.get("scope_epoch_after") and
+              (not refused or _scope(current) == port.reviewed.scope) and
+              {binding.handle(root) for root in current.roots} == expected and
+              (binding.handle(current.active) if current.active else None) == after,
+              "active_project_or_list_changed")
+        census = _guard_census(port, current)
+        for raw in (current.raw, census):
+            _need(not _host_input(raw) and not any(raw.get(k) for k in (
+                "recovered_from_archive", "result_unknown", "playing", "recording")),
+                "user_or_pending_operation")
+        guard.reviewed = replace(ticket, scope=_scope(current), close_evidence=None)
+        only = doc.R.read_chain_only(port.initial_status)
+        # switch_existing checks the expected active root and full open set again.
+        # The native request carries that expected root, including 'none'.
+        back = doc.switch_existing(studio, only, prior, checkpoint, _close_port=guard)
+    except Exception as exc:
+        back = {"status": "incomplete" if guard.activation_started else "not_run",
+                "outcome": "unknown" if guard.activation_started else "not_submitted",
+                "reason": getattr(exc, "why", None) or type(exc).__name__,
+                "request_id": getattr(exc, "request_id", None)}
+    if not isinstance(back, dict) or not back.get("status"):
+        back = dict(status="incomplete" if guard.activation_started else "not_run",
+                    outcome="unknown" if guard.activation_started else "not_submitted",
+                    reason="missing_return_receipt",
+                    request_id=back.get("request_id") if isinstance(back, dict) else None)
+    result["return_to_previous"] = back
+    if guard.activation_started:
+        result["requests_sent"] = result["requests_sent"] + 1 if back.get("request_id") else None
+    proof = back.get("activation") if isinstance(back.get("activation"), dict) else {}
+    if (guard.activation_started and not back.get("result_unknown") and back.get("outcome") != "unknown"
+            and back.get("status") == "applied" and back.get("project_id") == prior and back.get("changed") is True
+            and proof.get("identity_effect_verified") is True and proof.get("open_project_set_preserved") is True
+            and proof.get("final_registry_checked") is True and proof.get("transition_pending") is False):
+        result.update(active_project_id=prior, active_project_after={"id": prior, "path": back.get("path")},
+                      open_projects_after=[dict(row, active=row["project_id"] == prior)
+                                           for row in result["open_projects_after"]],
+                      verified_by="inspect_project_windows then activate_native_project final registry")
+        result.pop("scope_epoch_after", None)
+    else:
+        # Keep the close evidence separate. No second activation or close, including on lost replies.
+        _unknown_return453(result)
+        result.update(status="incomplete",
+                      outcome="return_unconfirmed" if guard.activation_started else "return_not_run",
+                      error=(result.get("error") or "The requested project closed.") +
+                            " Return was not confirmed. Check cubase_status before editing.")
+        if guard.activation_started and back.get("outcome") != "not_submitted":
+            result["result_unknown"] = True
+            if back.get("status") == "applied":
+                back.update(status="incomplete", outcome="unknown", reason="return_registry_not_verified")
+    return result
 
 
 def _close_document(studio, port, answer, *, target_root, attachment, checkpoint, **options):
@@ -914,7 +1053,7 @@ def _close(port, answer, *, sandbox, target_root, attachment, checkpoint, unsave
         answer.update(project_closed=None, dialogs_posted=0, requested_unsaved=unsaved)
 
     def verified(now):
-        return {**answer, **out, **_listed(b, now), "status": "applied", "outcome": "closed_verified",
+        return {**answer, **out, **_listed(b, now, include_next_hint=True), "status": "applied", "outcome": "closed_verified",
                 "closed_project": before.path, "closed_root": root, "quit_cubase": False}
 
     def stop(status, reason, error, outcome, *, observed=None, probe=None, **more):
@@ -1392,7 +1531,7 @@ def _close(port, answer, *, sandbox, target_root, attachment, checkpoint, unsave
                     out["prompts"][0].update(status="not_submitted", posted=False)
             return stop("incomplete", reason, f"The close was sent; its result is not confirmed ({reason}).", "submitted_result_unknown")
         if reason == "project_has_unsaved_changes":
-            return stop("refused", reason, "Close was cancelled (unsaved='refuse'): the project has unsaved changes and stays open."
+            return stop("refused", reason, "No close was sent (unsaved='refuse'). Cubase reported unsaved changes."
                         + _marked_by(getattr(exc, "reply", None) or seen), "not_submitted")
         if trial and reason in ("close_snapshot_changed", "user_took_over_project"):
             return stop("busy", reason, "The user or document changed. No close was sent.",
@@ -1584,7 +1723,7 @@ def _quit(port, answer, *, sandbox, checkpoint, unsaved, wait_seconds, clock, de
 
 
 def run(port, *, sandbox, path=None, target_root=None, attachment=None, checkpoint=None, unsaved="refuse",
-        wait_seconds=90.0, quit_cubase=False, clock=time.monotonic, delay=time.sleep, _studio=None):
+        wait_seconds=90.0, quit_cubase=False, clock=time.monotonic, delay=time.sleep, _studio=None, return_to_previous=False):
     """Synchronous single publication followed by fresh observations only.
 
     This is an internal adapter. The factory below owns host/build authorization.
@@ -1609,9 +1748,11 @@ def run(port, *, sandbox, path=None, target_root=None, attachment=None, checkpoi
     if path is None:
         if (_studio is not None and trial and _ordinary(port) and not sandbox
                 and isinstance(port.reviewed, _Trial) and port.reviewed.scope is not None):
-            return _close_document(_studio, port, answer, sandbox=sandbox, target_root=target_root,
-                                   attachment=attachment, checkpoint=checkpoint, unsaved=unsaved,
-                                   wait_seconds=wait_seconds, clock=clock, delay=delay)
+            ticket = port.reviewed
+            result = _close_document(_studio, port, answer, sandbox=sandbox, target_root=target_root,
+                                     attachment=attachment, checkpoint=checkpoint, unsaved=unsaved,
+                                     wait_seconds=wait_seconds, clock=clock, delay=delay)
+            return _finish_close453(_studio, port, result, ticket, return_to_previous is True, checkpoint)
         return _close(port, answer, sandbox=sandbox, target_root=target_root, attachment=attachment, checkpoint=checkpoint,
                       unsaved=unsaved, wait_seconds=wait_seconds, clock=clock, delay=delay)
     sent = earlier = False
@@ -1801,7 +1942,7 @@ def _qualified(studio, *, opening):
         raise _refusal("not_available_on_build: " + getattr(exc, "why", "sandbox_directory_unavailable")) from exc
 
 
-def perform(studio, *, path=None, target_root=None, unsaved="refuse", quit_cubase=False, checkpoint=None, _trial=None):
+def perform(studio, *, path=None, target_root=None, unsaved="refuse", quit_cubase=False, checkpoint=None, _trial=None, return_to_previous=False):
     from .host16_project import _refusal
     from .host16_contract import sandbox_path
     from .host_identity import no_adopt
@@ -1826,7 +1967,7 @@ def perform(studio, *, path=None, target_root=None, unsaved="refuse", quit_cubas
     with no_adopt(), studio.mailbox.session() as session, fresh_reads():
         try:
             port = WindowsPort(session, studio._host_pin(), reviewed, opening=path is not None)
-            answer = run(port, path=path, target_root=target_root, checkpoint=checkpoint, unsaved=unsaved, _studio=studio,
+            answer = run(port, path=path, target_root=target_root, checkpoint=checkpoint, unsaved=unsaved, _studio=studio, return_to_previous=return_to_previous,
                          wait_seconds=300.0 if path is not None else 90.0,   # 15: mailbox.py:251 and :569; facade.py:14446-14456 (12 + 12 + 45 s)
                          quit_cubase=quit_cubase, sandbox=sandbox_path(), attachment=getattr(studio.mailbox, "expected_project_id", None))
         except Refusal as e:

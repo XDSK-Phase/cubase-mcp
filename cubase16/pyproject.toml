@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cubase-mcp16"
-version = "0.10.1"
+version = "0.10.3"
 description = "Cubase 16 MCP server for Windows x64"
 readme = "README.md"
 requires-python = ">=3.12"

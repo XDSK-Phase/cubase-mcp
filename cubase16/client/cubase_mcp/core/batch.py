@@ -447,11 +447,11 @@ def parameter_receipt(result, mode, *, writing):
 
         # A read has no synthetic "applied" status. Retain pagination, sources,
         # unit strings, duplicate IDs, all options, and exact readback precision.
-        if (result.get("status") not in (None, "ok") or len(rows) < 2
+        if (result.get("status") not in (None, "ok") or (mode == "ids" and len(rows) < 2)
                 or any(r.get("parameter_error") or r.get("error") or r.get("ok") is False
                        or r.get("data") or r.get("confirmed") is False for r in rows)):
             return result
-        defaults, sparse = _parameter_shared(rows, native=False)
+        defaults, sparse = _parameter_shared(rows, native=False) if len(rows) >= 2 else ({}, rows)
         if not defaults and mode == "ids":
             return result
         view = dict(result)

@@ -32,6 +32,27 @@ PLUGIN_VALUES = "inspect_plugin_parameter_values"
 NO_TEXTS = ("Cubase 16: this bridge does not read a plug-in's value texts; give normalized (0..1), to (min / max / "
             "default) or steps")
 _PARAMETER_INDEX: dict[tuple, dict[int, int]] = {}  # bound instance -> page hints only, never parameter values
+_RANGE_TOOL_PROJECTS452: set[tuple[int, str]] = set()  # (pid, project.id) that recently ran Range Tool / Select in Loop
+
+
+def mark_range_tool452(project) -> None:
+    if project is not None and getattr(project, "pid", None) and getattr(project, "id", None):
+        if len(_RANGE_TOOL_PROJECTS452) >= 64:
+            _RANGE_TOOL_PROJECTS452.clear()
+        _RANGE_TOOL_PROJECTS452.add((project.pid, project.id))
+
+
+def clear_range_tool452(project) -> None:
+    if project is not None and getattr(project, "pid", None) and getattr(project, "id", None):
+        _RANGE_TOOL_PROJECTS452.discard((project.pid, project.id))
+
+
+def has_range_tool452(project) -> bool:
+    if project is None or not getattr(project, "pid", None) or not getattr(project, "id", None):
+        return False
+    return (project.pid, project.id) in _RANGE_TOOL_PROJECTS452
+
+
 SLOT = "inspect_insert_slot_controls"
 EXPORT_START = "start_headless_audio_export"
 PREVIEW = "preview_channel_automation_points"
@@ -406,15 +427,19 @@ class Session16:
             self.turn.refusal = exc
         return exc
 
-    def prepare_clip_read449(self, operation, checkpoint):
+    def prepare_clip_read449(self, operation, checkpoint, *, clear_range: bool = True):
         self.turn.check_write()
-        self._prepare_clip_tool(checkpoint)
+        self._prepare_clip_tool(checkpoint, clear_range=clear_range)
         self._prepared_clip449 = (operation, self.project.id)
 
-    def _prepare_clip_tool(self, checkpoint):
-        """Cubase swaps its clip selection object for a range selection object.
-        Select the arrow in that case only. Never send the actual edit twice.
-        This is a tool choice, not a prerequisite on other views or edits.
+    def has_range_tool_active(self) -> bool:
+        return has_range_tool452(self.project)
+
+    def _prepare_clip_tool(self, checkpoint, *, clear_range: bool = True):
+        """Cubase swaps its clip selection object for a range selection object, and can keep
+        an active Range Selection after Range Tool + Select in Loop. Clear any active range
+        selection while Range Tool is active, then select the Object Selection arrow.
+        Never send the actual edit twice.
         """
         from .host16_project import _window313
         from .host16_timecmd import _Lane, _timer_features
@@ -428,31 +453,61 @@ class Session16:
         if len(rows) != 1:
             return
         row = rows[0]
-        if not (row.get("store_present") is True and row.get("store_type_matches") is False
-                and row.get("issue") == "store_role_or_observer_mismatch"):
+        range_store = (row.get("store_present") is True and row.get("store_type_matches") is False
+                       and row.get("issue") == "store_role_or_observer_mismatch")
+        range_dirty = has_range_tool452(project)
+        if not range_store and not (clear_range and range_dirty):
             return
-        request = "dispatch_command:" + command_wire("Tool", "Select Tool")
-        answer = _Lane(self).call(request, writes=True, checkpoint=checkpoint)
-        receipt = answer.get("timer_receipt") or {}
-        job = receipt.get("command_dispatch_job") or {}
-        uncertain = (answer.get("result_unknown") or receipt.get("result_unknown")
-                     or self.turn.uncertain_write is not None)
-        if not uncertain and (receipt.get("outcome") == "not_submitted" or
-                (answer.get("ok") is False and answer.get("queued") is not True and
-                 answer.get("dispatch_attempted") is not True)):
-            raise BridgeError("No clip command sent. Cubase could not switch to Object Selection: "
-                              + str(receipt.get("error") or answer.get("error") or "not submitted"),
-                              outcome="not_submitted", request_id=answer.get("id"))
-        if (uncertain or receipt.get("dispatch_attempted") is not True
-                or job.get("state") != "returned" or receipt.get("recovered_from_archive")
-                or answer.get("recovered_from_archive")):
-            self.turn.hold("dispatch_command", dict(answer, result_unknown=True))
-            raise BridgeError("Object tool change not confirmed. No clip command sent.",
-                              outcome="unknown", request_id=answer.get("id"))
-        if type(job.get("native_result")) is not int or job["native_result"] != 0 or receipt.get("error"):
-            raise BridgeError("Cubase could not activate Object Selection. No clip command sent.",
-                              outcome="not_submitted", request_id=answer.get("id"))
-        self.turn.check_write()
+
+        ui_mutated = False
+
+        def run_ui(category: str, command: str, label: str):
+            nonlocal ui_mutated
+            request = "dispatch_command:" + command_wire(category, command)
+            answer = _Lane(self).call(request, writes=True, checkpoint=checkpoint)
+            receipt = answer.get("timer_receipt") or {}
+            job = receipt.get("command_dispatch_job") or {}
+            uncertain = (answer.get("result_unknown") or receipt.get("result_unknown")
+                         or self.turn.uncertain_write is not None)
+            if not uncertain and (receipt.get("outcome") == "not_submitted" or
+                    (answer.get("ok") is False and answer.get("queued") is not True and
+                     answer.get("dispatch_attempted") is not True)):
+                if ui_mutated:
+                    self.turn.hold("dispatch_command", dict(answer, result_unknown=True))
+                    raise BridgeError(f"Earlier tool/selection change ran, then {label} was refused. No clip command sent.",
+                                      outcome="unknown", request_id=answer.get("id"))
+                raise BridgeError(f"No clip command sent. Cubase could not run {label}: "
+                                  + str(receipt.get("error") or answer.get("error") or "not submitted"),
+                                  outcome="not_submitted", request_id=answer.get("id"))
+            if (uncertain or receipt.get("dispatch_attempted") is not True
+                    or job.get("state") != "returned" or receipt.get("recovered_from_archive")
+                    or answer.get("recovered_from_archive")):
+                self.turn.hold("dispatch_command", dict(answer, result_unknown=True))
+                raise BridgeError(f"{label} not confirmed. No clip command sent.",
+                                  outcome="unknown", request_id=answer.get("id"))
+            ui_mutated = True
+            if type(job.get("native_result")) is not int or job["native_result"] != 0 or receipt.get("error"):
+                self.turn.hold("dispatch_command", dict(answer, result_unknown=True))
+                raise BridgeError(f"Cubase could not complete {label}. No clip command sent.",
+                                  outcome="unknown", request_id=answer.get("id"))
+            self.turn.check_write()
+
+        if range_store:
+            # While Range Tool is active, Edit|Select None clears the Range Selection
+            # cleanly before switching back to Object Selection Tool (only when clear_range=True).
+            if clear_range:
+                run_ui("Edit", "Select None", "Clear Range Selection")
+            run_ui("Tool", "Select Tool", "Object Selection")
+            if clear_range:
+                clear_range_tool452(project)
+        elif clear_range and range_dirty:
+            # A previous time_range call may leave a Range Selection behind even after
+            # switching back to Object Selection; briefly clear it in Range Tool first.
+            run_ui("Tool", "Range Tool", "Range Tool")
+            run_ui("Edit", "Select None", "Clear Range Selection")
+            run_ui("Tool", "Select Tool", "Object Selection")
+            clear_range_tool452(project)
+        self._clip_tool_clean452 = project.id
         # The actual command already rechecks the active project, the current
         # selection, the store and every clip ID immediately before the write.
 
@@ -469,6 +524,14 @@ class Session16:
                 ready449 = self.__dict__.pop("_prepared_clip449", None)
                 if ready449 != (op, self.project.id):
                     self._prepare_clip_tool(checkpoint)
+                self._clip_tool_clean452 = self.project.id
+            elif op in ("duplicate_shared_midi_part", "make_midi_part_independent"):
+                ready449 = self.__dict__.pop("_prepared_clip449", None)
+                clean452 = getattr(self, "_clip_tool_clean452", None) == self.project.id and not has_range_tool452(self.project)
+                if not clean452 and (ready449 is None or ready449[1] != self.project.id):
+                    # Only switch back to Object Selection if Range Tool is active;
+                    # never call Edit|Select None here after target selection was already established.
+                    self._prepare_clip_tool(checkpoint, clear_range=False)
             if op in ("move_insert_slot_to_empty", "reorder_insert_slot", "retain_insert_slot_move"):
                 self.turn.rack_command310 = command
         ladder = self.ladder
@@ -504,7 +567,8 @@ class Session16:
         # host_minimal_service.inc adds trial:true outside mrefuse's exact body.
         # Only a read-only inventory may interpret it as channel-local evidence.
         # Keep the original frame intact for diagnostics and all mutation paths.
-        if (not writes and self.turn.tool=="plugins_read_slots" and op in (SLOT,"inspect_insert_slot_order")
+        if (not writes and self.turn.tool in ("plugins_read_slots", "sidechain_read", "sidechain_connect")
+                and op in (SLOT,"inspect_insert_slot_order")
                 and type(reply) is dict and type(reply.get("trial")) is bool and reply.get("ok") is False
                 and self.only.status.get("trial", reply["trial"]) is reply["trial"]):
             from .host16_insert_identity import _inventory_refused
@@ -519,7 +583,7 @@ class Session16:
                 if _stock_lane_gap204(reply):
                     return reply  # Mixer.curve will verify project, track and key before any fallback.
             # Keep this failed switch read intact only for the read-only slot inventory.
-            if not writes and op == SLOT and self.turn.tool == "plugins_read_slots":
+            if not writes and op == SLOT and self.turn.tool in ("plugins_read_slots", "sidechain_read", "sidechain_connect"):
                 from .host16_insert_identity import control_refusal, inventory_class_refusal
                 if (control_refusal(self.project, command, reply)
                         or inventory_class_refusal(self.project, command, reply)):

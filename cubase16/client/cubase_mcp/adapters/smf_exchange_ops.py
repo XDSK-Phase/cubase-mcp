@@ -166,6 +166,12 @@ def inspect_smf_file(source: str | Path, *, include_lyrics: bool = False) -> dic
         cc_count = sum(1 for _, msg in abs_rows if msg.type == "control_change")
         global_metas = sorted({msg.type for _, msg in abs_rows if msg.is_meta and msg.type in GLOBAL_META_TYPES})
         meta_only = all(msg.is_meta for _, msg in abs_rows)
+        pitch = [msg.pitch for _, msg in abs_rows if msg.type == "pitchwheel"]
+        tempos = [{"file_tick": tick, "us_per_quarter": msg.tempo,
+                   "bpm": round(60000000 / msg.tempo, 7) if msg.tempo else None}
+                  for tick, msg in abs_rows if msg.type == "set_tempo"]
+        meters = [{"file_tick": tick, "numerator": msg.numerator, "denominator": msg.denominator}
+                  for tick, msg in abs_rows if msg.type == "time_signature"]
         tracks_out.append(
             {
                 "track_index": idx,
@@ -174,6 +180,12 @@ def inspect_smf_file(source: str | Path, *, include_lyrics: bool = False) -> dic
                 "channels_1based": channels,
                 "note_on_count": note_on_count,
                 "cc_count": cc_count,
+                "pitch_bend_count": len(pitch),
+                "pitch_bend_range_signed": [min(pitch),max(pitch)] if pitch else None,
+                "tempo_changes": tempos,
+                "meter_changes": meters,
+                "first_note_tick": next((tick for tick, msg in abs_rows
+                                         if msg.type == "note_on" and msg.velocity), None),
                 "event_count": len(abs_rows),
                 "global_meta_types": global_metas,
                 "end_of_track_tick": eot_tick,

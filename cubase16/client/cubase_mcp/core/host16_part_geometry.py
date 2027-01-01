@@ -178,6 +178,9 @@ def export_result(session, part, path, reply):
         conflict = "after.format_or_ppqn"
     if conflict is None:
         flags = fields.get("stored_flags_not_encoded")
+        if isinstance(flags, dict) and any(flags.get(key) for key in ("note_expression","note_attributes","score_events")):
+            fields["performance_note"] = ("Keep the CPR for Cubase articulations, per-note expression and notation. "
+                                          "score_events counts standalone rows only. See stored_flags_not_encoded.")
         if isinstance(flags, dict) and flags.get("curve_owners"):
             fields["curve_warning"] = (
                 "SMF keeps event values, not Cubase interpolation. Linear/Bezier segments can return as hold. "
@@ -333,6 +336,8 @@ def _shared318(view, part=None, action=None, position=None, *, crossing_note_pol
             parts = midi_parts(rows, project)
             implicit = part is None or part == "@selected"
             if implicit:
+                if type(session).__name__ == "Session16" and session.has_range_tool_active():
+                    session.prepare_clip_read449(op, checkpoint, clear_range=True)
                 # No audio token is accepted as part of this command. selected_clips marks
                 # unrecognized selected objects as unknown rather than treating them as absent.
                 picked, other = selected_clips(session, parts, {}, project)

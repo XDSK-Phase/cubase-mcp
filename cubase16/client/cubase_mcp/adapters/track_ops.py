@@ -1089,6 +1089,7 @@ def read_track_color_palette(session: MailboxSession, project: Project) -> dict:
         "palette_token": reply.get("palette_token"),
         "choice_count": len(enriched_choices),
         "choices": enriched_choices,
+        "colors": list(enriched_choices),
     }
 
 

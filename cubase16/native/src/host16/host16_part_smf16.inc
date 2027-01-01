@@ -73,13 +73,27 @@ static const char* captureLengths(LengthDomains& out) {
     for (unsigned i = 0; i < mr::rowCount; ++i) {
         auto& r = mr::midiRows()[i];
         if (!r.expressionOwner) continue;
+        bool nestedOk = r.nested.complete && !r.nested.why;
+        if (!nestedOk && r.kind == mr::mt::Note && r.expression && r.nested.why &&
+            !strcmp(r.nested.why, "note_expression_list_class_unverified")) {
+            namespace ex = mr::expr;
+            const ex::Native mem;
+            if (mem.object(r.expressionOwner) && mem.is(r.expressionOwner, 0, ex::providerVt252, ex::provider252)) {
+                const auto observed = ex::readProvider252(mem, r.expressionOwner, nullptr, r.id);
+                if (observed.complete && !observed.why && observed.provider252Seen) {
+                    r.nested = observed;
+                    nestedOk = true;
+                }
+            }
+        }
         mr::Domain16 length;
-        if (!r.hasLength || !r.nested.complete || r.nested.why || !mr::domainOf(r.expressionOwner, length))
+        if (!r.hasLength || !nestedOk || !mr::domainOf(r.expressionOwner, length))
             return "smf_note_length_time_domain_unreadable";
         if (!length.known()) return "smf_note_length_time_domain_unconfirmed";
         // Compare exactly the domain fields that Parts::Units compares. +4 is
         // padding, +16 is part of the tick provider and has no periodic meaning.
         hash.add(r.id); hash.add(r.expressionOwner);
+        if (r.nested.provider252Seen) mr::expr::addToken(hash, r.nested);
         hash.add(length.kind); hash.add(length.period);
         if (!length.periodic()) hash.add(length.payload);
         r.lengthKind = length.kind;

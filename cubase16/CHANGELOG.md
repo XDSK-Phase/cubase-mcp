@@ -6,8 +6,25 @@ All releases below target **Cubase Pro 16.0.5.174 on Windows x64**. Build the ma
 
 | Version | Main change | `full` tools | Public bridge ID |
 | --- | --- | ---: | --- |
-| **0.10.1** | Native Track Presets save/load, Expression Map project import/assign, Arranger chain in-place repeats, articulated Note Expression fix, close & glue reliability, UX polish | 83 | `7ef89d3d494ad27d` |
+| **0.10.3** | Tempo mode switching, WAV excerpts, MIDI export feedback, crossfades on pitched audio and returning to the previous project | 83 | `5ff8989da003d8b3` |
+| [0.10.1](https://github.com/XDSK-Phase/cubase-mcp/releases/tag/cubase16-v0.10.1) | Native Track Presets save/load, Expression Map project import/assign, Arranger chain in-place repeats, articulated Note Expression fix, close & glue reliability, UX polish | 83 | `7ef89d3d494ad27d` |
 | [0.10.0](https://github.com/XDSK-Phase/cubase-mcp/releases/tag/cubase16-v0.10) | First Cubase 16 source release alongside Cubase 15 | 83 | `3c6be859ddf4a425` |
+
+## [0.10.3] - 2027-01-01
+
+> In 0.10.3, `part_duplicate` rebuilds the note list and can leave out Note Expression. For a complete copy next to the original, use `part_edit` with `duplicate_shared`, then `to_real_copy` on the returned `result_part_id`.
+
+Update the client and rebuild the bridge together. The bridge ID is `5ff8989da003d8b3`. This public update includes fixes from the local 0.10.2 build.
+
+- Select fixed BPM or the tempo track with `tempo_edit(action="set_mode", mode="fixed")` or `mode="track"`. Batch the switch and BPM edit together. `transport_read` reports the mode when observed.
+- Audio events with pitch and stretch settings can crossfade without losing those values. Refusals identify which condition failed. To remove a crossfade, select just that pair. Single and repeated copies both return `new_event_ids`.
+- See WAV duration, sample rate, channels and bit depth in `media_search`. Audition a clip with `media_preview` and optional `start_seconds`, `duration_seconds` and `gain_db`. The file and system volume stay untouched.
+- Export tracks containing Cubase articulations with `midi_file_io(action="export_tracks")`. Check `smf_transfer` for omitted data and tick rounding. Keep the CPR for articulations, per-note expression and curve shapes. Use `smf_file_exchange(action="inspect", source_path=...)` for bend, tempo and meter details.
+- Request a compact MIDI route list with `midi_routing_read(detail="summary")`. Audio routing reads and writes accept either `channel` or `target`. Sidechain results summarize the send and receiver. Synth receipts distinguish a saved file from a track write.
+- `project_close(return_to_previous=true)` can return to the previously active project after closing another one or declining to discard changes. Default behavior is unchanged. Zoom command results and visible ruler checks are separate.
+- Also includes fixes for shared copies after range selection, localized preset routing, sidechain shorthand, empty arguments, stem queue reporting and Vital parameter names.
+
+The five usability rounds exercised all 83 tools. See [operation coverage](COVERAGE.md) for the cumulative results by action.
 
 ## [0.10.1] - 2026-12-31
 

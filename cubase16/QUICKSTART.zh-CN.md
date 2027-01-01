@@ -2,7 +2,7 @@
 
 [English](QUICKSTART.md) · [16 版客户端说明](README.md) · [安装与回退](native/INSTALL.zh-CN.md) · [仓库首页](../README.zh-CN.md)
 
-**客户端 0.10.1 适配 Windows x64 上的 Cubase Pro 16.0.5.174。** 请自行准备该版本的授权宿主。发行源码包含 Python 客户端和原生桥源码，桥需要在本机构建。另见[使用说明](../NOTICE.md)和[贡献者记录](../CONTRIBUTORS.md)。
+**客户端 0.10.3 适配 Windows x64 上的 Cubase Pro 16.0.5.174。** 请自行准备该版本的授权宿主。发行源码包含 Python 客户端和原生桥源码，桥需要在本机构建。另见[使用说明](../NOTICE.md)和[贡献者记录](../CONTRIBUTORS.md)。
 
 第一次可以直接请助手“找出两条都叫 Atlas 的采样器轨。各自用哪份采样，起止位置和音高包络是什么？先别改，也别播放。”助手可以在一个批次里读出轨道和乐器槽，再用通道 ID 区分同名实例。
 
@@ -79,7 +79,23 @@ Set-Location -LiteralPath .\native
 
 ## 实测范围
 
-标准版 full 列出 83 个工具。查看 [分项实测表](COVERAGE.md) 可见原 356 项基线中 344 项已实机通过（334 项盲测 + 10 项补测），并单列 0.10.1 第一阶段新增的 7 项去重原生能力（轨道预设原生保存与无窗口直载、表情映射工程导入/指派/更换/解除，以及分轨队列停止后续文件）。测试范围限 Windows x64 的 Cubase Pro 16.0.5.174。
+标准配置提供 83 个工具。[分项实测表](COVERAGE.md) 按操作统计，原表 356 项里累计通过 345 项。另列 8 项新增能力。测试环境为 Windows x64 上的 Cubase Pro 16.0.5.174。
+
+### 切换速度模式
+
+对助手说“使用固定速度，把全曲改到每分钟 136.5 拍”。下面两步可放进同一个 `cubase_batch`。需要变速时，用 `tempo_edit(action="set_mode", mode="track")` 切回速度轨。轨上有多个速度点时，指定位置并用 `edit_node` 调整。
+
+```json
+{
+  "stop_on_error": true,
+  "steps": [
+    {"tool": "tempo_edit", "args": {"action": "set_mode", "mode": "fixed"}},
+    {"tool": "tempo_edit", "args": {"action": "set_fixed_tempo", "bpm": 136.5}}
+  ]
+}
+```
+
+### 常用操作
 
 - 只查工程身份时可用 `project_overview(identity_only=true)`。在一个批次里，后续步骤可以用 `${ctx.project_id}` 引用名为 ctx 的这一步。已有文件路径不代表没有新修改，普通概览中的 `project.document.modified` 才表示修改状态，未知时为 null。
 - 选择片段、做共享复制或粘合时，如果当前处在范围工具或选中了标记，服务可自动切回对象选择并清理非片段选区，无需先手动点空白处。粘合一个组之后，用 `${joined.merged_part_id}` 接着改新乐句，多个组看 `merged_part_ids`。

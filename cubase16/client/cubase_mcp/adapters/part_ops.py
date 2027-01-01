@@ -1052,7 +1052,26 @@ def export_midi_part_smf(
             return report
     if reply.get("ok") is not True or reply.get("effect_verified") is not True or reply.get("file_published") is not True:
         err = reply.get("error")
-        raise BridgeError(err if err else "Cubase could not export the MIDI Part to SMF.", request_id=reply.get("id"))
+        pre_write = False
+        if on16 and isinstance(reply, dict):
+            from ..core import host16_contract as _c16, host16_outcomes as _o16
+            pre_write = (
+                reply.get("ok") is False
+                and reply.get("submitted") is False
+                and reply.get("project_touched") is False
+                and reply.get("conversion_fault") is not True
+                and reply.get("write_level_consumed") is not True
+                and reply.get("file_published") is not True
+                and reply.get("effect_verified") is not True
+                and reply.get("stage_cleanup_failed") is not True
+                and not _o16.uncertain(reply)
+                and not _c16.executed(reply)
+            )
+        raise BridgeError(
+            err if err else "Cubase could not export the MIDI Part to SMF.",
+            outcome="not_submitted" if pre_write else None,
+            request_id=reply.get("id"),
+        )
     return {
         "part_id": part.id,
         "dest_path": dest_path,

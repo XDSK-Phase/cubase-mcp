@@ -3525,6 +3525,7 @@ struct Context {
     uintptr_t root=0, source=0, result=0;
     unsigned long long epoch=0, request=0;
     bool duplicate=false, noChange=false, haveGeometry=false;
+    unsigned unexpectedExtraParts=0;
     mutable const char* refused=nullptr;
     bool firstKnown=false, lastKnown=false;
     uintptr_t firstHead=0, lastHead=0;
@@ -3670,16 +3671,23 @@ static const char* observe(Context& x,const CmdRun& sent) {
     history(x.root,x.lastKnown,x.lastHead);
     if (const auto* reason=collect(x,x.after,false)) return reason;
     const auto* item=resultOf(x);
+    x.unexpectedExtraParts=0;
+    const uintptr_t expectedNew=item ? item->id : 0;
+    for (const auto& row:x.after.rows) {
+        if (row.id!=expectedNew && !x.existing.count(row.id)) ++x.unexpectedExtraParts;
+    }
     if (!item) return "part_copy_result_not_identified";
     x.after.group(*item);
     // The generic command's integer is not a change receipt (as for sampler296).
     // A verified relationship after the one actual call is the effect.
     if (!bound(x) || !sent.attempted || !sent.executed) return "part_copy_command_not_confirmed";
     if (x.duplicate) {
+        if (x.unexpectedExtraParts) return "part_copy_duplicated_additional_parts";
         // Positive evidence for two members is enough even if another group is opaque.
         if (!x.after.measured || x.after.cohort.size()<2 || item->id==x.source)
             return "part_copy_shared_relationship_unconfirmed";
     } else {
+        if (x.unexpectedExtraParts) return "part_copy_duplicated_additional_parts";
         if (x.before.cohort.size()<2 || !x.after.certain() || x.after.cohort.size()!=1)
             return "part_copy_separation_unconfirmed";
     }
@@ -3717,7 +3725,7 @@ static void emit(FILE* f, const Context& x, const CmdRun& sent, const char* erro
     fputs(",\"history_after\":",f); ref(f,x.lastKnown?x.lastHead:0);
     fputs(",\"native_result\":",f);
     if (sent.executed) fprintf(f,"%d",sent.result); else fputs("null",f);
-    fputs(",\"error\":",f);
+    fprintf(f,",\"unexpected_extra_parts_created\":%u,\"error\":",x.unexpectedExtraParts);
     js(f,(applied||noChange)?nullptr:error?error:"part_copy_outcome_unavailable"); fputc('}',f);
 }
 } // copies318

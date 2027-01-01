@@ -281,7 +281,10 @@ def _read(s, channel, *, slot_index=None, include_parameters=False, include_opti
         cid, name, who = sel.get("selected_class_id"), sel.get("actual_name"), _identity(sel)
         if sel.get("strip_eq") is True or cid == EQ:
             cid, name = cid or EQ, name or "Channel EQ (4-Band)"
-        m = {"slot_index": slot, "status": sel["status"], "module_name": name, "class_id": cid, "child_count": sel["child_count"]}
+        # The native selection precedes the optional menu read. A ready or
+        # deliberately unrequested menu is never a pending operation.
+        status = sel["status"].removesuffix("_options_pending")
+        m = {"slot_index": slot, "status": status, "module_name": name, "class_id": cid, "child_count": sel["child_count"]}
         if include_parameters and sel["child_count"] > 0:
             try:
                 if who is None:

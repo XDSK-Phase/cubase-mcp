@@ -689,7 +689,18 @@ def result(j, ctx, cp):
         )
     if (d / "initial.ok").is_file():
         raw = _capture(d, "initial", template)[0]
-        ctx["changed_in_editor"] = not same(raw, _capture(d, key, template)[0])
+        changed = not same(raw, _capture(d, key, template)[0])
+        ctx["changed_in_editor"] = changed
+        if changed:
+            ctx["editor_summary"] = (
+                "Editor changes captured. Pass result['apply'] to synth_patch to apply them to the Cubase track."
+                if meta.get("instance") else
+                "Editor changes captured in the saved take."
+            )
+        else:
+            ctx["editor_summary"] = (
+                "No parameter changes detected in the editor (state matches initial capture); calling apply is optional."
+            )
     if meta.get("instance"):
         origin = meta["instance"]
         ctx["apply"] = dict(action="apply", track=origin["track"], plugin_id=origin["plugin_id"], **link)
@@ -700,6 +711,18 @@ def result(j, ctx, cp):
             raise ValueError("Export this copy to a fresh .vstpreset")
         ctx["exported"] = fresh(export, data)
     return {}
+
+
+def _fields_close452(a, b) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return abs(float(a) - float(b)) <= 1e-3 * max(1.0, abs(float(a)), abs(float(b)))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return set(a) == set(b) and all(_fields_close452(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_fields_close452(x, y) for x, y in zip(a, b))
+    return a == b
 
 
 def _observed(preset, rec, proof, j, page=None):
@@ -753,8 +776,22 @@ def _observed(preset, rec, proof, j, page=None):
     if extra:
         note["additional_fields"] = extra
         note["submitted_fields_match"] = not delta
+    src_ver = (expected.get("version") if isinstance(expected, dict) else None) or (
+        (before.get("synth_version") or before.get("version")) if isinstance(before, dict) else None
+    )
+    rel_ver = (actual.get("version") if isinstance(actual, dict) else None) or (
+        (after.get("synth_version") or after.get("version")) if isinstance(after, dict) else None
+    )
+    if isinstance(src_ver, str) and isinstance(rel_ver, str):
+        note["source_version"] = src_ver
+        note["reloaded_version"] = rel_ver
+        if src_ver != rel_ver:
+            note["version_upgraded"] = True
     if "fields" in j:
-        note["state"] = {key: actual[key] for key in j["fields"] if key in actual}
+        req_fields = [key for key in j["fields"] if isinstance(key, str)]
+        note["state"] = {key: actual[key] for key in req_fields if key in actual}
+        if req_fields and all(key in expected and key in actual for key in req_fields):
+            note["requested_fields_match"] = all(_fields_close452(expected[key], actual[key]) for key in req_fields)
     synth_trace.report(note, cid, after, actual, j.get("trace"), None, phase="vst3_reload")
     return note
 
@@ -809,13 +846,20 @@ def check(raw, j, cp):
         "same_state": "Plug-in returned the same VST3 state.",
         "uncompared": "The plug-in wrote a different state. The individual settings could not be compared.",
     }[result]
-    if (cid == SERUM and matches is False and ans.get("submitted_fields_match") is True
+    if (cid in (SERUM, VITAL) and matches is False and ans.get("submitted_fields_match") is True
             and ans.get("readback_differences") == [] and ans.get("additional_fields")):
         result = "submitted_fields_match"
-        summary = ("Comparable submitted fields match. Serum returned additional fields "
+        plug_label = "Serum" if cid == SERUM else "Vital"
+        summary = (f"Comparable submitted fields match. {plug_label} returned additional fields "
                    "(additional_fields).")
         if ans.get("sparse_defaults"):
             summary += " Omitted defaults are listed in sparse_defaults and were not individually confirmed."
+    elif (cid == VITAL and matches is False and ans.get("requested_fields_match") is True):
+        ver_note = (f" during Vital {ans.get('source_version')} -> {ans.get('reloaded_version')} upgrade"
+                    if ans.get("version_upgraded") else "")
+        req_list = ", ".join(str(k) for k in (j.get("fields") or ()))
+        summary = (f"Requested fields ({req_list}) matched after reload; other preset settings changed{ver_note} "
+                   "(see readback_differences).")
     if matches is True and not ans["same_state"]:
         summary += " Plug-in serialized different bytes. No retry needed."
     # Keep the original byte fields for clients that compare serialized states.

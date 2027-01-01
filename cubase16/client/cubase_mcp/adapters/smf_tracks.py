@@ -211,12 +211,29 @@ def export_tracks(owner, session, project, names, file_path, checkpoint):
                 tracks.append(_read_part(temp_path))
                 if result.get("curve_warning"):
                     warnings445["curve_warning"] = result["curve_warning"]
-                reports.append({k:result[k] for k in ("part_id","request_id","stored_flags_not_encoded") if k in result})
+                part_report={k:result[k] for k in ("part_id","request_id","stored_flags_not_encoded","families") if k in result}
+                observed = result.get("after") or {}
+                for field in ("rounded_tick_count", "max_tick_rounding_error"):
+                    if field in observed:
+                        part_report[field] = observed[field]
+                reports.append(part_report)
             track = _named_track(mido, name, tracks)
             out.tracks.append(track)
             track_reports.append(dict(track_id=tid, name=name, index=len(track_reports)+1,
                                       parts=reports, events=len(track)-2))
             emitted[tid] = track, track_reports[-1]
+    # Summarize what each track actually received. Do not count an absent flag as zero.
+    entries = [p for report in track_reports for p in report["parts"]]
+    def known_sum(values):
+        return sum(values) if values and all(type(v) is int for v in values) else None
+    flags = {k:known_sum([(p.get("stored_flags_not_encoded") or {}).get(k) for p in entries])
+             for k in ("score_events", "note_attributes", "note_expression", "curve_owners", "muted")}
+    errors = [p.get("max_tick_rounding_error") for p in entries]
+    losses = dict(flags, rounded_tick_count=known_sum([p.get("rounded_tick_count") for p in entries]),
+                  max_tick_rounding_error=max(errors) if errors and all(type(e) in (int,float) for e in errors) else None,
+                  meaning="Standalone score events and notes with attached attributes are separate. "
+                          "Cubase articulations, per-note expression, curve shapes and mute flags stay in the CPR. "
+                          "Curve owners include hold. Null means unobserved. Rounded ticks use the file PPQ.")
     blob = smf._encode_smf(out)
     if checkpoint:
         checkpoint()
@@ -224,4 +241,4 @@ def export_tracks(owner, session, project, names, file_path, checkpoint):
     return dict(status="applied", project_id=project.id, dest_path=written["path"],
                 format=1, ppqn=480, output=written, conductor=timing, tracks=track_reports,
                 source="Native stored Part events, sequential snapshots from project zero. No playback processing.",
-                track_name_encoding="utf-8", project_edited=False, **warnings445)
+                track_name_encoding="utf-8", project_edited=False, smf_transfer=losses, **warnings445)

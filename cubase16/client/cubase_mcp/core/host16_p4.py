@@ -545,8 +545,87 @@ def midi(s, ref: str, mode: str | None = None, *, track_bindings: bool = True) -
     return result
 
 
+def resolve_sidechain_plugin_id(s, plugin_id: str, *, mixer=None) -> tuple[str, dict | None]:
+    """Accept full insert/modulator plugin_id or unambiguous 'Channel/Plugin' (or 'Channel/Slot') shorthand."""
+    from .plugins import _sidechain_address
+    try:
+        _sidechain_address(s.project, plugin_id)
+        return plugin_id, None
+    except ValueError as orig_exc:
+        if not isinstance(plugin_id, str) or "/" not in plugin_id:
+            raise
+        ch_spec, plug_spec = (part.strip() for part in plugin_id.rsplit("/", 1))
+        if not ch_spec or not plug_spec:
+            raise orig_exc
+        from . import host16_mixer as M
+        mx = mixer or M.Mixer(s)
+        ch_id = mx.resolve(ch_spec)
+        slots_res = M.read_slots(s, ch_id, mixer=mx)
+        channels = slots_res.get("channels") or []
+        incomplete = bool(slots_res.get("complete") is False) or any(
+            isinstance(ch, dict) and ch.get("complete") is False for ch in channels
+        )
+        # Keep ALL occupied slots (including those with plugin_id=None) so ambiguity is never masked.
+        occupied = [
+            row for ch in channels for row in (ch.get("slots") or ())
+            if isinstance(row, dict) and row.get("state") == "occupied"
+        ]
+        slot_match = re.fullmatch(r"(?:slot\s*|insert\s*)?(\d+)", plug_spec, re.IGNORECASE)
+        if slot_match is not None:
+            want_idx = int(slot_match.group(1))
+            hits = [row for row in occupied if row.get("slot_index") == want_idx]
+            if not hits:
+                available = ", ".join(
+                    f"slot {r.get('slot_index')} {r.get('name')!r} (plugin_id={r.get('plugin_id')})" for r in occupied
+                ) or "none"
+                raise ValueError(
+                    f"No occupied insert at slot {want_idx} on channel {ch_spec!r} ({ch_id}). "
+                    f"Occupied inserts: {available}. Pass a current insert plugin_id from plugins_read_slots."
+                ) from None
+        else:
+            folded = plug_spec.casefold()
+            hits = [row for row in occupied if isinstance(row.get("name"), str) and row["name"].strip().casefold() == folded]
+            if not hits:
+                hits = [row for row in occupied if isinstance(row.get("name"), str) and folded in row["name"].casefold()]
+            if len(hits) == 1 and (incomplete or any(r.get("name") is None for r in occupied if r is not hits[0])):
+                raise ValueError(
+                    f"Insert slot inventory on channel {ch_spec!r} ({ch_id}) is incomplete; cannot safely resolve "
+                    f"{plugin_id!r} by name. Run plugins_read_slots(channel={ch_id!r}) and pass the exact plugin_id."
+                ) from None
+        if len(hits) == 1:
+            hit = hits[0]
+            if not hit.get("plugin_id"):
+                raise ValueError(
+                    f"Insert slot {hit.get('slot_index')} ({hit.get('name')!r}) on {ch_spec!r} ({ch_id}) "
+                    f"has no verified plugin_id ({hit.get('plugin_id_why') or 'unavailable'}). "
+                    f"Run plugins_read_slots(channel={ch_id!r})."
+                ) from None
+            return hit["plugin_id"], {
+                "requested": plugin_id,
+                "used": hit["plugin_id"],
+                "channel_id": ch_id,
+                "slot_index": hit.get("slot_index"),
+                "plugin_name": hit.get("name"),
+            }
+        if len(hits) > 1:
+            choices = ", ".join(
+                f"slot {r.get('slot_index')} {r.get('name')!r} (plugin_id={r.get('plugin_id')})" for r in hits
+            )
+            raise ValueError(
+                f"Ambiguous sidechain plugin shorthand {plugin_id!r}. Pass an exact plugin_id: {choices}"
+            ) from None
+        available = ", ".join(
+            f"slot {r.get('slot_index')} {r.get('name')!r} (plugin_id={r.get('plugin_id')})" for r in occupied
+        ) or "none"
+        raise ValueError(
+            f"No insert matching {plug_spec!r} found on channel {ch_spec!r} ({ch_id}). "
+            f"Occupied inserts: {available}. Pass a current insert plugin_id from plugins_read_slots."
+        ) from None
+
+
 def side(s, plugin_id: str) -> dict:
     from .plugins import MODULATOR_SLOT, _sidechain_address
+    plugin_id, resolved_meta = resolve_sidechain_plugin_id(s, plugin_id)
     native, index, instance, controller = _sidechain_address(s.project, plugin_id)
     kind, shown = ("modulator", index - MODULATOR_SLOT) if index >= MODULATOR_SLOT else ("insert", index)
     op = "inspect_plugin_sidechain_endpoints"
@@ -565,6 +644,7 @@ def side(s, plugin_id: str) -> dict:
             or r["endpoints"] is not None and [e.get("host_sidechain_ordinal") for e in r["endpoints"]] != list(range(count))):
         _bad(r, "side-chain owner, activation or endpoint count changed")
     return {**({"note": "This modulator has no audio side-chain input."} if kind == "modulator" and not count else {}),
+            **({"plugin_id_resolved": resolved_meta} if resolved_meta else {}),
             "plugin_id": plugin_id, "input_numbers": None if r["endpoints"] is None else [e["host_sidechain_ordinal"] + 1 for e in r["endpoints"] if e["native_destination_id"]],
             "sidechain_count": count,
             f"{kind}_slot": shown, "enabled": on, "processing_enabled": processing, "activation_matches_processing": on == processing,

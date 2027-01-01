@@ -455,6 +455,7 @@ struct Deferred {
     RangeEdit412 range412;
     bool armed = false, inFlight = false, attempted = false, startTake403 = false;
     int takeAfter403 = -1;
+    int fixedGoal453 = -1;
     tq::Command c; unsigned long long request = 0, lastRequest = 0;
     uintptr_t scorePart = 0; uint64_t scoreSelection = 0; bool legacyScore = false;
     fold16::Top scoreBefore204{};
@@ -476,7 +477,9 @@ static bool parseDispatch(const char* raw, Deferred& d) {
     const char* trial = strchr(suffix + 15, ':');
     if (!wc::parseHex64(suffix + 15, trial ? static_cast<size_t>(trial - (suffix + 15)) : strlen(suffix + 15), root) || !root)
         return false;
-    if (trial && !strcmp(trial,":start_take=1")) d.startTake403=true;
+    if (trial && !strcmp(trial,":tempo_fixed=1")) d.fixedGoal453=1;
+    else if (trial && !strcmp(trial,":tempo_fixed=0")) d.fixedGoal453=0;
+    else if (trial && !strcmp(trial,":start_take=1")) d.startTake403=true;
     else if (trial && !strncmp(trial,":expected_epoch=",16)) {
         if (!d.range412.parse(trial+1)) return false;
     }
@@ -500,6 +503,8 @@ static bool parseDispatch(const char* raw, Deferred& d) {
     memcpy(pair, raw, n);
     if (!tq::parseCommand(pair, d.c)) return false;
     if (d.range412.action) return !strcmp(d.c.category,"Tool") && !strcmp(d.c.name,"Range Tool");
+    if (d.fixedGoal453>=0)
+        return !strcmp(d.c.category,"Transport") && !strcmp(d.c.name,"Tempo Track Rehearsal Mode On/Off");
     if (d.startTake403) return !strcmp(d.c.category,"Transport") && !strcmp(d.c.name,"Record");
     return !d.scorePart || (!strcmp(d.c.category,"MIDI") &&
          (!strcmp(d.c.name,"Apply Strum") || !strcmp(d.c.name,"Reset Strum")));
@@ -633,6 +638,7 @@ static void appendDeferredStatus(FILE* f) {
     const char* phase = job.armed || (job.inFlight && !job.attempted) ? "queued" :
         job.inFlight ? "running" : error ? (job.attempted ? "unknown" : "refused") :
         job.attempted ? "returned" : "none";
+    fprintf(f,",\"tempo_mode_goal_v1\":%s",jb(tq::dispatchOpen() && tq::tempoOpen()));
     fprintf(f,",\"range_edit_timer_v1\":%s",jb(tq::dispatchOpen()));
     fprintf(f, ",\"record_start_v1\":%s,\"command_dispatch_project_v1\":%s,\"command_dispatch_job\":{\"request\":%llu,\"state\":\"%s\"",
             jb(tq::dispatchOpen()), jb(tq::dispatchOpen()), job.request, phase);
@@ -764,6 +770,22 @@ static void CALLBACK runDeferred(HWND, UINT, UINT_PTR id, DWORD) {
         if (!guardedTransportMemory(current403,job.root) || !current403.recording.read)
             job.dropped="take_state_unavailable";
         else if (current403.recording.value) job.dropped="take_already_started";
+    }
+    // Express set_mode as a goal, even if the artist changed it while
+    // the command was queued. No node scan, no write to the tempo track.
+    if (!job.dropped && job.fixedGoal453 >= 0) {
+        int current = -1;
+        auto sampleMode = [&] {
+            NativeRegionCacheScope regions;
+            uintptr_t track=0, vt=0;
+            unsigned char flag=0;
+            if (rdv(job.root+tp::kTempoInRoot,track) && track && rdv(track,vt) &&
+                vt==state.base+tp::kTempoTrackVt0 &&
+                rdv(track+tp::kFixedFlagInTrack,flag) && flag<=1) current=flag;
+        };
+        if (!H16_GUARD(sampleMode,"tempo_command_mode") || current < 0)
+            job.dropped="tempo_mode_unavailable";
+        else if (current==job.fixedGoal453) job.dropped="tempo_mode_already_set";
     }
     if (job.dropped) { job.inFlight = false; return; }
     if (job.range412.action) {

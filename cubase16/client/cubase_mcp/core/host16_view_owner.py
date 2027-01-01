@@ -234,17 +234,17 @@ class ViewOwner:
                 "window_view": window, "view_receipts": self.steps}
         if not self.issue:
             range_ok = window.get("visible_range_verified")
-            if self.capture and self.steps.get("zoom_view", {}).get("verified") is not True:
-                body.update(outcome="command_dispatched", zoom_effect_verified=False,
-                            visible_range_verified=bool(range_ok) if range_ok is not None else False,
-                            note="Cubase accepted the zoom command. Zoom history did not change. The view may already match.")
-            elif range_ok is True:
-                body.update(outcome="range_verified", visible_range_verified=True)
-            elif range_ok is False:
-                loc_clause = (" (original locators restored)" if window.get("locators_restored") is True else "")
-                body.update(outcome="zoom_only_unverified_range", visible_range_verified=False,
-                            note=f"Zoom command ran and changed zoom history{loc_clause}, "
-                                 "but visible ruler bar numbers could not be read from the capture.")
+            observed=self.steps.get("zoom_view", {}).get("verified") is True
+            body["zoom_effect_verified"] = observed
+            body["visible_range_verified"] = range_ok is True
+            if range_ok is True:
+                body.update(outcome="range_verified", requested_range_visible=True)
+            elif self.capture and range_ok is None:
+                body.update(outcome="capture_unavailable" if window.get("capture_error") else "capture_skipped")
+            elif self.capture:
+                body.update(outcome="zoom_only_unverified_range" if observed else "command_dispatched",
+                            note=window.get("visible_range_note") or window.get("capture_error") or
+                            "Zoom was dispatched. Ruler bounds were not confirmed.")
             return body
         failed = self.steps[self.issue]
         partial = self.changed or window["zoom_dispatched"] or window["lower_zone_toggled"]

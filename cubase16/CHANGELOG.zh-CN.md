@@ -6,8 +6,25 @@
 
 | 版本 | 主要变化 | `full` 工具数 | 公开版原生桥 ID |
 | --- | --- | ---: | --- |
-| **0.10.1** | 原生轨道预设保存/直载、表情映射工程导入与指派、编曲播放链原位改重复次数、含奏法单音表情修复、关闭/粘合稳定性与界面回执润色 | 83 | `7ef89d3d494ad27d` |
+| **0.10.3** | 切换固定速度和速度轨、预览 WAV 片段、导出提示、保留变调的交叉淡化与多工程切回 | 83 | `5ff8989da003d8b3` |
+| [0.10.1](https://github.com/XDSK-Phase/cubase-mcp/releases/tag/cubase16-v0.10.1) | 原生轨道预设保存/直载、表情映射工程导入与指派、编曲播放链原位改重复次数、含奏法单音表情修复、关闭/粘合稳定性与界面回执润色 | 83 | `7ef89d3d494ad27d` |
 | [0.10.0](https://github.com/XDSK-Phase/cubase-mcp/releases/tag/cubase16-v0.10) | Cubase 16 首个公开源码版本（与 Cubase 15 共存） | 83 | `3c6be859ddf4a425` |
+
+## [0.10.3] - 2027-01-01
+
+> 0.10.3 的 `part_duplicate` 逐项复制 MIDI，可能漏掉单音表情。要在原块后面保留完整内容，可用 `part_edit` 的 `duplicate_shared`，再对返回的 `result_part_id` 用 `to_real_copy` 转独立。
+
+配套升级客户端和原生桥。桥构建标识为 `5ff8989da003d8b3`。本次公开版也包含本地 0.10.2 的修正。
+
+- `tempo_edit(action="set_mode", mode="fixed")` 选择固定速度，`mode="track"` 恢复跟随速度轨。可以把切换和写入 BPM 放进同一批次。原生读数明确时，`transport_read` 直接给出当前模式。
+- 变调或拉伸后的两段音频可以建立交叉淡化。回执区分不相交、同一端已有淡化和目标不同轨等情况。解除时先只选中这一对事件。单次复制和多次复制都提供 `new_event_ids`。
+- `media_search` 提供 WAV 的时长、采样率、声道与位深。`media_preview` 支持 `start_seconds`、`duration_seconds`、`gain_db`，只对预览副本生效。
+- `midi_file_io(action="export_tracks")` 可以导出带 Cubase 奏法的轨道。`smf_transfer` 报告专用信息与时间取整，保留 CPR 以继续编辑单音表情和曲线。用 `smf_file_exchange(action="inspect", source_path=...)` 可查弯音、速度和拍号。
+- `midi_routing_read(detail="summary")` 提供简表。音频路由读写均接受 `channel` 和 `target`。侧链连接汇总发送与接收状态。合成器回执分开说明另存文件和轨上写入。
+- 指定关闭另一个工程时，`return_to_previous=true` 可在关闭完成或因未保存被拒后返回原工程。旧行为保留为默认。视图缩放分别报告宿主执行与刻度识别，无法读出标尺时不猜边界。
+- 包含前期的选区与共享复制、中文预设路由、参数显示及侧链别名、空字符串参数、分轨队列反馈和 Vital 控件名称等修正。
+
+五轮体验测试覆盖 83 个工具。累计操作清单见 [实测表](COVERAGE.md)。同一工具可能包含多种需要单独验证的操作。
 
 ## [0.10.1] - 2026-12-31
 

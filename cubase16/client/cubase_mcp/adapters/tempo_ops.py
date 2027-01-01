@@ -23,7 +23,7 @@ from ..musical_notation import TempoMap
 if TYPE_CHECKING:
     from ..core.host import Project
 
-TempoAction = Literal["set_tempo", "set_fixed_tempo", "edit_node", "add_node", "delete_node"]
+TempoAction = Literal["set_mode", "set_tempo", "set_fixed_tempo", "edit_node", "add_node", "delete_node"]
 TempoCurveKind = Literal["jump", "ramp"]
 TimeSigAction = Literal["add", "edit", "delete"]
 
@@ -96,7 +96,7 @@ _TEMPO_REFUSAL_HINTS = {
     "fixed_tempo_mode_required": (
         "This project follows the tempo track (Cubase's default), so set_fixed_tempo does not apply. "
         "Use action='set_tempo' with the same bpm: it sets the tempo track's tempo when the track has one tempo "
-        "node. Fixed-tempo mode can only be switched on in Cubase's transport bar."
+        "node. To select fixed mode, use tempo_edit(action='set_mode', mode='fixed') first."
     ),
     "multiple_tempo_nodes_use_edit_tempo_node_with_position": (
         "The tempo track has several tempo nodes, so one project-wide bpm is ambiguous. Read them with "

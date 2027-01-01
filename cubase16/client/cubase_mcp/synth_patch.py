@@ -2019,6 +2019,11 @@ def run(studio, jobs, checkpoint=None):
                 for key in ("request_id", "receipt_id", "retain_request_id", "outcome"):
                     if native.get(key) is not None:
                         r.setdefault(key, native[key])
+    for row in results:
+        if "attempted" in row:
+            row["host_write_attempted"] = row["attempted"]
+            if row.get("output") and row.get("status") == "saved":
+                row["file_saved"] = True
     all_ok = all(r["status"] in ("ok", "saved", "applied", "no_change") for r in results)
     reply = dict(status="ok" if all_ok else "incomplete", results=results)
     if not all_ok and any(r.get("attempted") or r.get("status") == "saved" for r in results):

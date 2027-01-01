@@ -264,9 +264,11 @@ def _stack(studio, only, action, *, tracks=None, checkpoint=None, **_):
 
 
 # ---- a new folder
-def _group(studio, only, tracks, *, checkpoint=None):
+def _group(studio, only, tracks, *, folder_name=None, checkpoint=None):
     if not tracks:
         raise ValueError("Provide at least one root track ID/name to group into a Folder.")
+    if folder_name is not None and not str(folder_name).strip():
+        folder_name = None
 
     def run(s, lane):
         project = s.project
@@ -322,7 +324,42 @@ def _group(studio, only, tracks, *, checkpoint=None):
                 s.turn.uncertain_write = held
         out.update(result_unknown=True, do_not_replay=True)
         return out
-    return _session(studio, only, "tracks_group_to_folder", run)
+    out = _session(studio, only, "tracks_group_to_folder", run)
+    if (folder_name is not None and isinstance(out, dict)
+            and out.get("status") == "applied" and out.get("folder_track_id")
+            and not out.get("result_unknown")):
+        try:
+            ren = _rename(studio, only, out["folder_track_id"], folder_name, checkpoint=checkpoint)
+        except (BridgeError, ValueError) as exc:
+            is_unk = isinstance(exc, BridgeError) and exc.outcome == "unknown"
+            out.update(
+                folder_renamed=False,
+                rename_error=str(exc),
+                do_not_replay=True,
+                automatic_retry_allowed=False,
+                **({"rename_result_unknown": True, "stage_outcome": "unknown"} if is_unk else {}),
+            )
+        else:
+            if isinstance(ren, dict) and ren.get("status") in ("applied", "no_change") and not ren.get("result_unknown"):
+                upd = {
+                    "folder_name": folder_name,
+                    "folder_renamed": True,
+                }
+                if ren.get("status") == "applied":
+                    upd["undo_note"] = "Two Cubase undo steps (folder creation + rename): inspect project_history before calling undo_edit(scope='project_undo')."
+                if ren.get("request_id"):
+                    upd["rename_request_id"] = ren["request_id"]
+                out.update(upd)
+            else:
+                is_unk = isinstance(ren, dict) and bool(ren.get("result_unknown"))
+                out.update(
+                    folder_renamed=False,
+                    rename_error=(ren.get("error") if isinstance(ren, dict) else "Rename did not confirm."),
+                    do_not_replay=True,
+                    automatic_retry_allowed=False,
+                    **({"rename_result_unknown": True, "stage_outcome": "unknown"} if is_unk else {}),
+                )
+    return out
 
 
 # ---- fold and automation view

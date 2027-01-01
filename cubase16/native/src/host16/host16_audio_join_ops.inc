@@ -375,14 +375,85 @@ static bool vacantCrossfadeEnd(const ac::Frame& own, const ac::Frame& peer, unsi
     const ac::Fade& d = own.fade[side];
     return !d.curve[0].object && aj::editableLinearFade(d, side) && independentCrossfadeSlot(own, peer, side);
 }
+// P453. A new pair occupies left.out and right.in. A validated link
+// on the opposite end stays in place. Remove Fades affects both ends.
+static const char* crossAttrs453(const ac::Frame& f, bool left, uintptr_t peer, bool remove) {
+    if (!fp424::pitch(f).known) return "invalid_or_duplicate_pitch_attribute";
+    if (!fp424::stretch435(f).known) return "invalid_or_duplicate_stretch_attribute";
+    bool inner=false;
+    for (int i=0;i<f.attributes;++i) {
+        const auto& a=f.attribute[i];
+        if (a.key==p433::kPitF || a.key==fp424::kStrF435) continue;
+        if (a.key!=ac::kLinkNext && a.key!=ac::kLinkPrevious) return "unverified_non_time_pitch_attribute";
+        const bool next=a.key==ac::kLinkNext;
+        if (next==left) {
+            if (!remove) return left ? "left_out_already_linked" : "right_in_already_linked";
+            if (inner || a.kind!=3 || a.type!=(next?aj::kLinkNextType:aj::kLinkPreviousType) ||
+                !peer || a.raw!=peer || peer==f.raw.object) return "crossfade_link_not_unique_or_wrong_peer";
+            inner=true;
+        } else {
+            if (remove) return left ? "Remove_Fades_would_affect_left_in_link" : "Remove_Fades_would_affect_right_out_link";
+            // fadePeer also rejects duplicate keys, wrong types and self-links.
+            if (!fadePeer(f,next) || a.raw==peer || !f.fade[next?aj::kOut:aj::kIn].curve[0].object)
+                return left ? "left_in_link_unverified" : "right_out_link_unverified";
+        }
+    }
+    return remove && !inner ? "crossfade_partner_link_missing" : nullptr;
+}
+
+// The array itself may grow. Exactly one new link must have been inserted,
+// with every old row (including the outer link) still intact, in order.
+static bool addedLink453(const ac::Frame& a, const ac::Frame& b, bool next, uintptr_t peer) {
+    if (b.attributes!=a.attributes+1 || !peer || peer==a.raw.object) return false;
+    int j=0;
+    bool found=false;
+    for (int i=0;i<b.attributes;++i) {
+        const auto& x=b.attribute[i];
+        if (x.key==(next?ac::kLinkNext:ac::kLinkPrevious)) {
+            if (found || x.kind!=3 || x.type!=(next?aj::kLinkNextType:aj::kLinkPreviousType) || x.raw!=peer) return false;
+            found=true;
+            continue;
+        }
+        if (j>=a.attributes) return false;
+        const auto& y=a.attribute[j++];
+        if (x.object!=y.object || x.vt!=y.vt || x.key!=y.key || x.type!=y.type || x.kind!=y.kind || x.raw!=y.raw)
+            return false;
+    }
+    return found && j==a.attributes;
+}
+static double overlap453(const ac::Frame& l, const ac::Frame& r) {
+    return std::fmax(0.0, std::fmin(l.seconds.end,r.seconds.end)-std::fmax(l.seconds.start,r.seconds.start));
+}
 static const char* crossfadeCheck() {
-    static constexpr const char* kPair = "fresh_unlinked_partially_overlapping_audio_pair_on_same_track_required";
-    failedItem = -1; memset(&cross, 0, sizeof(cross)); const Target &l = job.target[0], &r = job.target[1];
+    const Target &l=job.target[0], &r=job.target[1];
     if (!fixedTarget("u.xfade.ctor")) return failure();
-    if (l.track != r.track || !aj::partialOverlap(l.before, r.before)) return kPair;
-    if (l.before.attributes || !vacantCrossfadeEnd(l.before, r.before, aj::kOut) || !(aj::secondsPerUnit(l.before) > 0)) return at(0, kPair);
-    if (r.before.attributes || !vacantCrossfadeEnd(r.before, l.before, aj::kIn) || !(aj::secondsPerUnit(r.before) > 0)) return at(1, kPair);
-    cross.overlap = l.before.seconds.end - r.before.seconds.start; return nullptr;
+    cross.overlap=overlap453(l.before,r.before);
+    auto reject=[](const char* why,int item=-1) -> const char* {
+        static char detail[320];
+        besideError=why;
+        snprintf(detail,sizeof(detail),"fresh_unlinked_partially_overlapping_audio_pair_on_same_track_required: %s%s (overlap_seconds=%.17g)",
+                 item==0?"left: ":item==1?"right: ":"",why,cross.overlap);
+        return item<0 ? detail : at(static_cast<unsigned>(item),detail);
+    };
+    if (l.track!=r.track) return reject("different_tracks");
+    if (!aj::partialOverlap(l.before,r.before)) {
+        if (!(l.before.seconds.start<r.before.seconds.start)) return reject("left_must_start_before_right");
+        if (!(r.before.seconds.start<l.before.seconds.end)) return reject("no_positive_overlap");
+        return reject("right_must_extend_past_left_end");
+    }
+    for (int i=0;i<2;++i) {
+        const auto& own=job.target[i].before;
+        const auto& peer=job.target[1-i].before;
+        const unsigned side=i?aj::kIn:aj::kOut;
+        if (const char* why=crossAttrs453(own,i==0,peer.raw.object,false)) return reject(why,i);
+        if (!vacantCrossfadeEnd(own,peer,side)) {
+            if (own.fade[side].curve[0].object) return reject(i?"right_in_active_fade":"left_out_active_fade",i);
+            if (!independentCrossfadeSlot(own,peer,side)) return reject(i?"right_in_shared_saved_slot":"left_out_shared_saved_slot",i);
+            return reject(i?"right_in_unverified_saved_slot":"left_out_unverified_saved_slot",i);
+        }
+        if (!(aj::secondsPerUnit(own)>0)) return reject("duration_unit_scale_unavailable",i);
+    }
+    return nullptr;
 }
 static bool nestedCommands(uintptr_t command) {   // fade out curve + length (left), fade in curve + length (right), exactly over the overlap
     static constexpr const char* kNested[4] = {".?AVMFadeOutCurveCommand@Steinberg@@", ".?AVMFadeOutLengthCommand@Steinberg@@", ".?AVMFadeInCurveCommand@Steinberg@@", ".?AVMFadeInLengthCommand@Steinberg@@"};
@@ -413,8 +484,8 @@ static const char* crossfadeQueue() {
 static const char* crossfadeCompare() {
     for (unsigned i = 0; i < 2; ++i) {
         const Target& t = job.target[i]; const unsigned side = i ? aj::kIn : aj::kOut; const ac::Fade& d = t.after.fade[side];
-        if (const char* why = differenceById312(t.before, t.after, (i ? ac::kFadeIn : ac::kFadeOut) | ac::kAttributes)) return at(i, why);
-        if (!aj::onlyLink(t.after, i == 0, job.target[1 - i].before.raw.object)) return at(i, "crossfade_partner_link_differs");
+        if (const char* why = differenceById312(t.before, t.after, (i ? ac::kFadeIn : ac::kFadeOut) | ac::kLinks)) return at(i, why);
+        if (!addedLink453(t.before, t.after, i == 0, job.target[1 - i].before.raw.object)) return at(i, "crossfade_partner_link_differs");
         if (!d.object || !aj::editableLinearFade(d, side) || d.curve[0].object != cross.curve[i].object || !ac::closeSeconds(d.curve[0].length, cross.length[i])) return at(i, "crossfade_curve_differs_from_the_command");
         // Slot 1 may no longer be present. An extant slot must still have its complete original payload.
         if (d.curve[1].object && (!ac::sameCurve(t.before.fade[side].curve[1], d.curve[1], true) ||
@@ -439,13 +510,21 @@ static void crossfadeSavedSlots(FILE* f) {
 static void crossfadeMembers(FILE* f, bool submitted) {
     emitFailedItem(f, submitted);
     fputs(",\"left_event_ref\":", f); emitRef(f, job.target[0].id); fputs(",\"right_event_ref\":", f); emitRef(f, job.target[1].id);
-    if (!submitted) return;
+    if (!submitted) {
+        const auto& l=job.target[0].before;
+        const auto& r=job.target[1].before;
+        if (l.complete && r.complete) fprintf(f,",\"overlap_seconds\":%.17g,\"same_track\":%s",
+            overlap453(l,r),jb(job.target[0].track==job.target[1].track));
+        return;
+    }
     fprintf(f, ",\"nested_commands\":4,\"overlap_seconds\":%.17g,\"after\":", cross.overlap);
     if (!job.afterRead || flow.effect) { fputs("null", f); crossfadeSavedSlots(f); return; }
     fputs("{\"left\":", f); emitFades(f, job.target[0].after); fputs(",\"right\":", f); emitFades(f, job.target[1].after);
     crossfadeSavedSlots(f); fputc('}', f);
 }
 static void opCrossfade(FILE* f, const char* args) {
+    // A stale token or a lock can refuse the pair before crossfadeCheck runs.
+    failedItem = -1; memset(&cross, 0, sizeof(cross));
     if (!fillJoin(ac::Kind::Crossfade, aj::parseCrossfade(args, join))) return refuse15(f, "explicit_crossfade_pair_project_identity_and_event_state_tokens_required");
     static const Operation op = {ac::Kind::Crossfade, L"Codex Audio Event crossfade", false, "audio_crossfade_request_id", "fresh_unlinked_partially_overlapping_audio_pair_on_same_track_required", "submitted_native_crossfade_effect_or_history_unverified",
                                  &crossfadeCheck, &crossfadeQueue, &crossfadeCompare, &crossfadeMembers};

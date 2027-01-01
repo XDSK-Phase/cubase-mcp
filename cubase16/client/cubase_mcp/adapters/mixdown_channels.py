@@ -289,4 +289,27 @@ def run(targets, notes, render, end, args):
             out["next"] = "Stopped before the next channel. Keep finished files. Use remaining_args only if you choose to resume."
         if out["status"] == "page_completed":
             out["next"] = "Page complete. Pass remaining_args to print the next channels when ready."
+    out["queue_summary"] = _build_queue_summary452(confirmed, targets, results, remaining, out.get("status"))
     return out
+
+
+def _build_queue_summary452(confirmed, targets, results, remaining, status_now) -> dict:
+    done_names = [r.get("channel") or r.get("channel_name") or r.get("channel_id") for r in confirmed]
+    rem_names = [ch.get("name") or ch.get("id") for ch, _ in targets[len(results):]]
+    return {
+        "completed": f"{len(confirmed)}/{len(targets)}",
+        "completed_count": len(confirmed),
+        "total_channels": len(targets),
+        "completed_channels": done_names,
+        "remaining_channels": rem_names,
+        "state": status_now,
+        "in_flight_cancel_supported": False,
+        "how_to_proceed": (
+            "All requested stems completed." if (status_now == "completed" and not remaining and len(confirmed) == len(targets)) else
+            "Stopped between files. Keep completed files; pass remaining_args only if you choose to resume."
+            if status_now == "stopped_between_files" else
+            "Page completed cleanly. Omit remaining_args to stop here without printing remaining stems, or pass remaining_args to print the next page."
+            if status_now == "page_completed" else
+            "Inspect status/error before deciding whether to continue with remaining_args."
+        ),
+    }

@@ -2,7 +2,7 @@
 
 [简体中文](QUICKSTART.zh-CN.md) · [16 client guide](README.md) · [Installation and recovery](native/INSTALL.md) · [Repository](../README.md)
 
-**Client 0.10.1 targets Cubase Pro 16.0.5.174 on Windows x64.** You need your own licensed installation of that build. This source release includes the Python client and native bridge source. You build the bridge locally. See the [notice](../NOTICE.md) and [credits](../CONTRIBUTORS.md).
+**Client 0.10.3 targets Cubase Pro 16.0.5.174 on Windows x64.** You need your own licensed installation of that build. This source release includes the Python client and native bridge source. You build the bridge locally. See the [notice](../NOTICE.md) and [credits](../CONTRIBUTORS.md).
 
 A first request can be as simple as “Find both Sampler Tracks named Atlas. Tell me which sample each uses, its start and end, and the pitch envelope settings. Leave playback and the project untouched.” The assistant can read both inventories together, then use the channel IDs to distinguish the two instruments.
 
@@ -79,7 +79,23 @@ Open the MCP resource `cubase://guide/quickstart` for positions, batching and re
 
 ## What was tested
 
-The standard full profile offers 83 tools. The [operation checklist](COVERAGE.md) records 344 of 356 baseline cases verified (334 blind + 10 maintainer checks) alongside 7 deduplicated new 0.10.1 native capabilities (native `.trackpreset` save and headless direct file load, Expression Map project import/assign/replace/unassign, and stopping remaining queued stems). Testing used Windows x64 and Cubase Pro 16.0.5.174.
+The standard profile offers 83 tools. The [operation checklist](COVERAGE.md) records 345 verified actions on a 356-action baseline, with eight additional capabilities listed separately. Tests used Cubase Pro 16.0.5.174 on Windows x64.
+
+### Select the tempo mode
+
+Ask your assistant to set a fixed tempo of 136.5 BPM. These two steps can also run in a single `cubase_batch`. To follow the tempo track again, use `tempo_edit(action="set_mode", mode="track")`. For a track with multiple tempo events, use `edit_node` at a specific position.
+
+```json
+{
+  "stop_on_error": true,
+  "steps": [
+    {"tool": "tempo_edit", "args": {"action": "set_mode", "mode": "fixed"}},
+    {"tool": "tempo_edit", "args": {"action": "set_fixed_tempo", "bpm": 136.5}}
+  ]
+}
+```
+
+### Common operations
 
 - Use `project_overview(identity_only=true)` for the project ID. Reference that step as `${ctx.project_id}` if its ID is ctx. A file path alone says nothing about pending edits. Check `project.document.modified` on the full overview. Null means unknown.
 - Operations requiring a clip selection, including shared copies and glue, can switch the Range Tool to Object Selection and leave it active, and clear non-clip marker selections without requiring a manual empty click. Reference a single glue result as `${joined.merged_part_id}` for step joined. For groups use `merged_part_ids`.

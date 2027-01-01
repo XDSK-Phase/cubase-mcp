@@ -180,6 +180,8 @@ class _Lane:
             command += f":expected_root={root}"
             if start_take:
                 command += ":start_take=1"
+            elif self.__dict__.get("tempo_mode_goal") in ("fixed","track"):
+                command += ":tempo_fixed=" + ("1" if self.tempo_mode_goal == "fixed" else "0")
         reply = self.session.native(command, writes=writes, checkpoint=checkpoint)
         if scoped and reply.get("ok") is True and reply.get("queued") is True:
             result = _timer_receipt(self.session, reply, root, encoded, start_take=start_take)
@@ -216,7 +218,7 @@ def _edit(studio, only, tool, call):
     return _with_session(studio, only, tool, run)
 
 
-def _tempo(studio, only, action, *, project_id=None, bpm=None, position=None, curve_type=None, checkpoint=None):
+def _tempo(studio, only, action, *, project_id=None, bpm=None, position=None, curve_type=None, checkpoint=None, mode=None):
     from ..adapters.tempo_ops import edit_tempo
     from ..musical_notation import parse_position
     from .music import Position, ProjectSeconds, resolve_tick
@@ -224,6 +226,13 @@ def _tempo(studio, only, action, *, project_id=None, bpm=None, position=None, cu
     def run(session, project):
         if project_id is not None and project.id != project_id:
             raise BridgeError("The active project changed before tempo setup.")
+        if action == "set_mode":
+            if any(arg is not None for arg in (position, bpm, curve_type)):
+                raise ValueError("Use set_mode for the switch and a following set_tempo or edit_node for BPM. Both can be steps of one cubase_batch.")
+            from .tempo_mode import set_mode
+            return set_mode(session, project, mode, checkpoint)
+        if mode is not None:
+            raise ValueError("Use mode with action='set_mode'.")
         tick = seconds = None
         if position is not None:
             parsed = parse_position(position, allow_seconds=True)

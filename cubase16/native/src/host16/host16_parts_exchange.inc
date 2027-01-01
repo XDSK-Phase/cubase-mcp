@@ -59,6 +59,7 @@ struct Frame {
     uint64_t tree = 0;
     Units units{};
     bool instrument = false, storedWitness = false;
+    unsigned midiCount = 0, scoreCount = 0;
     clock16::LengthDomains lengths{};
 };
 // An unpopulated tempo cache is immaterial ONLY if the project's 480 PPQ are
@@ -75,7 +76,12 @@ static const char* snapshot(const Request& q, Frame& frame, Purpose purpose, boo
         if ((why = beginPartContent()) != nullptr) return;
         if (!twbody(pp::kPpq).ok) { why = "smf_480_ppqn_pin_mismatch"; return; }
         mr::DirPart dp{};
-        if ((why = concretePart(frame.part.obj, frame.part.track, frame.part.g, dp, frame.item, false, true)) != nullptr) return;
+        mr::ScoreView301 inventory304{};
+        inventory304.siblings303 = true;
+        if ((why = concretePart(frame.part.obj, frame.part.track, frame.part.g, dp, frame.item, false, true, &inventory304)) != nullptr) return;
+        if (frame.item.count < mr::rowCount) { why = "smf_row_count_changed"; return; }
+        frame.midiCount = mr::rowCount;
+        frame.scoreCount = frame.item.count - mr::rowCount;
         frame.list = dp.list;
         if (!frame.units.read(dp.list, dp.data)) { why="smf_part_time_domains_unreadable"; return; }
         // Import never converts an existing note's duration. Its content
@@ -104,7 +110,8 @@ static bool sameFrame(const Frame& a, const Frame& b) {
            !memcmp(a.part.g, b.part.g, sizeof(a.part.g)) &&
            a.item.id == b.item.id && a.item.track == b.item.track && a.item.data == b.item.data &&
            a.lengths.stamp == b.lengths.stamp && a.lengths.ticks == b.lengths.ticks &&
-           a.lengths.periodic == b.lengths.periodic && a.item.count == b.item.count && a.item.music == b.item.music;
+           a.lengths.periodic == b.lengths.periodic && a.item.count == b.item.count &&
+           a.midiCount == b.midiCount && a.scoreCount == b.scoreCount && a.item.music == b.item.music;
 }
 static bool tempoReady(uintptr_t root,bool& requireTicks) {
     requireTicks=false;
@@ -130,11 +137,18 @@ static const char* makeSMF(const Frame& frame, sm::Product& result, bool place) 
     auto conversion = [](double, double) { return true; };   // 15 rounds to the nearest tick and counts it (p0_smf_export_operation.inc:42-50); no second conversion decides
     const bool own = place && !clock16::stored;   // at least one start or duration required conversion
     if (!(own ? result.begin(0, 0, clock16::endTick, conversion) : result.begin(frame.part.g[0], frame.part.g[2], frame.part.g[1], conversion))) return "smf_part_end_roundtrip_failed";
-    if (frame.item.count != mr::rowCount || frame.item.count > mr::kMaxPartEvents) return "smf_row_count_changed";
-    for (unsigned i = 0; i < frame.item.count; ++i) {
+    if (frame.midiCount != mr::rowCount || frame.midiCount > mr::kMaxPartEvents ||
+        frame.item.count != frame.midiCount + frame.scoreCount) return "smf_row_count_changed";
+    for (unsigned i = 0; i < frame.midiCount; ++i) {
         mr::MRow row = mr::midiRows()[i];
         if (own) { row.local = clock16::spans()[i].start; row.length = clock16::spans()[i].end - clock16::spans()[i].start; }
         result.stats.failedRow = i+1; result.stats.failedId = row.id;
+        // The existing MRow capture maps absent/empty lists to zero.
+        // Count notes once, irrespective of attribute type or multiplicity.
+        if (row.kind == mr::mt::Note) {
+            if (row.attrWhy) result.stats.noteAttributesKnown = false;
+            else if (row.attrHash) ++result.stats.noteAttributes;
+        }
         if (row.sysex && !payload(row)) return "smf_sysex_payload_changed_or_unreadable";
         if (const char* why = result.add(row, row.sysex ? mr::sysexBytes : nullptr,
                                        row.sysex ? static_cast<size_t>(row.sysexCount) : 0u, conversion)) return why;
@@ -168,18 +182,24 @@ static void reply(FILE* f, const Request& q, const Frame& frame, bool audit, con
         fputc('}', f);
     }
     fprintf(f, ",\"families\":{\"notes\":%u,\"controls\":%u,\"program\":%u,\"pressure\":%u,\"pitch_bend\":%u,\"poly_pressure\":%u,\"sysex\":%u},"
-               "\"stored_flags_not_encoded\":{\"muted\":%u,\"note_expression\":%u,\"curve_owners\":%u},"
-               "\"write_level_consumed\":%s,\"stage_cleanup_failed\":%s,\"failure_row_1_based\":",
+               "\"stored_flags_not_encoded\":{\"muted\":%u,\"note_expression\":%u,\"curve_owners\":%u,\"score_events\":%u,\"note_attributes\":",
                counts.families[1], counts.families[2], counts.families[3], counts.families[4],
                counts.families[5], counts.families[6], counts.families[7], counts.muted, counts.expressions, counts.curved,
+               frame.scoreCount);
+    // encode() only keeps bytes for a complete, round-tripped SMF.
+    if (!p.bytes.empty() && counts.noteAttributesKnown) fprintf(f, "%u", counts.noteAttributes);
+    else fputs("null", f);
+    fprintf(f, "},\"write_level_consumed\":%s,\"stage_cleanup_failed\":%s,\"failure_row_1_based\":",
                jb(publication.attempted), jb(publication.stageCleanupFailed));
     if (counts.failedRow) fprintf(f, "%u,\"failure_event_id\":\"%llx\"", counts.failedRow, static_cast<unsigned long long>(counts.failedId));
     else fputs("null", f);
     fprintf(f, ",\"after\":{\"file_verified\":%s,\"byte_count\":%zu,\"midi_event_count\":%zu,\"sha256\":", jb(verified),
                publication.moved ? p.bytes.size() : size_t(0), p.track.events.size());
     js(f, verified ? publication.digest : nullptr);
-    fprintf(f, ",\"format\":0,\"ppqn\":480,\"rounded_tick_count\":%u,\"tempo_map_exported\":false,"
-               "\"meter_map_exported\":false,\"scope\":\"explicit_Part_stored_MIDI_1_0_events\"},\"error\":", counts.rounded);
+    fprintf(f, ",\"format\":0,\"ppqn\":480,\"rounded_tick_count\":%u,\"max_tick_rounding_error\":", counts.rounded);
+    if (!p.bytes.empty()) fprintf(f, "%.17g", counts.maxTickRoundingError);
+    else fputs("null", f);
+    fputs(",\"tempo_map_exported\":false,\"meter_map_exported\":false,\"scope\":\"explicit_Part_stored_MIDI_1_0_events\"},\"error\":", f);
     js(f, why); fputs(",\"project_touched\":false}", f);
 }
 

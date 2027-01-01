@@ -399,7 +399,8 @@ def transform_midi_notes(
         extra["anchor_tick"] = int(anchor) if float(anchor).is_integer() else anchor
 
     elif params.action == "strum":
-        extra["chords"] = _plan_strum(params, grid, targets, planned_ticks, ticks_to_map)
+        strum_meta: dict = {}
+        extra["chords"] = _plan_strum(params, grid, targets, planned_ticks, ticks_to_map, summary_out=strum_meta)
 
     elif params.action == "scale_length":
         if not math.isfinite(params.factor) or params.factor <= 0:
@@ -451,6 +452,8 @@ def transform_midi_notes(
                          **({"velocity": v} if v is not None else {})}
                         for eid, p, v, *_ in planned_ticks] if applied else [],
             "batches": fast["batches"], **extra}
+        if applied and params.action == "strum" and strum_meta:
+            out_fast["strum_summary"] = strum_meta
         if params.include_controllers and stretch:
             out_fast["controllers_moved"] = len(cc_moves) if applied else (confirmed["controllers"] if confirmed else None)
         for key in ("error", "request_id", "failed_batch_outcome", "result_unknown", "rounded_to_whole_ticks",
@@ -500,6 +503,8 @@ def transform_midi_notes(
         "batches": res.get("batches") or [],
         **extra,
     }
+    if res.get("status") == "applied" and params.action == "strum" and strum_meta:
+        out["strum_summary"] = strum_meta
     if "error" in res:
         out["error"] = res["error"]
     return out
@@ -584,7 +589,7 @@ def _plan_stretch(params: NoteTransformParams, targets: list, controllers: list[
     return anchor, moves
 
 
-def _plan_strum(params: NoteTransformParams, grid: ScoreGrid, targets: list, planned: list, ticks_to_map: set) -> int:
+def _plan_strum(params: NoteTransformParams, grid: ScoreGrid, targets: list, planned: list, ticks_to_map: set, *, summary_out: dict | None = None) -> int:
     """Cubase 16 Strum (Note Starts), computed here: a chord is notes whose starts lie within a 32nd note of the
     chord's first note. strength > 0 delays higher notes (low note first), < 0 delays lower notes; |strength| x
     max_spread_ticks is the gap between adjacent notes, never above max_spread_ticks. slope > 0 accelerates (gaps
@@ -608,6 +613,9 @@ def _plan_strum(params: NoteTransformParams, grid: ScoreGrid, targets: list, pla
         else:
             chords.append([item])
     count = 0
+    chord_spreads: list[int] = []
+    adjacent_gaps: list[int] = []
+    notes_moved = 0
     conflicts: list = []
     q = 2.0 ** (-slope)
     for chord in chords:
@@ -623,6 +631,7 @@ def _plan_strum(params: NoteTransformParams, grid: ScoreGrid, targets: list, pla
         if widest > params.max_spread_ticks > 0:
             offsets = [o * params.max_spread_ticks / widest for o in offsets]
         shift = -offsets[-1] * (1.0 - pos / 100.0) / 2.0
+        chord_starts: list[int] = []
         for k, (row, p_start, dur) in enumerate(order):
             st = _whole(ref + offsets[k] + shift)
             if st < 0:
@@ -635,6 +644,7 @@ def _plan_strum(params: NoteTransformParams, grid: ScoreGrid, targets: list, pla
                     continue
             else:
                 en = st + _whole(dur)
+            chord_starts.append(st)
             cur_v = int(row["note_velocity_projection"])
             new_v = max(1, min(127, cur_v + _whole(params.velocity_slope * u[k]))) if params.velocity_slope else cur_v
             moved = st != p_start or en - st != dur
@@ -642,8 +652,12 @@ def _plan_strum(params: NoteTransformParams, grid: ScoreGrid, targets: list, pla
                 continue
             if moved:
                 ticks_to_map.update((st, en))
+                notes_moved += 1
             planned.append((row["event_id"], None, new_v if new_v != cur_v else None,
                             st if moved else None, en if moved else None, p_start))
+        if len(chord_starts) >= 2:
+            chord_spreads.append(max(chord_starts) - min(chord_starts))
+            adjacent_gaps.extend(b - a for a,b in zip(chord_starts, chord_starts[1:]))
     if conflicts:
         # R10-C3 (CODEX P2): with fixed_note_ends a start that reaches the kept end has no valid note left. Never
         # lengthen it silently: refuse before sending and name the notes and the spread that fits.
@@ -660,4 +674,16 @@ def _plan_strum(params: NoteTransformParams, grid: ScoreGrid, targets: list, pla
             f"strum with fixed_note_ends would move {len(conflicts)} note start(s) to or past their fixed end: {named}. "
             f"Nothing was sent. Use max_spread_ticks <= {fit} for these notes, a smaller strength, or "
             "fixed_note_ends=false (lengths kept, ends move).")
+    if summary_out is not None:
+        summary_out.update(
+            chords_strummed=count if notes_moved else 0,
+            notes_moved=notes_moved,
+            max_spread_ticks_unit="adjacent_note_gap",
+            adjacent_gap_limit_ticks=params.max_spread_ticks,
+            adjacent_gap_ticks_min=min(adjacent_gaps,default=0),
+            adjacent_gap_ticks_max=max(adjacent_gaps,default=0),
+            spread_ticks_unit="first_to_last_note",
+            spread_ticks_min=min(chord_spreads) if (notes_moved and chord_spreads) else 0,
+            spread_ticks_max=max(chord_spreads) if (notes_moved and chord_spreads) else 0,
+        )
     return count

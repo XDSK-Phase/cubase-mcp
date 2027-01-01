@@ -777,24 +777,32 @@ def _acknowledge(studio, only, action, *, category=None, command=None, allow_unv
 def _listing(s):
     """The receipts of the other families as before; an open plug-in result comes first, because it blocks them too."""
     from .host16_audio_recovery import inspect
-    checked = ["plugin_slot", "audio_event", "wav_import"]
-    handles = ("Checks unsettled plug-in slot, audio-event, and WAV-import receipts only. "
-               "MIDI, track, mixer, and timeline edits report status inline or via project_history(request_id=...).")
+    def describe(res):
+        checked = ["plugin_slot"]
+        if res.get("status") and res.get("status") != "unavailable":
+            checked.append("audio_event")
+            if res.get("includes_wav_import") is True:
+                checked.append("wav_import")
+        return {"checked_scopes": checked,
+                "handles_receipts": "Checked " + ", ".join(checked) + ". Other edits report status inline or via project_history(request_id=...)."}
     mine = open_receipt(s)
     if mine is None:
         res = inspect(s)
         if isinstance(res, dict):
-            res = {**res, "checked_scopes": checked, "handles_receipts": handles}
+            res = {**res, **describe(res)}
             if res.get("status") == "no_open_audio_receipt":
-                res.setdefault("note", "No open plug-in, audio-event, or WAV-import receipt is pending. "
-                                       "Read-only check; no recovery action was executed.")
+                res.update(scope="_and_".join(res["checked_scopes"]), scope_kind="checked_scopes",
+                           note="No pending receipt in checked_scopes. No recovery action was executed.")
+            elif res.get("pending_receipt"):
+                res.update(scope="wav_import" if res.get("scope") == "wav_import" else "audio_event",
+                           scope_kind="receipt_owner")
         return res
     try:
         others = inspect(s)
     except (BridgeError, ValueError) as exc:
         others = {"error": str(exc)}
     out = {"project_id": s.project.id, "read_only": True, "submitted": False, "scope": "plugin_slot",
-           "checked_scopes": checked, "handles_receipts": handles, "status": "receipt_open",
+           **describe(others), "scope_kind": "receipt_owner", "status": "receipt_open",
            "pending_receipt": mine, "do_not_replay": True}
     return out if others.get("status") == "no_open_audio_receipt" else {**out, "other_receipts": others}
 

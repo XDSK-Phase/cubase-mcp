@@ -15,6 +15,9 @@ struct Counts {
     unsigned families[8] = {};
     unsigned rounded = 0, muted = 0, expressions = 0, curved = 0;
     unsigned failedRow = 0; uintptr_t failedId = 0;
+    unsigned noteAttributes = 0;
+    bool noteAttributesKnown = true;
+    double maxTickRoundingError = 0;
 };
 struct Product {
     Counts stats{};
@@ -25,7 +28,11 @@ struct Product {
         if (!std::isfinite(native) || native <= -0.5 || native >= 0x1.0p53) return false;
         const double whole = std::round(native);
         if (whole < 0 || whole >= 0x1.0p53 || !conversion(native, whole)) return false;
-        if (std::abs(native - whole) > 1e-9) ++stats.rounded;
+        const double errorTicks = std::abs(native - whole);
+        if (errorTicks > 1e-9) {
+            ++stats.rounded;
+            stats.maxTickRoundingError = (std::max)(stats.maxTickRoundingError, errorTicks);
+        }
         result = static_cast<smf::Tick>(whole); return true;
     }
     template<class RoundTrip> bool begin(double start, double offset, double length, RoundTrip& conversion) {

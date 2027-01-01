@@ -1224,9 +1224,9 @@ def mixer_edit(s, edits, priority_answer, checkpoint=None, *, mixer=None) -> dic
         _report_gap204(mixer, answer)
         return answer
     core, late = [p for p in plan if p[3] in REPORTED], [p for p in plan if p[3] not in REPORTED]
+    rows = {c["id"]: c for c in mixer.channels}
     first = []
     if not _write_gesture(s):
-        rows = {c["id"]: c for c in mixer.channels}
         # Write switched off by this very call goes first, then the bridge takes the other controls.
         first = [p for p in late if p[3] == "writeEnable" and not p[4] and rows.get(p[1], {}).get("automation_write") is True]
         # Write switched on by this very call goes last: 15 sends it before the later controls, and this bridge would then refuse those.
@@ -1242,6 +1242,49 @@ def mixer_edit(s, edits, priority_answer, checkpoint=None, *, mixer=None) -> dic
         if blocked is not None:
             _report_gap204(mixer, blocked)
             return blocked
+    # Preflight extended/late controls BEFORE mutating any earlier core control (e.g. pan/volume),
+    # so an unavailable parameter on one channel never leaves a multi-edit batch half-applied.
+    # For recordEnable/monitor on channels whose setter is forwarded/absent (e.g. VstInstrumentChannel),
+    # verify frame stability + exact cell + track-to-channel join before accepting no_change.
+    from .host16_mixer_cells import _block_reason, channel_cell
+    raw_by_track = {
+        r["track_id"]: r
+        for r in ((getattr(mixer, "frame", None) or {}).get("channels") or ())
+        if isinstance(r, dict) and isinstance(r.get("track_id"), str)
+    }
+    frame_stable = _block_reason(getattr(mixer, "frame", None)) is None
+    verified_noop_late: dict[tuple[str, str], bool] = {}
+    for _, ch_p, attr_p, field_p, value_p, _, source_p in first + late:
+        try:
+            mixer.get(ch_p, field_p, source=source_p)
+        except BridgeError as exc:
+            if "mixer_field_parameter_unavailable" in str(exc) and field_p in ("recordEnable", "monitor"):
+                raw_row = raw_by_track.get(mixer.native(ch_p)) if frame_stable else None
+                cell = channel_cell(raw_row, attr_p) if raw_row is not None else None
+                verified_val = bool(cell.raw) if (cell is not None and cell.why is None and cell.raw in (0, 1)) else None
+                if verified_val is not None and verified_val == bool(value_p):
+                    if source_p:
+                        if source_p[1]:
+                            from .batch_scope import fresh_reads
+                            with fresh_reads():
+                                actual = R._join(mixer.s.real, mixer.project, source_p[0])
+                            if actual is None or actual["channel_track_id"] != mixer.native(ch_p):
+                                raise _name_gaps(mixer, BridgeError(
+                                    "The original track no longer maps to the requested mixer channel. Nothing was written.",
+                                    outcome="not_submitted",
+                                )) from None
+                        else:
+                            mixer._legacy_join(ch_p, source_p)
+                    verified_noop_late[(ch_p, field_p)] = verified_val
+                    continue
+                role = rows.get(ch_p, {}).get("role") or "this channel"
+                raise _name_gaps(mixer, BridgeError(
+                    f"{attr_p} cannot be changed on {ch_p} ({role}): native setter unavailable "
+                    f"(current observed state: {verified_val!r}). Nothing was written.",
+                    outcome="not_submitted",
+                    request_id=exc.request_id,
+                )) from None
+            raise _name_gaps(mixer, exc) from None
     changed, unchanged, extended = [], [], []
     out = {"status": "no_change", "changed": changed, "unchanged": unchanged}
     _report_gap204(mixer, out)
@@ -1293,6 +1336,14 @@ def mixer_edit(s, edits, priority_answer, checkpoint=None, *, mixer=None) -> dic
                 # A host cannot preview its links. Return all observed changes.
                 res = mixer.solo(ch, value, "allow_native_linked_solo_and_mute_changes",
                                  checkpoint=checkpoint, **scope)
+            elif (ch, field) in verified_noop_late:
+                cur = verified_noop_late[(ch, field)]
+                raw_v = 1.0 if cur else 0.0
+                res = {
+                    "status": "no_change", "before": cur, "after": cur,
+                    "before_raw": raw_v, "after_raw": raw_v, "requested_raw": raw_v,
+                    "raw_unit": "switch", "source": "mixer_frame_verified_noop",
+                }
             else:
                 res = mixer.set(ch, field, value, checkpoint=checkpoint, **scope)
         except (BridgeError, ValueError) as exc:
@@ -2042,7 +2093,9 @@ def read_slots(s, channel: str | None, *, mixer=None, post_move=False) -> dict:
     names = {c["id"]: c.get("name") for c in mixer.channels}
     rows, complete, notes = [], bool(mixer.state.get("complete")) or channel is not None, []
     from . import host16_insert_identity as inv
-    inventory = post_move or getattr(getattr(s, "turn", None), "tool", None) == "plugins_read_slots"
+    inventory = post_move or getattr(getattr(s, "turn", None), "tool", None) in (
+        "plugins_read_slots", "sidechain_read", "sidechain_connect"
+    )
     for ch in wanted:
         slots, ok = [], True
         native = mixer.native(ch)

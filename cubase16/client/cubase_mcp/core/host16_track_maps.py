@@ -748,4 +748,32 @@ def import_project(studio, s, *, file_path, project_id=None, checkpoint=None):
     )
     if added_note:
         out["added_maps_note"] = added_note
+    # Best-effort read-only summary ONLY when the newly imported entry is uniquely identified
+    # (never guess maps[-1] when pre-import diff was unavailable or multiple maps were added),
+    # and never pass checkpoint after s.turn.mutated=True so cancellation cannot discard the applied receipt.
+    if isinstance(added, list) and len(added) == 1 and isinstance(added[0], dict):
+        new_ord = added[0].get("pool_ordinal")
+        if type(new_ord) is int and new_ord >= 1:
+            try:
+                live_map = read_project(s, project_id=project_id, pool_ordinal=new_ord, checkpoint=None)
+                arts = live_map.get("articulations")
+                if isinstance(arts, list):
+                    out["imported_pool_ordinal"] = new_ord
+                    out["imported_articulations"] = arts
+                    out["imported_articulation_count"] = len(arts)
+                    if not arts:
+                        out["imported_articulations_note"] = (
+                            "Imported Expression Map has 0 live articulations in the project pool."
+                        )
+            except Exception:
+                pass
+    try:
+        from .expression_map import Map as _ExprMapFile
+        parsed_file = _ExprMapFile(resolved.read_bytes())
+        out["file_sound_slots"] = [
+            {"index": slot.info.get("index"), "name": slot.info.get("name"), "slot_id": slot.info.get("slot_id")}
+            for slot in parsed_file.slots
+        ]
+    except Exception:
+        pass
     return out

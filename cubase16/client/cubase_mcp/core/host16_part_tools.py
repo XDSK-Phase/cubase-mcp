@@ -714,8 +714,24 @@ def note_expression_read(studio, only, *, part=None, channel=None, include_catal
                 result["parameter_id_example"] = dict(
                     parameter_id=0, tested_on="Cubase 16.0.5.174", scope="native_storage_only",
                     usage=("Choose a note_id." if result["note_count"] else "Create or select a MIDI note first.")
-                          + " Use note_expression_edit(action='initialize') with part, note_id, "
-                            "parameter_id=0 and points=[{position, normalized}]. Plugin meaning is unverified.")
+                          + " Use note_expression_edit(action='upsert', curves=[{parameter_id:0, points:[{position, normalized}]}, ...]) "
+                            "to initialize one or multiple parameter curves in one call. Plugin meaning is unverified.")
+            if result.get("complete"):
+                by_param: dict[int, int] = {}
+                for pt in result.get("points") or ():
+                    if isinstance(pt, dict) and pt.get("node_kind", "value") != "container":
+                        pid = pt.get("parameter_id")
+                        if type(pid) is int:
+                            by_param[pid] = by_param.get(pid, 0) + 1
+                result["curve_summary"] = {
+                    "parameter_ids": sorted(by_param),
+                    "point_count_by_parameter": {str(k): by_param[k] for k in sorted(by_param)},
+                    "expression_note_count": result.get("expression_note_count", 0),
+                    "time_unit_note": (
+                        "stored_native_position is note-relative native units (0 = note start); "
+                        "pass musical positions or 'tick:<project_tick>' to note_expression_edit."
+                    ),
+                }
             out.update(project_id=project.id, part_expression=result)
             if not result["complete"]:
                 out["status"] = "incomplete"

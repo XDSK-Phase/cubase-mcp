@@ -435,7 +435,9 @@ def analyze_wav_timbre(source: Path | bytes | memoryview, *, max_seconds: float 
     active_blocks = [i for i, r in enumerate(block_rms) if r >= active_thresh]
     if active_blocks:
         first_b, last_b = active_blocks[0], active_blocks[-1]
-        active_dur = ((last_b - first_b + 1) * blk) / eff_rate
+        # The tail of the last RMS window often spans only part of a block.
+        last_frame = min(avail_frames, (last_b + 1) * blk * stride)
+        active_dur = max(0, last_frame - first_b * blk * stride) / rate
         active_rms_vals = [block_rms[i] for i in range(first_b, last_b + 1)]
         rms_active = math.sqrt(sum(r * r for r in active_rms_vals) / len(active_rms_vals))
         peak_blk_rms = max(active_rms_vals)

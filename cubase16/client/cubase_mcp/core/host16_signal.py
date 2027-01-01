@@ -151,7 +151,8 @@ def _connect(s, studio, plugin_id, source_channel=None, send_number=None, *, ena
     slot = M._slot(send_number) if send_number is not None else None
     if type(input_number) is not int or input_number < 1:
         raise ValueError("Choose a receiver input number from sidechain_read. They count from 1.")
-    mixer = M.Mixer(s) if source_channel else None
+    mixer = M.Mixer(s) if (source_channel or (isinstance(plugin_id, str) and "/" in plugin_id)) else None
+    plugin_id, resolved_meta = P4.resolve_sidechain_plugin_id(s, plugin_id, mixer=mixer)
     ch, source = mixer.resolve_edit(source_channel) if source_channel else (None, None)
     send_owner = source
     if source:
@@ -164,6 +165,8 @@ def _connect(s, studio, plugin_id, source_channel=None, send_number=None, *, ena
     rid = f"{ch}/send/{send_number}" if send_number is not None else None
     out = {"status": "incomplete", "plugin_id": plugin_id, "input_number": input_number, "route_id": rid,
            "verified_steps": [], "applied_steps": [], "request_ids": {}}
+    if resolved_meta:
+        out["plugin_id_resolved"] = resolved_meta
     stage, sent = "inspect", False      # sent: the current stage may have submitted a setter
     write_seen, gesture = set(), {}                    # what the bridge saw of Cubase Write at the send's level and switch
 
@@ -181,6 +184,15 @@ def _connect(s, studio, plugin_id, source_channel=None, send_number=None, *, ena
             M._report_write_on(mixer, result, {ch}, write_seen)
             if "undo" in result:
                 result["undo_note"] = result.pop("undo")
+        if result.get("status") in ("connected","unchanged","disconnected") and result.get("receiver"):
+            seen = result["receiver"]
+            wire = result.get("send") or {}
+            result["summary"] = {"source": source_channel, "channel_id": ch,
+                                 "send_number": result.get("send_number"), "destination": result.get("destination"),
+                                 "plugin_id": seen.get("plugin_id") or plugin_id, "input_number": input_number,
+                                 "send_enabled": wire.get("enabled"), "level_db": wire.get("level_db"),
+                                 "receiver_enabled": seen.get("enabled"),
+                                 "processing_enabled": seen.get("processing_enabled")}
         return result
 
     def now():

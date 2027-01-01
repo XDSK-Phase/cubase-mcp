@@ -407,6 +407,6 @@ class TempoMap:
             "is_constant": len(self.nodes) == 1,
             "tempo_changes": changes,
         }
-        if self.fast_path_mode is True:
-            result["mode"] = "fixed"
+        if self.fast_path_mode is not None:
+            result["mode"] = "fixed" if self.fast_path_mode else "track"
         return result

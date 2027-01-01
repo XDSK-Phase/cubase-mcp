@@ -137,10 +137,171 @@ def _result(project, ref, base, changed, reply):
     return out
 
 
+def _normalize_curves452(curves, kwargs, action):
+    if action not in ("initialize", "upsert", "add_points", "add_parameter"):
+        raise ValueError(f"curves is not supported with action={action!r}.")
+    if kwargs.get("points") or kwargs.get("delete_point_ids") or kwargs.get("edits") or kwargs.get("parameter_id") is not None:
+        raise ValueError("Pass curves alone (without top-level parameter_id, points, delete_point_ids, or edits).")
+    if not isinstance(curves, list) or not curves:
+        raise ValueError("curves must be a non-empty list of {parameter_id, points} entries.")
+    from ..facade import AgentNoteExpressionCurveInput, AgentNoteExpressionPointInput
+    from ..musical_notation import parse_musical_position
+    normalized = []
+    seen = set()
+    for item in curves:
+        c = AgentNoteExpressionCurveInput.model_validate(item) if isinstance(item, dict) else item
+        pid = c.parameter_id
+        if type(pid) is not int or not 0 <= pid <= 0xffffffff:
+            raise ValueError(f"Invalid native parameter_id in curves: {pid!r}.")
+        if pid in seen:
+            raise ValueError(f"Duplicate parameter_id={pid} in curves.")
+        seen.add(pid)
+        pts = []
+        for p in c.points:
+            if p.parameter_id is not None and p.parameter_id != pid:
+                raise ValueError(f"Point parameter_id={p.parameter_id} conflicts with curve parameter_id={pid}.")
+            # Pre-validate all musical positions before any curve writes to Cubase.
+            parse_musical_position(p.position)
+            pts.append(AgentNoteExpressionPointInput(parameter_id=pid, position=p.position, normalized=p.normalized))
+        normalized.append((pid, pts))
+    return normalized
+
+
 def route(name, studio, only, args, kwargs):
     action = args[0] if args else kwargs.get("action")
-    if action not in ("initialize","add_parameter","add_points","delete_points","edit_points"):
+    if action not in ("initialize", "add_parameter", "add_points", "delete_points", "edit_points", "upsert"):
         raise ValueError(f"Unsupported Note Expression action: {action!r}.")
+    curves_raw = kwargs.get("curves")
+    parsed_curves = None
+    if curves_raw is not None:
+        parsed_curves = _normalize_curves452(curves_raw, kwargs, action)
+        note_id = kwargs.get("note_id")
+        if not isinstance(note_id, str) or not NE._HANDLE.fullmatch(note_id):
+            raise ValueError("Supply a note_id from the target Part.")
+        # Check capability before reading host state
+        if COLLECTION not in only.enabled and INITIALIZE not in only.enabled:
+            raise BridgeError(f"This Cubase 16 bridge does not offer {action} for Note Expression. "
+                              "Use Cubase's Note Expression Editor. Nothing was submitted.", outcome="not_submitted")
+        with studio.mailbox.session() as session, batch_scope.fresh_reads():
+            project, ref = _target(session, only, kwargs.get("part"))
+            frame = R.read_parts(session, [ref], only, ":details=1:expression_points=1")
+            entry, rows, origin = R._part_entry(frame, ref, only)
+            if not _bound(project, frame) or not _bound(project, entry):
+                raise BridgeError("The active project changed at the Part read. No Note Expression values submitted.",
+                                  outcome="not_submitted")
+            census = expression_summary(project, ref, entry, rows, origin)
+            if not census["complete"]:
+                raise BridgeError(census.get("incomplete_reason") or "Incomplete Note Expression point list.",
+                                  outcome="not_submitted")
+            row = next((n for n in census["notes"] if n["note_id"] == note_id), None)
+            if row is None:
+                raise BridgeError("This note_id does not belong to the target Part.", outcome="not_submitted")
+            note_is_empty = row.get("point_count") == 0
+        pinned_part_id = census["part_id"]
+        if note_is_empty:
+            flat_points = [pt for _, pts in parsed_curves for pt in pts]
+            sub_kw = {**kwargs, "part": pinned_part_id, "curves": None, "parameter_id": None, "points": flat_points}
+            res = route(name, studio, only, ("initialize",), sub_kw)
+            if isinstance(res, dict) and action != "initialize":
+                res.setdefault("requested_action", action)
+            return res
+        if action == "initialize":
+            raise BridgeError("Note Expression points already exist. Use action='upsert', 'add_parameter', or 'add_points'.",
+                              outcome="not_submitted")
+        curve_results = []
+        applied_pids = []
+        all_added = []
+        total_undo = 0
+        any_recording_take = False
+        last_part_id = pinned_part_id
+        last_project_id = project.id
+        for idx, (pid, pts) in enumerate(parsed_curves):
+            sub_kw = {**kwargs, "part": pinned_part_id, "curves": None, "parameter_id": pid, "points": pts}
+            try:
+                res = route(name, studio, only, ("add_points",), sub_kw)
+            except (BridgeError, ValueError) as exc:
+                if idx == 0 and (isinstance(exc, ValueError) or exc.outcome == "not_submitted"):
+                    raise
+                rem = [p for p, _ in parsed_curves[idx + 1:]]
+                is_unk = isinstance(exc, BridgeError) and exc.outcome == "unknown"
+                fail_out = {
+                    "status": "incomplete",
+                    "outcome": "unknown" if is_unk else "partial",
+                    "action": action,
+                    "project_id": last_project_id,
+                    "part_id": last_part_id,
+                    "note_id": note_id,
+                    "applied_parameter_ids": applied_pids,
+                    "stopped_at_parameter_id": pid,
+                    "remaining_parameter_ids": rem,
+                    "added_count": len(all_added),
+                    "added": all_added,
+                    "curve_results": curve_results,
+                    "error": str(exc),
+                    "do_not_replay": True,
+                    "automatic_retry_allowed": False,
+                }
+                if is_unk:
+                    fail_out["result_unknown"] = True
+                if isinstance(exc, BridgeError) and exc.request_id is not None:
+                    fail_out["request_id"] = str(exc.request_id)
+                return fail_out
+            curve_results.append(res)
+            if isinstance(res, dict) and res.get("status") == "applied" and not res.get("result_unknown"):
+                applied_pids.append(pid)
+                all_added.extend(res.get("added") or [])
+                if res.get("recording_take"):
+                    any_recording_take = True
+                else:
+                    total_undo += int(res.get("undo_steps") or 0)
+                last_part_id = res.get("part_id") or last_part_id
+                last_project_id = res.get("project_id") or last_project_id
+                continue
+            rem = [p for p, _ in parsed_curves[idx + 1:]]
+            is_unk = isinstance(res, dict) and bool(res.get("result_unknown"))
+            fail_out = {
+                "status": "incomplete" if applied_pids else (res.get("status") if isinstance(res, dict) else "incomplete"),
+                "action": action,
+                "project_id": last_project_id,
+                "part_id": last_part_id,
+                "note_id": note_id,
+                "applied_parameter_ids": applied_pids,
+                "stopped_at_parameter_id": pid,
+                "remaining_parameter_ids": rem,
+                "added_count": len(all_added),
+                "added": all_added,
+                "curve_results": curve_results,
+                "error": (res.get("error") if isinstance(res, dict) else None) or f"Failed applying parameter_id={pid}.",
+                "do_not_replay": bool(applied_pids or (isinstance(res, dict) and res.get("do_not_replay"))),
+                "automatic_retry_allowed": False,
+            }
+            if is_unk:
+                fail_out.update(result_unknown=True, outcome="unknown")
+            elif applied_pids:
+                fail_out["outcome"] = "partial"
+            if isinstance(res, dict) and res.get("request_id") is not None:
+                fail_out["request_id"] = str(res["request_id"])
+            return fail_out
+        done_out = {
+            "status": "applied",
+            "action": action,
+            "project_id": last_project_id,
+            "part_id": last_part_id,
+            "note_id": note_id,
+            "parameter_ids": applied_pids,
+            "added_count": len(all_added),
+            "added": all_added,
+            "curve_results": curve_results,
+            "submitted": True,
+            "effect_verified": True,
+        }
+        if any_recording_take:
+            done_out.update(recording_take=True, receipt_kept=False, note=TAKE_NOTE)
+        else:
+            done_out["undo_steps"] = total_undo
+        return done_out
+    if action == "upsert":
+        action = "add_points"
     if action == "edit_points":
         op,specs = _specs(kwargs.get("edits"))
     else:

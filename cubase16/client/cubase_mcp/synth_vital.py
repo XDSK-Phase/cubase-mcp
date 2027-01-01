@@ -148,6 +148,52 @@ def setvalue(s, k, v):
     s[k] = float(v)
 
 
+def _vital_prefix(target) -> str:
+    if not isinstance(target, str) or not target.strip():
+        return ""
+    norm = re.sub(r"[^a-z0-9]+", "_", target.strip().lower()).strip("_")
+    norm = re.sub(r"([a-z])(\d)", r"\1_\2", norm)
+    aliases = {
+        "envelope_1": "env_1", "envelope_2": "env_2", "envelope_3": "env_3",
+        "envelope_4": "env_4", "envelope_5": "env_5", "envelope_6": "env_6",
+        "oscillator_1": "osc_1", "oscillator_2": "osc_2", "oscillator_3": "osc_3",
+        "osc_a": "osc_1", "osc_b": "osc_2", "osc_c": "osc_3",
+        "filter_fx": "filter_fx", "fx_filter": "filter_fx",
+        "eq": "eq", "equalizer": "eq",
+    }
+    norm = aliases.get(norm, norm)
+    return norm + "_" if norm else ""
+
+
+def _is_vital_scalar(s: dict, key: str) -> bool:
+    val = s.get(key)
+    return key in s and isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _resolve_vital_key(s: dict, raw_key: str, prefix: str = "") -> str:
+    norm = re.sub(r"[^a-z0-9]+", "_", str(raw_key).strip().lower()).strip("_")
+    if prefix:
+        cand = prefix + norm
+        if _is_vital_scalar(s, cand):
+            return cand
+        # Handle shorthand like target="ENV 1", param="env_release" -> "env_1_release"
+        base = prefix.split("_", 1)[0] + "_"
+        if norm.startswith(base) and _is_vital_scalar(s, prefix + norm[len(base):]):
+            return prefix + norm[len(base):]
+        # Accept already-prefixed exact/normalized key (e.g. target="ENV 1", param="env_1_attack")
+        if raw_key.startswith(prefix) and _is_vital_scalar(s, raw_key):
+            return raw_key
+        if norm.startswith(prefix) and _is_vital_scalar(s, norm):
+            return norm
+        # Fail closed with prefixed key so mismatched targets never silently hit top-level scalars
+        return cand if not raw_key.startswith(prefix) else raw_key
+    if _is_vital_scalar(s, raw_key):
+        return raw_key
+    if _is_vital_scalar(s, norm):
+        return norm
+    return raw_key
+
+
 def edit(o, edits, *, protected=()):
     s = o["settings"]
     notes = []
@@ -165,14 +211,19 @@ def edit(o, edits, *, protected=()):
                 p = motion.lfo(s, e)
             elif op == "osc":
                 tag = f"osc_{motion.source(e)}_"
-                p = motion.voice(e, tag, {tag + k: v for k, v in p.items()})
+                p = motion.voice(e, tag, {_resolve_vital_key(s, k, tag): v for k, v in p.items()})
             elif op == "sample":
                 if "path" in e:
                     notes.append(motion.sample(s, e))
-                p = motion.voice(e, "sample_", {"sample_" + k: v for k, v in p.items()})
+                p = motion.voice(e, "sample_", {_resolve_vital_key(s, k, "sample_"): v for k, v in p.items()})
             elif op == "env":
-                tag = f"env_{e.get('number', 1)}_"
-                props = dict(p)
+                num = e.get("number")
+                if num is None and isinstance(e.get("target"), str):
+                    m = re.search(r"(\d+)", e["target"])
+                    if m:
+                        num = int(m.group(1))
+                tag = f"env_{1 if num is None else num}_"
+                props = {str(k).strip().lower(): v for k, v in p.items()}
                 props.update(
                     {
                         key: e[key]
@@ -192,7 +243,7 @@ def edit(o, edits, *, protected=()):
                 )
                 if not props:
                     raise ValueError("Provide at least one envelope parameter")
-                p = {tag + k: v for k, v in props.items()}
+                p = {_resolve_vital_key(s, k, tag): v for k, v in props.items()}
             elif op == "mod":
                 notes.extend(actions.routes(s, e, j, setvalue, protected))
                 continue
@@ -216,7 +267,10 @@ def edit(o, edits, *, protected=()):
                     o[k] = e["name"]
                 if "value" in e:
                     p[f"macro_control_{e['number']}"] = e["value"]
-            elif op != "set":
+            elif op == "set":
+                prefix = _vital_prefix(e.get("target"))
+                p = {_resolve_vital_key(s, k, prefix): v for k, v in p.items()}
+            else:
                 raise ValueError("Use wave, osc, sample, env, lfo, mod, macro, fx, fx_order or set")
             for k, v in p.items():
                 setvalue(s, k, v)

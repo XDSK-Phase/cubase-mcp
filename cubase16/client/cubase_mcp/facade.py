@@ -2147,6 +2147,15 @@ class AgentNoteExpressionPointInput(BaseModel):
     normalized: float = Field(ge=0.0, le=1.0, description="Normalized expression value 0.0..1.0.")
 
 
+class AgentNoteExpressionCurveInput(BaseModel):
+    """One parameter curve for multi-curve Note Expression writes in a single call."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    parameter_id: int = Field(ge=0, description="Native Note Expression parameter_id (e.g. 0, 1, 2).")
+    points: list[AgentNoteExpressionPointInput] = Field(min_length=1, description="Points along this parameter curve.")
+
+
 class AgentNoteExpressionEditInput(BaseModel):
     """One edit to an existing Note Expression point."""
 
@@ -3551,15 +3560,14 @@ class CubaseStudio:
             except ReadChainOnly as only:  # R16-C5: Cubase 16 read chain (tree, time base, selection, mixer census)
                 answer = _h16.project_overview(session, only, identity_only=identity_only, brief=brief, include_mixer=include_mixer,
                                                include_inserts=include_inserts, include_history=include_history)
-                active = answer.get("project") or {}
-                if active.get("id"):
-                    answer.setdefault("project_id", active["id"])
+                active = answer.get("project")
+                answer.setdefault("project_id", active.get("id") if isinstance(active, dict) else None)
                 return answer
             except BridgeError as exc:
                 if "No project is open (Cubase is at the Hub)" not in str(exc):
                     raise
                 # Blind r34: "is a project open?" is a fair question; answer it instead of failing.
-                return {"project": None, "project_open": False, "at_hub": True,
+                return {"project": None, "project_id": None, "project_open": False, "at_hub": True,
                         "next": "Create a project with project_create(name=..., directory=...) or open one with "
                                 "project_switch(open_path=<.cpr>)."}
             if identity_only:
@@ -3965,6 +3973,15 @@ class CubaseStudio:
             from .core.history_entries import observe_request_position
             status = self.mailbox.request_status(request_id)
             observe_request_position(self.mailbox, status)
+            if status.get("status") == "unknown":
+                from .core.host16_reads import ReadChainOnly
+                try:
+                    with self.mailbox.session() as session:
+                        active_project(session)
+                except ReadChainOnly:
+                    raise
+                except (BridgeError, ModalDialogUp, OSError, ValueError):
+                    pass
             return {"request_status": status}
         with self.mailbox.session() as session:
             project = active_project(session)
@@ -4288,6 +4305,7 @@ class CubaseStudio:
         self,
         action: TempoAction,
         *,
+        mode: Literal["track", "fixed"] | None = None,
         project_id: str | None = None,
         bpm: float | None = None,
         position: ProjectPositionSpec | None = None,
@@ -4299,6 +4317,8 @@ class CubaseStudio:
             project = active_project(session)
             if project_id is not None and project.id != project_id:
                 raise BridgeError("The active project changed before tempo setup.")
+            if action == "set_mode" or mode is not None:
+                raise BridgeError("Use the Cubase 16 connection for tempo mode selection.", outcome="not_submitted")
             proj_tick: float | None = None
             sec: float | None = None
             if position is not None:
@@ -5415,11 +5435,14 @@ class CubaseStudio:
         self,
         tracks: list[str],
         *,
+        folder_name: str | None = None,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
         """Move one or more root MIDI/Instrument/Audio/Folder tracks into a new Folder track (auto-selects targets)."""
         if not tracks:
             raise ValueError("Provide at least one root track ID/name to group into a Folder.")
+        if folder_name is not None and not str(folder_name).strip():
+            folder_name = None
         with self.mailbox.session() as session:
             project = active_project(session)
             rows = checked(session, track_rows_wire(project, "tracks"))
@@ -5433,7 +5456,25 @@ class CubaseStudio:
                 sel = select_project_tracks(session, project, cur_refs, tgt_refs, hwnd=hwnd, checkpoint=checkpoint)
                 if sel["status"] == "incomplete":
                     raise BridgeError(sel.get("error") or "Failed to select target tracks before folder grouping.")
-            return dict(group_selected_tracks_to_folder(session, project, tgt_refs, hwnd=hwnd, checkpoint=checkpoint))
+            out = dict(group_selected_tracks_to_folder(session, project, tgt_refs, hwnd=hwnd, checkpoint=checkpoint))
+        if folder_name is not None and out.get("status") == "applied" and out.get("folder_track_id"):
+            try:
+                ren = self.track_rename(out["folder_track_id"], folder_name, checkpoint=checkpoint)
+            except (BridgeError, ValueError) as exc:
+                is_unk = isinstance(exc, BridgeError) and exc.outcome == "unknown"
+                out.update(folder_renamed=False, rename_error=str(exc),
+                           do_not_replay=True, automatic_retry_allowed=False,
+                           **({"rename_result_unknown": True, "stage_outcome": "unknown"} if is_unk else {}))
+            else:
+                if isinstance(ren, dict) and ren.get("status") in ("applied", "no_change") and not ren.get("result_unknown"):
+                    out.update(folder_name=folder_name, folder_renamed=True,
+                               **({"rename_request_id": ren["request_id"]} if ren.get("request_id") else {}))
+                else:
+                    is_unk = isinstance(ren, dict) and bool(ren.get("result_unknown"))
+                    out.update(folder_renamed=False, rename_error=(ren.get("error") if isinstance(ren, dict) else "Rename failed"),
+                               do_not_replay=True, automatic_retry_allowed=False,
+                               **({"rename_result_unknown": True, "stage_outcome": "unknown"} if is_unk else {}))
+        return out
 
     @_routed16("track_organize")
     def track_organize(
@@ -7971,12 +8012,13 @@ class CubaseStudio:
 
     def note_expression_edit(
         self,
-        action: Literal["initialize", "add_parameter", "add_points", "delete_points", "edit_points"],
+        action: Literal["initialize", "add_parameter", "add_points", "delete_points", "edit_points", "upsert"],
         *,
         part: str | None = None,
         note_id: str | None = None,
         parameter_id: int | None = None,
         points: list[AgentNoteExpressionPointInput] | None = None,
+        curves: list[AgentNoteExpressionCurveInput] | None = None,
         delete_point_ids: list[str] | None = None,
         edits: list[AgentNoteExpressionEditInput] | None = None,
         checkpoint: Callable[[], None] | None = None,
@@ -7984,6 +8026,34 @@ class CubaseStudio:
         """Initialize, add/delete, or edit Note Expression points using musical positions (background-safe, auto-retained)."""
         with self.mailbox.session() as session:
             project = active_project(session)
+            if curves is not None:
+                if points or delete_point_ids or edits or parameter_id is not None:
+                    raise ValueError("Pass curves alone (without top-level parameter_id, points, delete_point_ids, or edits).")
+                if action not in ("initialize", "upsert", "add_points", "add_parameter"):
+                    raise ValueError(f"curves is not supported with action={action!r}.")
+                if not curves:
+                    raise ValueError("curves must contain at least one {parameter_id, points} entry.")
+                seen_pids: set[int] = set()
+                flat_pts: list[AgentNoteExpressionPointInput] = []
+                for curve in curves:
+                    c = AgentNoteExpressionCurveInput.model_validate(curve) if isinstance(curve, dict) else curve
+                    if c.parameter_id in seen_pids:
+                        raise ValueError(f"Duplicate parameter_id={c.parameter_id} in curves.")
+                    seen_pids.add(c.parameter_id)
+                    for pt in c.points:
+                        if pt.parameter_id is not None and pt.parameter_id != c.parameter_id:
+                            raise ValueError(
+                                f"Point parameter_id={pt.parameter_id} conflicts with curve parameter_id={c.parameter_id}."
+                            )
+                        flat_pts.append(AgentNoteExpressionPointInput(
+                            parameter_id=c.parameter_id, position=pt.position, normalized=pt.normalized,
+                        ))
+                if action == "initialize":
+                    points = flat_pts
+                else:
+                    raise ValueError("Multi-curve upsert on already-initialized notes requires Cubase 16; on Cubase 15 use action='initialize' on an empty note or call add_parameter/add_points per parameter.")
+            if action == "upsert":
+                action = "add_points"
             rows, native_grid = project_reads(session, project, track_rows_wire(project, "midi"), "inspect_time_grid")
             grid = ScoreGrid.from_native(native_grid)
             target_part = self._resolve_part(session, project, midi_parts(rows, project), part)
@@ -9422,6 +9492,7 @@ class CubaseStudio:
         channel: str,
         send_number: int,
         *,
+        destination: str | None = None,
         enabled: bool | None = None,
         level_db: float | str | None = None,
         pre_fader: bool | str | None = None,
@@ -9430,15 +9501,68 @@ class CubaseStudio:
     ) -> dict:
         from .core.mixer_text import pan_input, send_position
         pan, pre_fader = pan_input(pan), send_position(pre_fader)
-        if enabled is None and level_db is None and pre_fader is None and pan is None:
-            raise ValueError("Specify at least one of enabled, level_db, pre_fader, or pan.")
+        if destination is None and enabled is None and level_db is None and pre_fader is None and pan is None:
+            raise ValueError("Specify at least one of destination, enabled, level_db, pre_fader, or pan.")
         clamp = None
-        if level_db is not None:  # constraint audit 2 (item 6): clamp to the send fader range and report
+        if level_db is not None:  # constraint audit 2 (item 6): validate/clamp BEFORE mutating routing
             level_db, clamp = clamp_level(level_db, "send_level_db")
-        out = self._mixer_send_edit(channel, send_number, enabled=enabled, level_db=level_db, pre_fader=pre_fader,
-                                    pan=pan, checkpoint=checkpoint)
+        routing_res = None
+        channel_for_send = channel
+        if destination is not None:
+            routing_res = self.routing_set(channel, "send", destination, send_number=send_number, checkpoint=checkpoint)
+            if (not isinstance(routing_res, dict) or routing_res.get("status") not in ("applied", "no_change")
+                    or routing_res.get("result_unknown") or routing_res.get("error")):
+                return routing_res if isinstance(routing_res, dict) else {"status": "incomplete", "routing": routing_res}
+            channel_for_send = routing_res.get("channel_id") or channel
+            if enabled is None and level_db is None and pre_fader is None and pan is None:
+                return {"status": routing_res["status"], "send_number": send_number, "routing": routing_res,
+                        **({"project_id": routing_res["project_id"]} if routing_res.get("project_id") else {}),
+                        **({"channel_id": routing_res["channel_id"]} if routing_res.get("channel_id") else {}),
+                        **({"request_id": routing_res["request_id"]} if routing_res.get("request_id") else {})}
+        try:
+            out = self._mixer_send_edit(channel_for_send, send_number, enabled=enabled, level_db=level_db, pre_fader=pre_fader,
+                                        pan=pan, checkpoint=checkpoint)
+        except (BridgeError, ValueError) as exc:
+            if routing_res is not None:
+                is_unk = isinstance(exc, BridgeError) and exc.outcome == "unknown"
+                routing_applied = routing_res.get("status") == "applied"
+                outcome = ("unknown" if is_unk else "partial" if routing_applied
+                           else "not_submitted" if (isinstance(exc, ValueError) or exc.outcome == "not_submitted") else "partial")
+                return {"status": "incomplete", "outcome": outcome,
+                        "send_number": send_number, "routing": routing_res,
+                        "routing_already_applied": routing_applied,
+                        "error": str(exc), "do_not_replay": bool(routing_applied or is_unk),
+                        "automatic_retry_allowed": False,
+                        **({"written": True} if routing_applied else {}),
+                        **({"result_unknown": True} if is_unk else {})}
+            raise
         if clamp:
             out["clamped"] = clamp
+        if routing_res is not None:
+            out["routing"] = routing_res
+            if routing_res.get("status") == "applied":
+                if out.get("status") not in ("applied", "no_change"):
+                    is_unk = bool(out.get("result_unknown") or out.get("outcome") == "unknown")
+                    out["send_controls_status"] = out.get("status")
+                    if isinstance(out.get("message"), str):
+                        out["send_controls_message"] = out["message"]
+                        out["message"] = f"Send destination routing was applied, but send controls were not written: {out['send_controls_message']}"
+                    out.update(status="incomplete", written=True, routing_already_applied=True,
+                               outcome="unknown" if is_unk else "partial",
+                               do_not_replay=True, automatic_retry_allowed=False)
+                else:
+                    if out.get("status") == "no_change":
+                        out["status"] = "applied"
+                    if isinstance(out.get("undo"), dict) and out["undo"].get("tool") == "mixer_send_edit":
+                        out["undo"] = {
+                            "reason": "no_verified_inverse",
+                            "send_controls_undo": out["undo"],
+                            "note": "Send destination routing was also changed; restore destination separately via routing_set.",
+                        }
+                        out["undo_note"] = (
+                            "Send destination routing and send controls were changed separately; restore send destination "
+                            "via routing_set and send controls via undo.send_controls_undo."
+                        )
         return out
 
     def _mixer_send_edit(self, channel: str, send_number: int, *, enabled: bool | None, level_db: float | None,
@@ -12134,7 +12258,10 @@ class CubaseStudio:
             out["index_built"] = built
         if cursor_note:
             out["cursor_note"] = cursor_note
+        from .core.wav_preview import describe
         for r in out["results"]:
+            if r.get("sound_type") == "sample" and (r.get("format") or "").casefold() == "wav":
+                r.update(describe(r.get("path")))
             if r.get("auto_loadable"):
                 r["use"] = "audio_import" if r.get("sound_type") == "sample" else "instrument_preset_load"
         if out["results"]:
@@ -12206,22 +12333,28 @@ class CubaseStudio:
             return path
         return self.media.resolve(mid)
 
-    def media_preview(self, action: Literal["start", "stop"], media_id: str | None = None) -> dict:
+    def media_preview(self, action: Literal["start", "stop"], media_id: str | None = None, *,
+                      start_seconds: float = 0, duration_seconds: float | None = None, gain_db: float = 0) -> dict:
         if action == "stop":
             return dict(self.media.stop())
         if not media_id:
             raise ValueError("action='start' requires media_id from media_search.")
         mid = media_id.strip()
-        if mid.startswith("snd-"):
+        clip = bool(start_seconds or duration_seconds is not None or gain_db)
+        if clip:
+            wav_path = self._media_path(mid)
+            out = dict(self.media.preview_clip(wav_path, mid, start_seconds, duration_seconds, gain_db))
+        elif mid.startswith("snd-"):
             wav_path = self._media_path(mid)
             out = dict(self.media.preview_file(wav_path, mid))
         else:
             wav_path = self.media.resolve(mid)
             out = dict(self.media.preview(mid))
         from .core.wav_timbre import analyze_wav_timbre
-        timbre = analyze_wav_timbre(wav_path)
-        if timbre is not None:
-            out["timbre"] = timbre
+        if not clip:
+            timbre = analyze_wav_timbre(wav_path)
+            if timbre is not None:
+                out["timbre"] = timbre
         out["audition_note"] = (
             "Played via Windows MME audio (winsound). If Cubase holds an exclusive ASIO driver, Windows MME may be "
             "unheard on studio monitors; use `timbre` above to evaluate sound character, or play through Cubase "
@@ -16969,13 +17102,18 @@ class CubaseStudio:
         def _capture_and_inspect() -> tuple[dict, list[int], list[int], bool | None, str | None]:
             meta, _png = self.window_capture(window=win_handle, max_side=2560)
             png_path = Path(meta["path"])
-            # Crop just the ruler labels, excluding the left/right locator triangles above them.
-            # Including the upper ruler edge can suppress the final visible label in Windows OCR.
-            ruler = ocr_image(png_path, lang="en-US", region=(0.298, 0.096, 0.978, 0.116)) or ""
-            ruler_r = ocr_image(png_path, lang="en-US", region=(0.60, 0.096, 0.978, 0.116)) or ""
+            from . import ruler16
+            try:
+                marked = ruler16.detect(png_path)
+            except (OSError, ValueError, OverflowError, RuntimeError, ImportError):
+                marked = []
+            if marked:
+                bars_all = marked
+            else:
+                raw = ocr_image(png_path, lang="en-US", region=(0.298, 0.096, 0.978, 0.116)) or ""
+                bars_all = self._parse_ruler_bars(raw)
+            bars_r = marked
             lower_txt = ocr_image(png_path, lang="zh-Hans-CN", region=(0.05, 0.88, 0.96, 0.995))
-            bars_all = self._parse_ruler_bars(ruler + "\n" + ruler_r)
-            bars_r = self._parse_ruler_bars(ruler_r)
             lower_open = self._lower_zone_detected(lower_txt) if lower_txt is not None else None
             return meta, bars_all, bars_r, lower_open, str(png_path)
 
@@ -17065,44 +17203,21 @@ class CubaseStudio:
                 owner.steps["verify_capture"] = {"error": str(exc)}
                 return owner.result(project_timeline, window_view)
             window_view["visible_ruler_bars_ocr"] = visible_bars
-            est_min = visible_bars[0] if visible_bars else None
-            # Windows UWP OCR suppresses isolated 1-digit bar labels (1..9) on the purple Cycle bar.
-            # When double-digit bars start at 10 and right-half spacing spans the full arrangement width back to bar 1,
-            # report both the raw OCR bars and the spacing-derived left bar edge.
-            if visible_bars and visible_bars[0] == 10 and len(bars_r) >= 2:
-                span_r = bars_r[-1] - bars_r[0]
-                if span_r > 0:
-                    est_total = round((0.975 - 0.295) * (span_r + 1) / 0.38)
-                    derived_min = max(1, visible_bars[-1] - est_total)
-                    if derived_min < visible_bars[0]:
-                        est_min = derived_min
-                        window_view["visible_bar_min_note"] = (
-                            "Windows OCR skips single-digit ruler ticks (1..9); left bar estimated from right-half bar spacing."
-                        )
-            window_view["visible_bar_min"] = est_min
+            from . import ruler16
+            window_view["ruler_evidence"] = "label_sequence" if bars_r else "raw_ocr" if visible_bars else "unreadable"
+            window_view["visible_bar_min"] = visible_bars[0] if visible_bars else None
             window_view["visible_bar_max"] = visible_bars[-1] if visible_bars else None
-            window_view["visible_range_verified"] = bool(visible_bars)
-            if not visible_bars:
-                loc_clause = (" and original locators were restored" if locators_restored is True
-                              else " (locators were left at the requested range)" if locators_restored is None and use_range
-                              else "")
-                window_view["visible_range_note"] = (
-                    f"Zoom command ran{loc_clause}, but visible ruler bar numbers "
-                    "could not be read from the window capture."
-                )
             window_view["lower_zone_visible"] = lower_after
             window_view["capture_path"] = cap_path
-            if use_range and visible_bars and est_min is not None:
-                try:
-                    req_s_bar = int(re.match(r"^(\d+)", str(req_start)).group(1)) if re.match(r"^(\d+)", str(req_start)) else None
-                    req_e_bar = int(re.match(r"^(\d+)", str(req_end)).group(1)) if re.match(r"^(\d+)", str(req_end)) else None
-                except (AttributeError, ValueError):
-                    req_s_bar = req_e_bar = None
-                if req_s_bar is not None and req_e_bar is not None:
-                    step = max(1, (visible_bars[-1] - visible_bars[0]) // max(1, len(visible_bars) - 1)) if len(visible_bars) >= 2 else 1
-                    window_view["requested_range_visible"] = (
-                        est_min <= req_s_bar and (visible_bars[-1] + step) >= req_e_bar
-                    )
+            window_view["visible_range_verified"] = False
+            if use_range:
+                covered = ruler16.coverage(bars_r, req_start, req_end, tr.get('grid'))
+                window_view["requested_range_visible"] = covered
+                window_view["visible_range_verified"] = covered is True
+                if covered is None:
+                    window_view["visible_range_note"] = "The observed ruler labels do not prove both requested bounds. The zoom command need not be repeated."
+            else:
+                window_view["visible_range_note"] = "Full zoom requested. Captured labels describe the visible span only."
         if owner is not None:
             return owner.result(project_timeline, window_view)
         return {
@@ -17112,12 +17227,17 @@ class CubaseStudio:
         }
 
     def project_close(self, *, unsaved: Literal["refuse", "discard", "save"] = "refuse", quit_cubase: bool = False,
-                      target_root: str | None = None, checkpoint: Callable[[], None] | None = None) -> dict:
+                      target_root: str | None = None, checkpoint: Callable[[], None] | None = None,
+                      return_to_previous: bool = False) -> dict:
         """d55 decision 1: the active project's own pending receipts are retained first (core/own_receipts)."""
         from .core.host16_project import require_before_side_effects
         from .core import host16_lifecycle as lifecycle, host16_project as doc
         if doc.expected_16(self):
-            return lifecycle.perform(self, target_root=target_root, unsaved=unsaved, quit_cubase=quit_cubase, checkpoint=checkpoint)
+            return lifecycle.perform(self, target_root=target_root, unsaved=unsaved, quit_cubase=quit_cubase,
+                                     checkpoint=checkpoint, return_to_previous=return_to_previous)
+        if return_to_previous:
+            raise BridgeError("return_to_previous=true requires Cubase 16. Nothing was closed or switched.",
+                              outcome="not_submitted")
         require_before_side_effects(self, "ui_lane")
         self._close_cached_browsers()
         settled = None if quit_cubase else self._settle_own_receipts("closing a project")

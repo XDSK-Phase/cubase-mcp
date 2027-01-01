@@ -669,10 +669,15 @@ def selected_parts(session: MailboxSession, parts: list[Part]) -> list[str] | No
 
 def clip_edit_selection449(session, parts, by_audio, project, *, keep, glue, checkpoint):
     context = []
-    if type(session).__name__ == "Session16" and (glue or session.turn.tool == "project_select"):
+    if type(session).__name__ == "Session16" and (glue or session.turn.tool in ("project_select", "part_edit")):
         # A switch from Range to Object selection can reveal a different set.
         # Take the same one observation only after that existing tool choice.
-        session.prepare_clip_read449("glue_midi_parts" if glue else "set_project_midi_part_selection", checkpoint)
+        # Never clear existing object selection when keep=True (add=True).
+        session.prepare_clip_read449(
+            "glue_midi_parts" if glue else "set_project_midi_part_selection",
+            checkpoint,
+            clear_range=not keep,
+        )
         midi, audio = selected_clips(session, parts, by_audio, project, context=context)
     else:
         midi, audio = selected_clips(session, parts, by_audio, project)
