@@ -3285,6 +3285,7 @@ static void apply(FILE* f,const char* op) {
 
 namespace wr {
 #include "host16/host16_neon450.inc"
+#include "host16/host16_copy_paste.inc"
 } // namespace wr
 
 #include "host16/host16_modulators.inc"
@@ -3413,14 +3414,16 @@ static void statusMember(FILE* f) {
     laneStatus(f, "plugin_features"); fputc('}', f);
     fputs(",\"project_features\":{\"project_windows\":true,\"hwnd_binding\":false,\"project_path\":true,\"history_tops\":true,\"open_native_project\":false,\"activate_native_project\":true,\"ui_lane\":false",f);
     fputs(",\"existing_loudness_observation_v1\":true",f);
+    fputs(",\"native_meter_start_v1\":true",f);
     fputs(",\"automation_candidate_track_ref_v1\":true", f);
     fputs(",\"project_window_terms_v1\":true",f);
+    fputs(",\"native_render_music_v1\":true",f);
     fputs(",\"part_shared_copy_v1\":true",f);
     laneStatus(f, "project_features"); fputc('}', f);
     fputs(",\"audio_features\":{\"details\":true,\"capture_binds_query\":true,\"source_time_inferred\":false", f);
     laneStatus(f, "audio_features"); fputc('}', f);
     // R19-I: what this build serves of the MIDI feature reads (lyrics=1 / strum=1); false = only the =audit form answers
-    fprintf(f, ",\"midi_features\":{\"creation_binding_v1\":true,\"editor_selection\":true,\"part_selection_v1\":true,\"expression_points\":true,\"expression_snapshot_v1\":true,\"lyrics\":%s,\"lyric_inline_v1\":true,\"strum\":%s,\"strum_editor_v1\":%s,\"strum_binding_v1\":true,\"score_siblings_v1\":true,\"row_page_v1\":true,\"lane_page_v1\":true,\"part_owner_v1\":true,\"details\":true,\"expected_part\":true,\"extended_rows\":[\"note_rel\",\"ch\",\"insert_mute\",\"cc_combined\",\"f\",\"f_delete\",\"f_program_value\",\"f_poly_value\",\"s_delete\",\"curve\",\"curve_pitch_bend\",\"mute\",\"f_insert\",\"s_insert\",\"f_move\",\"s_move\",\"s_hex\",\"f_pitch_bend_value\",\"f_pressure_value\",\"curve_pressure\",\"curve_poly_pressure\"],\"edit_context_v1\":true,\"shared_follow_v1\":true,\"edit_acquisition_confirmed\":%s}", jb(host16::midifeat::kLyricRead), jb(host16::midifeat::kStrumRead), jb(host16_live::strum_editor_commands), jb(wr::editsConfirmed()));
+    fprintf(f, ",\"midi_features\":{\"creation_binding_v1\":true,\"editor_selection\":true,\"editor_event_marks_v1\":true,\"part_selection_v1\":true,\"expression_points\":true,\"expression_snapshot_v1\":true,\"lyrics\":%s,\"lyric_inline_v1\":true,\"strum\":%s,\"strum_editor_v1\":%s,\"strum_binding_v1\":true,\"native_strum_settings_v1\":true,\"score_siblings_v1\":true,\"row_page_v1\":true,\"lane_page_v1\":true,\"part_owner_v1\":true,\"details\":true,\"expected_part\":true,\"extended_rows\":[\"note_rel\",\"ch\",\"insert_mute\",\"cc_combined\",\"f\",\"f_delete\",\"f_program_value\",\"f_poly_value\",\"s_delete\",\"curve\",\"curve_pitch_bend\",\"mute\",\"f_insert\",\"s_insert\",\"f_move\",\"s_move\",\"s_hex\",\"f_pitch_bend_value\",\"f_pressure_value\",\"curve_pressure\",\"curve_poly_pressure\",\"insert_curve_v1\"],\"edit_context_v1\":true,\"shared_follow_v1\":true,\"edit_acquisition_confirmed\":%s}", jb(host16::midifeat::kLyricRead), jb(host16::midifeat::kStrumRead), jb(host16_live::strum_editor_commands), jb(wr::editsConfirmed()));
     wr::p5::status(f);
     fputs(",\"operations\":[", f);
     for (size_t i = 0; i < rc::kOperationCount; ++i) {

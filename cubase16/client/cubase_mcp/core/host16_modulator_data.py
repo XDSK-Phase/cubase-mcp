@@ -9,8 +9,8 @@ from .mailbox import BridgeError
 SHAPER, FOLLOWER = "FA926116218E9D4EB7A6521FD796780B", "99E97C464B60431E8CD41256A4BE9956"
 DATA = {SHAPER: {200: "Curve"}, FOLLOWER: {30: "Live View Data"}}
 TITLES = {pid: title for rows in DATA.values() for pid, title in rows.items()}
-WHY = {200: "The Shaper's curve is data, not a number; it cannot be set as a parameter. Set it in Cubase, or use the Step Modulator "
-            "(Step 1..32 are ordinary parameters) for an exact shape.",
+WHY = {200: "For Shaper use plugin_slot_control(action='inspect_curve' or 'set_curve', section='Modulators', "
+            "channel=..., slot_index=...). Pass curve=[[0,-1],[0.25,1,-0.5],[1,-1]] to set_curve.",
        30: "The Envelope Follower's Live View Data is data for its display, not a number."}
 NAMES = {200: "Shaper", 30: "Envelope Follower"}
 

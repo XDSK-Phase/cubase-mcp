@@ -51,6 +51,8 @@ static void statusBuildProject16(FILE* f) {
     fprintf(f, ",\"audio_event_edit_v1\":%s,\"wav_import_v1\":%s,\"wav_preflight_v1\":true",
             jb(arrangement && wr::audioEditEnabled()), jb(arrangement && wr::ai::BridgeHost::poolReadRecorded() &&
                 wr::ai::BridgeHost::attachVerified() && wr::ai::BridgeHost::formatRecorded()));
+    fprintf(f, ",\"native_copy_paste_v1\":%s,\"native_duplicate_tracks_v1\":%s",
+            jb(arrangement), jb(structure));
 }
 static void statusBuildModulation16(FILE* f) {
     // The read handler precedes the per-verb routing proof. Slots and knobs
@@ -72,6 +74,7 @@ static void laneStatus(FILE* f, const char* object) {
                 jb(pp::synth_observation::tableServed()), jb(false));
         fprintf(f, ",\"instrument_expression_catalog_v1\":%s", jb(pp::ne_catalog::served()));
         fprintf(f, ",\"instrument_preset_read_v1\":%s", jb(pp::preset::ordinaryRead()));
+        fprintf(f, ",\"instrument_display_copy_v1\":%s", jb(pp::preset::ordinaryRead()));
         fprintf(f, ",\"sampler_instrument_read_v1\":%s", jb(pp::preset::ordinaryRead()));
         fprintf(f, ",\"sampler_instrument_lane_v1\":%s", jb(pp::preset::ordinaryRead() && au::ownerLaneServed()));
         fprintf(f, ",\"sampler_instrument_static_v1\":%s", jb(pp::preset::ordinaryRead() && pp::synth_observation::staticServed()));
@@ -100,7 +103,8 @@ static void laneStatus(FILE* f, const char* object) {
         fprintf(f, ",\"channel_strip_replace_v1\":%s,\"channel_strip_replace_switches_v1\":%s",
                 jb(canReplaceStrip),jb(canReplaceStrip));
         fprintf(f, ",\"channel_strip_preset_v1\":%s", jb(mw::stripPresetOpen()));   // strip
-        fprintf(f, ",\"insert_slot_move_v1\":%s", jb(host16_insert_move::enabled()));   // presets
+        fprintf(f, ",\"insert_slot_move_v1\":%s", jb(host16_insert_move::enabled()));
+    fprintf(f, ",\"modulator_slot_move_v1\":%s", jb(host16_insert_move::enabled()));   // presets
         fprintf(f, ",\"instrument_preset_state_v1\":%s,\"instrument_preset_owner_v1\":true", jb(host16_instrument_state::enabled()));
         fprintf(f, ",\"sampler_instrument_state_v1\":%s", jb(host16_instrument_state::enabled()));   // presets
         fprintf(f, ",\"plugin_file_drop_v1\":%s", jb(host16_plugin_drop::enabled()));   // presets
@@ -167,6 +171,7 @@ static void laneStatus(FILE* f, const char* object) {
         fputs(",\"midi_instrument_bindings_v1\":true", f);   // same-frame memory join; independent of setter grants
         fprintf(f, ",\"part_resize\":%s", jb(host16_part_geometry::resizeOpen()));   // partgeo
         fprintf(f, ",\"part_resize_right_normal_v1\":%s", jb(host16_part_geometry::resizeOpen()));   // partgeo
+        fputs(",\"part_delta_rows_v1\":true", f);   // grammar only, same operations and write level
         fprintf(f, ",\"part_slip\":%s", jb(host16_part_geometry::slipOpen()));   // partgeo
         fprintf(f, ",\"part_stretch\":%s", jb(host16_part_stretch::stretchOpen()));   // partgeo
         fprintf(f, ",\"part_stretch_control_v1\":%s", jb(host16_part_stretch::stretchOpen()));

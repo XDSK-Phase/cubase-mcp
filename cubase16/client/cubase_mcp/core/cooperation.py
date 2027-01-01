@@ -66,7 +66,7 @@ def _would_take_transport(name, args, audition):
 # may move it and therefore suspends the comparison instead of pausing work.
 PLAYHEAD_NEUTRAL = ("midi_", "mixer_")
 PLAYHEAD_NEUTRAL_TOOLS = frozenset({
-    "chords_edit",
+    "chords_edit", "project_copy_paste",
     "part_create", "automation_edit", "plugin_parameters_set", "routing_read", "routing_set",
     "midi_routing_read", "midi_routing_set", "audio_listen",
 })
@@ -258,17 +258,21 @@ def _synth_ui313(args):
     return False
 
 
-def _uses_ui312(name, args, write, audition, *, browser_open=False, direct_track_preset=False):
+def _uses_ui312(name, args, write, audition, *, browser_open=False, direct_track_preset=False, native_copy_paste=False, native_duplicate_tracks=False):
     """Only a call that uses the interactive surface can conflict with pointer capture.
 
     A genuine menu, modal window or recording handoff is handled separately.
     Native explicit-target setters check object and content at submission.
     """
+    if name == "project_copy_paste":
+        return False
     if _would_take_transport(name, args, audition):
         return True
     if name in ("project_select", "project_view_range", "undo_edit"):
         return True
     panel = args.get("read_panel")
+    if name == "kontakt_rack" and (not write or args.get("action") == "set_controls"):
+        panel = False  # 16 native panel. A 15 editor read is still classified as a write.
     if name == "kontakt_rack" and isinstance(panel, str) and panel.casefold() in ("false", "f", "0", "no", "n", "off"):
         panel = False
     if (args.get("allow_foreground_ui") or panel
@@ -280,11 +284,26 @@ def _uses_ui312(name, args, write, audition, *, browser_open=False, direct_track
     if name == "part_duplicate" and (not args.get("source_part") or args["source_part"] == "@selected"):
         return True
     if name == "part_edit" and action in ("duplicate_shared", "to_real_copy"):
-        return True  # Uses the actual Project clip selection, even with an explicit ID.
+        if native_copy_paste and args.get("part") and args.get("part") != "@selected":
+            return False
+        return True  # Uses the actual Project clip selection, even with an explicit ID on older bridges.
     if name == "track_organize":
+        if action == "duplicate_tracks" and native_duplicate_tracks:
+            raw_tracks = args.get("tracks")
+            tracks_ok = bool(raw_tracks) and not any(
+                isinstance(t, str) and t.strip().casefold() == "@selected"
+                for t in (raw_tracks if isinstance(raw_tracks, list) else [raw_tracks])
+            )
+            track_arg = args.get("track")
+            track_ok = isinstance(track_arg, str) and track_arg.strip().casefold() not in ("", "@selected")
+            has_explicit = (track_ok or tracks_ok) and args.get("scope") not in ("selection", "selected")
+            return not has_explicit
         from .host16_versions import WRITES
         if action in WRITES:
             return True
+    if write and name == "midi_transform_notes" and action in (
+            "native_strum_settings", "native_strum_apply", "native_strum_reset"):
+        return True
     if name == "parts_glue" or name == "track_organize" and action == "move_to_new_stack":
         return True
     if name == "audio_event_edit" and action in ("create_sampler_track", "remove_crossfade", "transpose_up", "transpose_down", "close_gaps"):
@@ -317,7 +336,7 @@ def _uses_ui312(name, args, write, audition, *, browser_open=False, direct_track
     if browser_open and name in ("kontakt_rack", "synth_patch"):
         return write
     if name == "kontakt_rack":
-        if action in ("map_control", "unmap_control", "set_routing"):
+        if action in ("map_control", "unmap_control", "set_routing", "set_controls"):
             target = args.get("tracks") if args.get("tracks") is not None else args.get("track")
             return write and not _named_targets313(target)
         return write
@@ -345,6 +364,38 @@ def _offline_synth(args):
             if isinstance(obj,dict) and "voices" in obj and not (obj is j and j.get("action") == "wire"):
                 return False
     return True
+
+
+def _offline_query458(name, args):
+    """True only for requests that neither modify files nor require the active song."""
+    if name == "media_preview" and args.get("delivery") == "audio":
+        return args.get("action") == "start"
+    if name == "project_create":
+        return args.get("list_templates") is True
+    if name == "midi_compose" and args.get("dry_run") is True:
+        # Named positions can still read the song. Treat a mixed or ambiguous
+        # preview as a host read until the normal resolver checks its inputs.
+        return not args.get("controls") and not str(args.get("start", "")).startswith("marker:")
+    if name == "smf_file_exchange":
+        return args.get("action") == "inspect"
+    if name == "synth_patch" and _offline_synth(args):
+        jobs = args["jobs"]
+        return all(j.get("action") in ("guide","capabilities","inspect","plan","search","tables","routes")
+                   and not j.get("output") for j in (jobs if isinstance(jobs,list) else [jobs]))
+    return False
+
+
+def _read_only458(name, args):
+    """Host reads may still need the correct project and an unobstructed host."""
+    if name == "mixer_meters_read":
+        return args.get("play_from") is None and args.get("play_seconds") is None
+    if name == "mixer_edit":
+        return args.get("preview") is True and args.get("restore_token") is not None
+    if name == "midi_transform_notes" and args.get("action") == "native_strum_settings":
+        return args.get("start_strength_pct") is None and args.get("end_strength_pct") is None
+    if name == "midi_compose":
+        return args.get("dry_run") is True
+    return _offline_query458(name, args)
 
 
 def paused(result) -> bool:
@@ -770,6 +821,7 @@ class Turn:
                 if not precise or precise.observed is not self.observations.get(part_id):
                     self.observations.pop(part_id, None)
         collab = result.get("collaboration")
+        finished_export = False
         if name == "audio_export_render":
             if args.get("action") == "mixdown_start" and result.get("status") == "running" and result.get("job_id"):
                 self.pending_export = result["job_id"]
@@ -779,19 +831,39 @@ class Turn:
                     self.unknown_request = None
                 if "export_pending" not in self.pause_prints:
                     self.pause_prints.append("export_pending")
-            if (self.pending_export and args.get("action") == "mixdown_poll"
-                    and args.get("job_id") == self.pending_export and result.get("terminal") is True):
-                self.pending_export = None
-                self.pause_prints = [r for r in self.pause_prints if r != "export_pending"]
+            if args.get("action") == "mixdown_poll":
+                # A batch may start by polling the start request of an earlier call.
+                # Its archived reply names the start separately from the native ticket.
+                ask = args.get("job_id")
+                owner = result.get("start_request_job_id", result.get("job_id"))
+                same = ask is not None and str(ask) == str(owner)
+                pending = self.pending_export
+                if same and (pending is None or str(ask) == str(pending)):
+                    running = any(result.get(k) in ("running","finishing","rendering","starting","pending")
+                                  for k in ("status","state"))
+                    waiting = (isinstance(collab, dict) and collab.get("pause") is True
+                               and "export_pending" in (collab.get("reasons") or ()))
+                    if running or waiting:
+                        self.pending_export = ask
+                        if "export_pending" not in self.pause_prints:
+                            self.pause_prints.append("export_pending")
+                    elif result.get("terminal") is True and (pending is not None or "start_request_job_id" in result):
+                        finished_export = True
+                        if pending is not None:
+                            self.pending_export = None
+                            self.pause_prints = [r for r in self.pause_prints if r != "export_pending"]
         if isinstance(collab, dict) and collab.get("pause") is True:
             for reason in collab.get("reasons") or ["mix_context_changed"]:
                 if reason not in self.pause_prints:
                     self.pause_prints.append(reason)
             self.refresh = True
-        if self.write:
+        # A terminal poll is a read that can settle (or lose) the original write.
+        if self.write or finished_export:
             risk = receipt(result)
             if risk.unknown:
                 rid = result.get("unknown_request_id", result.get("request_id"))
+                if rid is None and finished_export:
+                    rid = args.get("job_id")
                 self.unknown_request = str(rid) if rid is not None else None
             self.unknown |= risk.unknown
             self.receipt_pending |= risk.pending
@@ -804,26 +876,28 @@ class Turn:
                         and result["audition"].get("stop_request_id") is None)
             self.review_write |= risk.review and not observed
 
-    async def before(self, name, args, write, *, browser_open=False, direct_track_preset=False):
+    async def before(self, name, args, write, *, browser_open=False, direct_track_preset=False, native_copy_paste=False, native_duplicate_tracks=False):
         batch_scope.begin_tool()
-        if name == "mixer_meters_read" and args.get("play_from") is None and args.get("play_seconds") is None:
-            write = False
-        self.write = write
-        local = name in ("media_search","wav_export_verify","mediabay_cache_search") or (
-            name=="synth_patch" and _offline_synth(args))
+        self.write = write = write and not _read_only458(name,args)
+        local = (name in ("media_search","wav_export_verify","mediabay_cache_search","smf_file_exchange")
+                 or (name == "media_preview" and _offline_query458(name, args))
+                 or (name=="synth_patch" and _offline_synth(args))
+                 or (name in ("project_create","midi_compose") and _offline_query458(name,args)))
         # A pure status read is an observation, not a transport action of ours.
         status = name == "transport_control" and args.get("action") == "status"
         audition = (name == "mixer_meters_read" and args.get("play_from") is not None
                     and args.get("play_seconds") is not None and args.get("scope") != "range_loudness")
         self.uses_ui312 = not local and _uses_ui312(
-            name, args, write, audition, browser_open=browser_open, direct_track_preset=direct_track_preset)
+            name, args, write, audition, browser_open=browser_open,
+            direct_track_preset=direct_track_preset, native_copy_paste=native_copy_paste,
+            native_duplicate_tracks=native_duplicate_tracks)
         defer = await self._boundary(name, args, write, local, status, audition)
         if defer is not None:
             return defer
         # A print may observe manual playback in its own preparation, before
         # it has sent anything. Keep the preceding step's observation until then.
         self.playing_at_entry = self.playing
-        self.transport_origin = _would_take_transport(name, args, audition)
+        self.transport_origin = not local and _would_take_transport(name, args, audition)
         if self.mover and not self.closed:
             self.own_at = _clock()  # the previous tool raised. It ended no later than now
         self.cursor_back = None
@@ -852,6 +926,10 @@ class Turn:
 
     async def _boundary(self, name, args, write, local, status, audition):
         import anyio
+        if local and not write:
+            # No UI, read lease, or project identity needed. Leave any pending
+            # refresh, export, or unresolved edit intact for the next host call.
+            return None
         # A menu or drag is transient. Keep persistent project, playhead and
         # recording decisions intact when the gesture ends.
         held = self.takeover

@@ -43,10 +43,8 @@ CHANNEL = ("playback_channel", "filter_access", "filter_panel_verified", "channe
 MEANING = ("The ranges stop notes only. CC, pitch bend and pressure pass to each active layer. "
            "Transpose reports the stored semitones. Playback can still use an earlier pitch. "
            "The order of the key test and audible transposition has not been verified.")
-TRANSPOSE_NOTE = ("Cubase 16.0.5 may play the old pitch even if the Inspector or a saved copy shows the new value. "
-                  "Neither no_change nor restoring a value verifies playback. "
-                  "If the displayed value is correct but the pitch is wrong, you can try double-clicking Transpose "
-                  "in that layer's MIDI Modifiers and pressing Enter without retyping. Compare the same shared note.")
+TRANSPOSE_NOTE = ("stored_semitones is the layer's stored control value. transpose_in_use.after is the live note-filter "
+                  "value when readable. Neither measures audio. To check the sound, compare the same shared note on an active layer.")
 AUTOMATED = ("automation_object present for a layer means its MIDI Modifiers have an automation object. Curves, points, Read/Write and playback are unknown from this flag. A lane may override a value that is "
              "set here. The numbers read back are what the filter value now holds; they do not prove that the layer's filter took them over: play a "
              "note to hear it. A set on this layer may write into, or create, an automation lane, also with Write off; "
@@ -54,14 +52,14 @@ AUTOMATED = ("automation_object present for a layer means its MIDI Modifiers hav
 AUTOMATION_UNREAD = ("automation_object unreadable for a layer: it is not known whether this layer has an automation object, so an automation lane "
                      "is possible.")
 IN_USE = "transpose_in_use reports the current semitone offset in the layer's note filter. This read does not measure audio."
-IN_USE_DIFFERS = " It differs from the stored transpose for: {}. A matching transpose may be skipped because the number is stored already."
-IN_USE_LATER = " That is the state at the time of this reply. Read project_overview once more: the number may follow a moment later. If it still differs, the reply of that read says what to do."
-IN_USE_HAND = (" Something to tell the user: in the cases seen it played after a double-click on the Transpose number of this layer in the stack page of the Inspector and "
-               "Enter (no new number typed), or after the saved project was closed and opened again. Then read project_overview again.")
+IN_USE_DIFFERS = " It differs from the stored value for {}."
+IN_USE_LATER = " Check the current stack and automation before another edit. Never replay an uncertain write."
+IN_USE_HAND = (" A requested transpose can resync an eligible note filter even when the stored value already matches. "
+               "Check the layer, the shared MIDI track and automation before deciding to edit.")
 RECORDED = ("This transpose uses the Cubase edit path. If Write is on for the stack's MIDI track, Cubase can record it as automation. "
             "Read and Write of that track were not read.")
 AGAIN = " The transpose was stored already and was sent once more for: {}."
-STORED_ONLY = " For a transpose this writes the stored number only."
+STORED_ONLY = " For transpose, compare transpose_in_use.after with the stored value in the edit receipt."
 NEUTRAL = {"key_low": 0, "key_high": 127, "velocity_low": 1, "velocity_high": 127, "transpose": 0}
 WRITE_BACK = " To write the earlier values back, send undo as a new track_organize call."
 TAKEN = ("These tracks had no filter position before and now have the filter that was already at their place in the stack.",
@@ -111,6 +109,12 @@ def _shown(row) -> dict:
             missing[key] = f"range {r['range']} does not act on the {what} here, but on entry {r.get('target')} of Cubase's target list"
     if other:
         out["other_ranges"] = other
+    # Only a MIDI 1 note-on estimate for this build. Preserve the two parameter
+    # values for exact edits, automation and restoring previous settings.
+    lo, hi = out["velocity_low"], out["velocity_high"]
+    if type(lo) is int and type(hi) is int and 1 <= lo <= hi <= 127:
+        start = min(lo+1, 127)
+        out["midi1_velocity_range_estimate"] = [start, hi] if start <= hi else []
     if missing:
         out["unavailable"] = missing
         if isinstance(row.get("seen"), dict):     # what the bridge found where it expected another class
@@ -429,6 +433,9 @@ def _set(studio, s, layers, checkpoint) -> dict:
                            "note": "These stacks came after the one that stopped the edit. Nothing was sent for them."}
     if out.get("result_unknown") is True:
         (_SEEN.get(project.id) or {})["last"] = None
+    again = [x["track_id"] for x in out["layers"] if x.get("transpose_sent_again")]
+    if again:
+        out["transpose_in_use_note"] = out.get("transpose_in_use_note", IN_USE) + AGAIN.format(", ".join(again))
     if out["status"] == "applied" and out.get("effect_not_confirmed_tracks"):
         out["status"] = "stored"        # not "applied": see automation_note
     if back:
@@ -599,22 +606,30 @@ def _take(project, reply, folder, rows, out, back, steps, order) -> bool:
         entry = {"track_id": track, "filter": after}
         if "transpose" in rows[ref]:
             entry["transpose_readback"] = {"requested_semitones": rows[ref]["transpose"], "stored_semitones": after["transpose"],
+                                           "note_filter_matches_stored": None,
                                            "playback_semitones": None, "playback_verified": False}
             out["transpose_note"] = TRANSPOSE_NOTE
         if isinstance(held := row.get("transpose_in_use"), dict):
             entry["transpose_in_use"] = {k: _value("transpose", held.get(k)) for k in ("before", "after")}
+            live = entry["transpose_in_use"]["after"]
+            if "transpose_readback" in entry and type(live) is int and type(after["transpose"]) is int:
+                entry["transpose_readback"]["note_filter_matches_stored"] = live == after["transpose"]
             if any(type(v) is int for v in entry["transpose_in_use"].values()):
                 out["transpose_in_use_note"] = _in_use_note([*(x["track_id"] for x in out["layers"] if x.get("transpose_in_use", {}).get("after") not in (
                     None, x["filter"]["transpose"])), *([track] if ref in lagging else [])], after_set=True)
         if isinstance(edited := row.get("transpose_edit"), dict):
+            stop = reply.get("stopped_at")
+            if (part_way and edited.get("sent_again") is True and isinstance(stop, dict)
+                    and stop.get("slot") == row["slot"] and stop.get("field") == "transpose"
+                    and reply.get("error") in ("the_value_changed_while_the_edit_began",
+                                              "this_layer_filter_is_being_edited_in_cubase")):
+                edited = dict(edited, sent_again=False, stopped_before_set=True)
             entry["transpose_edit"] = dict(edited)
         if isinstance(edited, dict) and edited.get("way") == "used" and "transpose_in_use" in entry:
             out["automation_recording_note"] = RECORDED
             if edited.get("sent_again") is True:        # a call was made though the stored number is the same: never no_change
                 entry["transpose_sent_again"] = True
                 out["status"] = "applied" if out["status"] == "no_change" else out["status"]
-                again = [x["track_id"] for x in out["layers"] if x.get("transpose_sent_again")] + [track]
-                out["transpose_in_use_note"] = out.get("transpose_in_use_note", "").split(AGAIN.split("{")[0])[0] + AGAIN.format(", ".join(again))
         # An end that was not asked for can still move, because Cubase limits the two ends by each other.
         changed = {k: before[k] for k in FIELDS if before[k] is not None and after[k] is not None
                    and before[k] != after[k]}

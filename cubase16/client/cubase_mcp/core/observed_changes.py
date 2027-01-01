@@ -293,7 +293,9 @@ def _selection16(session, only):
     project = r.observe_project(session, only)
     tree = r.checked_tree(session.call(f"{r.TREE}:{project.wire}:with_selection=1"), project, only)
     tracks, parts = r._midi_parts(tree, project)
-    complete = not r.tree_issues(tree)
+    # Match project_overview: only a positively identified Arranger
+    # section can be excluded from the MIDI/audio selection census.
+    complete = not r.tree_issues(tree, arrangement437=True)
     prefix = project.id + "."
     picks = tree.get("selected_track_refs")
     selected = None

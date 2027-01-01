@@ -280,7 +280,7 @@ def legacy_codec(turn, op, wire, reply, *, proof=False):
                           request_id=reply.get("id"), outcome="unknown") from exc
 
 
-def _rows_effect(before, after, rows, unit, steps=None, linear=False, *, canonical=False):
+def _rows_effect(before, after, rows, unit, steps=None, linear=False, *, canonical=False, execution_before=None):
     """The bridge verified the effect. Read the same facts from its two frames: nothing else moved, nothing is missing."""
     old, new = _frame(before), _frame(after)
     exact(after, owner=before["owner"], lane=before["lane"])
@@ -330,12 +330,35 @@ def _rows_effect(before, after, rows, unit, steps=None, linear=False, *, canonic
         return (G._finite(at) and G._finite(noise) and noise >= 0
                 and abs(at - row["seconds"]) <= max(1e-9, noise))
 
+    # On a seconds lane the tempo projection can change between a
+    # preview and submission. Only for a pure value edit, use the matching
+    # native before/after pair to distinguish that from a moved point.
+    by_seconds = (linear and canonical and execution_before is not None and not inline
+                  and rows and all(r["action"] == 2 for r in rows))
+    if by_seconds:
+        at_submit = _frame(execution_before)
+        need(_tokens(execution_before) == _tokens(before) and at_submit.keys() == old.keys(),
+             "the linear lane changed before submission")
     for i in kept:
+        if by_seconds:
+            # A tempo boundary may change the tick projection of only part of
+            # the lane. Verify stored seconds and the same-call pair throughout.
+            actual = at_submit[i]
+            seconds = old[i].get("context_scalar_time")
+            need(G._finite(seconds) and seconds == actual.get("context_scalar_time") == new[i].get("context_scalar_time"),
+                 "a linear automation point moved")
+            preview = old[i]
+            if _at(preview) != _at(new[i]):
+                tick = new[i].get("project_tick")
+                need(G._finite(preview.get("project_tick")) and G._finite(tick), "a linear tick is unavailable")
+                preview = dict(preview, project_tick=tick)
+            need(_stored(preview) == _stored(actual), "the linear point changed before submission")
+            old[i] = actual
         row = edited.get(i)
         if row is None:
             need(_stored(old[i]) == _stored(new[i]), "an unrelated point changed")
             continue
-        if inline:
+        if inline or by_seconds:
             need(match_shape(row, new[i]), "the requested point shape differs on readback")
             # A shape-only row cannot move a point or change flags, and a value/time
             # row without a suffix cannot flatten a sibling's existing segment.
@@ -679,7 +702,8 @@ class Rows(G.Gesture):
         # that omit the redundant outer unit. A qualified preview stays qualified.
         canonical = self.time_unit == "project_canonical_seconds"
         matched = _rows_effect(self.frame, d["after"], rows, unit, self.steps,
-                               linear=canonical and d.get("time_domain") == "stored_project_seconds", canonical=canonical)
+                               linear=canonical and d.get("time_domain") == "stored_project_seconds", canonical=canonical,
+                               execution_before=d["before"])
         if not changed:
             return
         self._submitted(session, d, G.RETAIN)

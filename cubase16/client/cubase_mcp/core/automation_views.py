@@ -182,6 +182,11 @@ def write_view(result, action, receipt="changes", *, point_id_arg=None, point_id
     if isinstance(out.get("added"),list):
         out["added"] = [aliases(p) for p in out["added"]]
         out["added_count"] = len(out["added"])
+    return compact_points458(out, receipt)
+
+
+def compact_points458(out, receipt):
+    """Only shrink the visible copy. Never remove point IDs from a batch's reference source."""
     if receipt in ("ids","summary"):
         for name in ("added","points"):
             rows = out.pop(name,None)

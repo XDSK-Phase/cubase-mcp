@@ -45,6 +45,8 @@ class _AudioView(_View):
         if _part_child(project, target):
             raise BridgeError("Audio Part children support set_properties for gain_db and/or muted only. "
                               "Use audio_event_read for the child.", outcome="not_submitted")
+        if isinstance(self.mailbox, _Held) and not target.startswith(project.id + "."):
+            self.mailbox._session.audio.fill_display_names(target, audio_nodes)
         return super()._match_audio_event(project, target, audio_nodes, **kwargs)
 
     def _audio_import_converting(self, *args, track, **kwargs):
@@ -586,7 +588,17 @@ def _pitch433(view, only, s, project, event, transpose, fine_tune, total_cents, 
 
 def audio_event_edit(studio, only, event, action, position=None, *, right_event=None, gain_db=None, muted=None,
                      fade_in_seconds=None, fade_out_seconds=None, repeat=None, checkpoint=None,
-                     transpose=None, fine_tune=None, total_cents=None, duration_seconds=None, stretch_factor=None):
+                     transpose=None, fine_tune=None, total_cents=None, duration_seconds=None, stretch_factor=None,
+                     source_path=None, scope=None):
+    if action=="replace_clip":
+        from .core import host16_clip_replace as clip
+        if any(x is not None for x in (position,right_event,gain_db,muted,fade_in_seconds,fade_out_seconds,repeat,
+                                      transpose,fine_tune,total_cents,duration_seconds,stretch_factor)):
+            raise ValueError("Use event, source_path and scope for replace_clip.")
+        request=clip.prepare(event,source_path,scope)
+        return _on_one_session(studio,only,"audio_event_edit",lambda v,s,p: clip.apply(s,p,request,checkpoint))
+    if source_path is not None or scope is not None:
+        raise ValueError("Use source_path and scope with action='replace_clip'.")
     if action=="time_pitch":
         if any(x is not None for x in (position,right_event,gain_db,muted,fade_in_seconds,fade_out_seconds,repeat)):
             raise ValueError("Use time_pitch only for duration and pitch changes.")
@@ -599,8 +611,22 @@ def audio_event_edit(studio, only, event, action, position=None, *, right_event=
         repeat = F.Repeat.model_validate(repeat)
     if isinstance(position, list) and len(position) == 1 and not isinstance(event, list):
         position = position[0]
+    if action in ("set_properties", "set_fades"):
+        has_level = gain_db is not None or muted is not None
+        has_fade = fade_in_seconds is not None or fade_out_seconds is not None
+        if has_level and has_fade:
+            if isinstance(event, str):
+                event = [event]
+        elif has_level:
+            action = "set_properties"
+        elif has_fade:
+            action = "set_fades"
     if isinstance(event, list) and len(event) == 1:
-        event = event[0]
+        paired = action in ("move", "trim_left", "trim_right") and isinstance(position, list)
+        mixed = (action in ("set_properties", "set_fades") and (gain_db is not None or muted is not None)
+                 and (fade_in_seconds is not None or fade_out_seconds is not None))
+        if not (paired or mixed):
+            event = event[0]
     events, places = isinstance(event, list), isinstance(position, list)
     if action in ("transpose_up","transpose_down","close_gaps"):
         if any(v is not None for v in (position,right_event,gain_db,muted,fade_in_seconds,fade_out_seconds,repeat)):
@@ -699,6 +725,19 @@ def audio_event_edit(studio, only, event, action, position=None, *, right_event=
             else:
                 lane.prime(refs, peers=False, checkpoint=checkpoint)
             out = {}
+            if fades and properties and E.features(only).get("fade_properties_v1") is True:
+                combo = _fades_many(s, project, refs, fade_in_seconds, fade_out_seconds, checkpoint,
+                                    level=(gain_db, muted))
+                combo.update(action=action, edits=["set_fades", "set_properties"])
+                # Compatibility for callers checking the individual status fields.
+                # Both refer to the same edits. Per-event results stay at top level.
+                for key in ("fades", "properties"):
+                    combo[key] = {field: combo[field] for field in (
+                        "status", "requested_count", "applied_count", "changed_count", "no_change_count") if field in combo}
+                    combo[key]["shared_receipt"] = "events"
+                if clamp:
+                    combo["clamped_gain"] = clamp
+                return combo
             if fades:
                 out["fades"] = _fades_many(s, project, refs, fade_in_seconds, fade_out_seconds, checkpoint)
             if properties:
@@ -710,8 +749,7 @@ def audio_event_edit(studio, only, event, action, position=None, *, right_event=
                     out["properties"]["part_sibling_changes_by_request"] = dict(lane.part_sibling_changes)
             if len(out) == 1:
                 return next(iter(out.values()))
-            done = [v["status"] == "applied" for v in out.values()]
-            return {"status": "applied" if all(done) else "incomplete", **out, "undo_steps": _steps(s)}
+            return _level_fade_pair455(out, len(refs), _steps(s))
         if events and action == "duplicate":
             return _duplicate_group(view, s, project, event, position, repeat, checkpoint)
         if events:
@@ -721,9 +759,10 @@ def audio_event_edit(studio, only, event, action, position=None, *, right_event=
             out = A.edit_audio_event_properties(s, project, ref, gain_db=gain_db, muted=muted, checkpoint=checkpoint)
             if children[0] and lane.part_sibling_changes:
                 out["part_sibling_changes_by_request"] = dict(lane.part_sibling_changes)
-            return {**out, "clamped": clamp} if clamp else out
+            return _level_fade_counts455({**out, "clamped": clamp} if clamp else out)
         if action == "set_fades":
-            return _fades(s, project, ref, fade_in_seconds, fade_out_seconds, _links(lane, [ref]), checkpoint)
+            out = _fades(s, project, ref, fade_in_seconds, fade_out_seconds, _links(lane, [ref]), checkpoint)
+            return _level_fade_counts455(out)
         if action == "crossfade":
             r_path, r_ref = one(right_event)
             if r_ref != ref and r_path[:-1] != path[:-1]:
@@ -751,6 +790,39 @@ def audio_event_edit(studio, only, event, action, position=None, *, right_event=
                 grid_tempo_reader=lambda: F.read_grid_and_tempo(s, project)), action))
         return dict(A.edit_audio_event(s, project, path, ref, action, seconds, checkpoint))
     return _on_one_session(studio, only, "audio_event_edit", body)
+
+
+def _level_fade_counts455(out):
+    """Count satisfied events as before. Only a completed, wholly unchanged list changes status."""
+    if "events" in out:
+        same = out.get("unchanged_count")
+        if same is None:
+            same = sum(row["status"] == "no_change" for row in out["events"])
+        if out["status"] == "applied" and same == out["requested_count"]:
+            out["status"] = "no_change"
+    else:
+        same = int(out["status"] == "no_change")
+        out.update(requested_count=1, applied_count=int(out["status"] in SUCCESS))
+    out.update(changed_count=out["applied_count"] - same, no_change_count=same)
+    return out
+
+
+def _level_fade_pair455(out, requested, steps):
+    """On older bridges each event can be reported twice. A change to either leg is real,
+    but an event is satisfied only if both succeeded. A missing leg is never no_change."""
+    fades, props = ({row["event_id"]: row["status"] for row in leg.get("events", ())}
+                    for leg in (out["fades"], out["properties"]))
+    done = same = changed = 0
+    for key in fades.keys() | props.keys():
+        a, b = fades.get(key), props.get(key)
+        done += a in SUCCESS and b in SUCCESS
+        same += a == b == "no_change"
+        changed += a == "applied" or b == "applied"
+    status = "incomplete"
+    if all(leg["status"] in SUCCESS for leg in out.values()) and done == requested:
+        status = "applied" if changed else "no_change"
+    return {"status": status, **out, "undo_steps": steps, "requested_count": requested,
+            "applied_count": done, "changed_count": changed, "no_change_count": same}
 
 
 def _check_fades(*values) -> None:
@@ -817,7 +889,7 @@ def _fades(s, project, ref, fade_in, fade_out, overlapped, checkpoint) -> dict:
     return {**out, "clamped": fit} if fit else out
 
 
-def _fades_many(s, project, refs, fade_in, fade_out, checkpoint) -> dict:
+def _fades_many(s, project, refs, fade_in, fade_out, checkpoint, *, level=None) -> dict:
     overlapped, plan, rows = _links(s.audio, refs), {}, {}
     text = lambda v: "keep" if v is None else f"{float(v):.17g}"  # noqa: E731
     for ref in refs:
@@ -828,7 +900,11 @@ def _fades_many(s, project, refs, fade_in, fade_out, checkpoint) -> dict:
         except (BridgeError, ValueError) as exc:
             rows[ref] = {"event_id": f"{project.id}.{ref}", "status": "refused", "error": str(exc)}
             continue
-        plan[ref] = f"{text(first)}@{text(last)}", {"clamped": fit} if fit else {}
+        tuple_text = f"{text(first)}@{text(last)}"
+        if level is not None:
+            gain, muted = level
+            tuple_text += f"@{text(gain)}@" + ("keep" if muted is None else str(int(muted)))
+        plan[ref] = tuple_text, {"clamped": fit} if fit else {}
     return _list_edit(s, project, "edit_audio_event_fades", "set_fades", refs, plan, rows, checkpoint)
 
 
@@ -849,6 +925,12 @@ def _list_edit(s, project, op, action, refs, plan, rows, checkpoint) -> dict:
         for r in page:
             same = got["status"] == "applied" and (lane.rows.get(r) or {}).get("state_token") == old[r]
             rows[r] = {"event_id": f"{project.id}.{r}", "status": "no_change" if same else got["status"], **ids, **plan[r][1]}
+        if action == "set_fades" and got["status"] in SUCCESS:
+            for actual in (got.get("reply") or {}).get("items") or ():
+                ref = actual.get("event_ref") if isinstance(actual, dict) else None
+                if ref in rows and "gain_native_linear" in actual:
+                    rows[ref]["observed"] = {k: actual[k] for k in
+                        ("gain_db", "muted", "fade_in_seconds", "fade_out_seconds") if k in actual}
         if action=="time_pitch" and got["status"]=="applied":
             for pair in (got.get("reply") or {}).get("linked_crossfades",[]):
                 pairs441.append({"left":f"{project.id}.{pair['left']}","right":f"{project.id}.{pair['right']}",
@@ -859,6 +941,8 @@ def _list_edit(s, project, op, action, refs, plan, rows, checkpoint) -> dict:
     done = sum(r["status"] in SUCCESS for r in rows.values())
     out = {"status": "applied" if done == len(refs) else "incomplete", "action": action,
            "events": [rows[r] for r in refs if r in rows], "applied_count": done, "requested_count": len(refs)}
+    if action == "set_fades":
+        _level_fade_counts455(out)
     if pairs441: out["linked_crossfades"]=pairs441
     return _paged_note(s, _finish(s, out, [f"{project.id}.{r}" for r in left]), before)
 
@@ -1011,6 +1095,7 @@ def _properties_many(s, project, refs, gain_db, muted, clamp, checkpoint) -> dic
         out["clamped"] = clamp
     if muted is not None:
         out["muted_scope"] = E.MUTE_SCOPE
+    _level_fade_counts455(out)
     return _paged_note(s, _finish(s, out, [f"{project.id}.{r}" for r in left]), before)
 
 

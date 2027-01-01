@@ -227,9 +227,11 @@ def _restore_once(s, out, receipt, record, again):
 
 
 def run(s, channel, slot_index, *, preset_path=None, power=None, bypassed=None, target_slot_index=None,
-        checkpoint=None, section="Inserts", _restoring=False, expected_insert=None, _strip_recovery=None):
+        checkpoint=None, section="Inserts", _restoring=False, expected_insert=None, _strip_recovery=None, _module_edit=None, _copy_target=None, _compare_shaper=None):
     """Public plugin_slot_control(action='apply_preset', section='Inserts', 'Strips' or 'Modulators') implementation."""
-    if not preset_path or any(x is not None for x in (power, bypassed, target_slot_index)):
+    if _module_edit is not None and (section != "Modulators" or preset_path or _restoring or expected_insert or _strip_recovery):
+        raise ValueError("Module edits require the current modulator slot.")
+    if (_module_edit is None and not preset_path) or any(x is not None for x in (power, bypassed, target_slot_index)):
         raise ValueError("apply_preset takes an absolute .vstpreset path. Omit power, bypass and move fields.")
     last = 5 if section == "Strips" else 15
     if type(slot_index) is not int or not 0 <= slot_index <= last:
@@ -238,8 +240,8 @@ def run(s, channel, slot_index, *, preset_path=None, power=None, bypassed=None, 
         refuse("This bridge does not offer modulator preset application")
     s.turn.check_write()
     _declarations(s)
-    source = files.inspect_file(preset_path)
-    if not source["component_nonempty"]:
+    source = files.inspect_file(preset_path) if _module_edit is None else {"class_id": _module_edit.cid}
+    if _module_edit is None and not source["component_nonempty"]:
         refuse("Cannot apply an empty processor state")
     if section == "Modulators":
         observed = sdk._modulator_state(s, channel, slot_index, binding_only=True)
@@ -251,7 +253,8 @@ def run(s, channel, slot_index, *, preset_path=None, power=None, bypassed=None, 
         # CID below, even if the modulator list does not identify the class.
         cid = source["class_id"]
         if observed.get("class_id") and observed["class_id"].upper() != cid:
-            refuse("The file does not describe this modulator class")
+            refuse(("Select a Shaper slot" if _module_edit.curve is not None else "Select a ModScripter slot")
+                   if _module_edit is not None else "The file does not describe this modulator class")
     else:
         observed = reports.binding(s, channel, section, slot_index)
         if observed["observed_state"] != "loaded":
@@ -262,6 +265,8 @@ def run(s, channel, slot_index, *, preset_path=None, power=None, bypassed=None, 
             refuse("The file does not describe this insert effect")
         channel_id = observed["channel_id"]
         plugin_id = f"{channel_id}.{row['plugin_kind']}.{slot_index}.{row['node_identity_token']}.{row['controller_identity_token']}"
+    if _copy_target is not None and (section!="Modulators" or _copy_target!=(plugin_id,cid,source["file_sha256"])):
+        refuse("The destination module changed before applying settings")
     if expected_insert is not None:
         # As on 15, compare the file and instance at the observation actually
         # used for capture, prepare and commit, not at a prior detached probe.
@@ -275,6 +280,8 @@ def run(s, channel, slot_index, *, preset_path=None, power=None, bypassed=None, 
     before = _signature(initial["state_chunks"])
     if not before or not initial["preset_exportable"] or initial["byte_stable"] is not True:
         refuse("The plug-in did not return a complete state that reads the same twice")
+    if _module_edit is not None:
+        source = _module_edit.prepare(initial)
     if _strip_recovery is not None:
         # The old module was re-created and therefore has new node/controller tokens.
         # Bind the existing PP2 compare-and-set to what that exact SetFx call left there.
@@ -349,7 +356,17 @@ def run(s, channel, slot_index, *, preset_path=None, power=None, bypassed=None, 
     # A controller may reject after a successful processor write, or a plug-in
     # may revert after the immediate read. Never replay, even on a matching SHA.
     try:
-        final = sdk.snapshot(s, plugin_id, expected_class=cid)
+        if _module_edit is not None:
+            final = sdk.snapshot(s, plugin_id, payload=True, expected_class=cid)
+            _module_edit.observe(final)
+        elif _compare_shaper is not None:
+            final = sdk.snapshot(s, plugin_id, payload=True, expected_class=cid)
+            try:
+                out["shaper_document_equal"] = _compare_shaper(final)
+            except (KeyError, ValueError, TypeError):
+                out["shaper_document_equal"] = None
+        else:
+            final = sdk.snapshot(s, plugin_id, expected_class=cid)
         actual = _signature(final["state_chunks"])
         if actual is None:
             raise ValueError("Incomplete processor or controller state")

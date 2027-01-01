@@ -201,6 +201,9 @@ def check(s, reply, parsed, *, lane=False, table=False, page=None):
         _SEEN[s.turn.plugin_id]["channel_class"] = "sampler"
         s.turn.sampler_read325 = (cid, reply["parameter_count"])
         s.turn.sampler_write329 = sampler_static329(s.only, cid)
+    if getattr(s.turn, "tool", None) == "plugin_parameters_set":
+        from .host16_kpanel import check_before
+        check_before(s, parsed[0], cid, reply)
     return cid, instance["slot_identity_token"]
 
 
@@ -335,6 +338,8 @@ def static_preflight(s, parsed, wanted):
         parameter_values(s, s.project, parsed[0], missing, steps=False)
     if not getattr(s.turn, "instrument_pp", None) or any(source(s, pid) is None and not noted(parsed[0], pid) for pid in wanted):      # data: named and skipped by the write
         raise _fail("No readable pre-value for every requested instrument parameter ID. Nothing was submitted.")
+    from .host16_kpanel import verify_preflight
+    verify_preflight(s,parsed[0],wanted)
 
 
 def priority(s, parsed, wanted, titles, *, covered=None):
@@ -471,6 +476,10 @@ def _priority_refusal(s, r, pid, witness, checked, token, *, target=None):
                   _matches(r, expected_before_checked=True, expected_before_matched=True)
                   and _normal(r.get("expected_before_normalized"))
                   and r["before_normalized"] == r["expected_before_normalized"] == witness[1]))
+    page = getattr(s.turn, "_checked_parameter_order454", ())
+    def previous(q):
+        return (q["id"] < rid or (q["id"] == rid and page and page[-1] is r
+                and any(earlier is q for earlier in page[:-1])))
     prior_receipts = list(s.turn.parameter_receipts)
     prior_receipts.extend(e["unsubmitted_receipt"] for e in getattr(s.turn, "priority_refresh", ()))
     from .host16_contract import executed
@@ -481,7 +490,7 @@ def _priority_refusal(s, r, pid, witness, checked, token, *, target=None):
                             or not _matches(r, channel_epoch=parsed["ch"].rpartition(".")[2].partition("-")[0],
                                             requested_bits=target)))
             or (not insert and (not _matches(r, instrument_class_id=cid) or "insert_priority" in r))
-            or any(type(q.get("id")) is int and rid<=q["id"] for q in prior_receipts)
+            or any(type(q.get("id")) is int and not previous(q) for q in prior_receipts)
             or not _matches(r, ok=False, operation="set_plugin_parameter", error=reason,
                             outcome="not_submitted", result_unknown=False, automatic_retry_allowed=False,
                             priority_continuation_after_lookup=True, journal_committed=True,

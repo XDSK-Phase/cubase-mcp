@@ -832,6 +832,7 @@ static void opLadder(FILE* f, const char* op) {
     fputs(",\"controller_thread\":\"the bridge's initialize (UI) thread, as 15\",\"lifetime\":\"node, handler and access re-read from memory per request (no reference); the controller QI'd per request and released before the reply\"", f);
     fputs(",\"served\":["
           "\"inspect_master_loudness_h3\","
+          "\"prepare_master_loudness\","
           "\"inspect_plugin_parameters\",\"inspect_plugin_parameter_values\",\"inspect_plugin_program_lists\",\"inspect_plugin_state_snapshot\",\"set_plugin_parameter\"],\"insert_effect_classes\":[\"VstCtrlInternalEffect\"],\"refused\":{\"VstCtrlExternalEffect\":\"external hardware effect: it has no VST3 controller\",\"set_plugin_parameters\":\"batch form not wired\",\"set_instrument_parameter\":\"use set_plugin_parameter with slot instrument on a verified channel class\"},\"host_calls_this_request\":0}", f);
 }
 
@@ -839,7 +840,155 @@ static void opNoteCatalog(FILE*,const char*);
 static void opPreset(FILE*,const char*,bool);
 static void opInsertPreset(FILE*,const char*,bool,uint64_t);
 #include "host16_h3_observe217.inc"
+// PP1, 16.0.5.174. Only materialize BigMeter on an actual request and an
+// independently observed empty VU. No panel, transport, reset, enable or setter.
+// H3 obtains its own controller and remains an observation-only operation.
+namespace meter_start483 {
+namespace p4m = mw::p4;
+static constexpr const char* kOperation = "prepare_master_loudness";
+struct Attempt {
+    unsigned calls = 0;
+    bool entered = false;
+    unsigned long long epoch = 0;
+    uintptr_t result = 0;
+};
+static constexpr uintptr_t kVuController = 0x4576c20;
+static constexpr uintptr_t kChildMethod = 0x2ca6a50;
+static constexpr uintptr_t kBigController = 0x4577350;
+static constexpr const char* kVuName = ".?AVVSTVUChannel@Steinberg@@";
+static constexpr const char* kMeterName = ".?AVVstCtrlBigMeter@Steinberg@@";
+
+// Only a failed in-flight lookup of this same owner is unresolved. Never retain
+// a VU, a controller, its getter return value, or any interface across requests.
+static uint64_t unresolvedOwner=0;
+static uint64_t ownerMark(const p4m::Request& q,const p4m::LoudnessProbe& src) {
+    p4m::Hash tag;
+    tag.add(q.root); tag.add(state.scopeEpoch); tag.add(src.mixer); tag.add(src.vu);
+    return tag.h ? tag.h : 1;
+}
+static bool mixerStillOwns(const p4m::LoudnessProbe& initial) {
+    uintptr_t current = 0;
+    return rdv(state.base+::host16::mixer::kMixerGlobalRva,current) &&
+           current && current==initial.mixer &&
+           p4m::vtIs(current,::host16::mixer::kMixerVt0);
+}
+
+static const char* provide(const p4m::Request& q, const p4m::LoudnessProbe& initial, Attempt& attempt) {
+    const uintptr_t vu = initial.vu;
+    const uintptr_t controller = vu + 64;
+    uintptr_t target = 0;
+    auto check = [&] {
+        NativeRegionCacheScope regions;
+        uintptr_t owner=0, cached=0, vt=0, method=0;
+        if (!mixerStillOwns(initial) || !rdv(initial.mixer+0xe60,owner) || owner!=vu ||
+            !p4m::versions395::role(vu,0,0x4576728,kVuName) ||
+            !p4m::versions395::role(vu,64,kVuController,kVuName) ||
+            !rdv(vu+0x1808,cached) || cached ||
+            !rdv(controller,vt) || vt!=state.base+kVuController ||
+            !rdv(vt+6*sizeof(uintptr_t),method) || method!=state.base+kChildMethod ||
+            rc::imageClass(state.report.image,method)!=rc::AddressClass::ImageCode) return;
+        target=method;
+    };
+    if (!H16_GUARD(check,"host16_meter_controller_role")) return "meter_provider_role_unreadable";
+    if (!target) return "provider_absent";
+    if (q.pid!=GetCurrentProcessId() || q.root!=mx::handlesRoot ||
+        state.scopeEpoch!=attempt.epoch || hostCallRefusal()) return "meter_owner_changed_before_prepare";
+    const auto owner=ownerMark(q,initial);
+    if (unresolvedOwner==owner) return "previous_meter_prepare_unconfirmed";
+    rc::resetInPlace(pcalls);
+    using Lookup=void*(__fastcall *)(void*,const char*);
+    suspendNativeRegionCache();
+    if (!contained("VU.namedMeter",[&] {
+        unresolvedOwner=owner;
+        attempt.entered=true;
+        ++attempt.calls;
+        mw::mcall();
+        // Same synchronous IController lookup used for R44. Only compare
+        // its result with the VU-owned cache. There is no acquired SDK ref here.
+        attempt.result=reinterpret_cast<uintptr_t>(
+            reinterpret_cast<Lookup>(target)(reinterpret_cast<void*>(controller),"bigMeter"));
+    })) return "meter_provider_call_failed";
+    return nullptr;
+}
+
+static bool sameChild(uintptr_t vu, uintptr_t big, const Attempt& attempt) {
+    return big && attempt.result==big+16 &&
+           p4m::versions395::role(vu,64,kVuController,kVuName) &&
+           p4m::versions395::role(big,0,0x4577280,kMeterName) &&
+           p4m::versions395::role(big,16,kBigController,kMeterName);
+}
+
+static void unconfirmed(FILE* f, const char* why, const Attempt& attempt) {
+    fputs("\"ok\":false,\"operation\":\"prepare_master_loudness\",\"error\":", f);
+    js(f,why);
+    fprintf(f,",\"host_calls_this_request\":%u,\"result_unknown\":true,"
+        "\"automatic_retry_allowed\":false,\"project_touched\":false,\"writes_performed\":0}", attempt.calls);
+}
+static void run(FILE* f, p4m::Text wire) {
+    p4m::Request q{};
+    if (!p4m::scope(wire,q) || !wire.empty()) return p4m::refusal(f,"expected_pid_and_root_required");
+    if (!needPLevel(f,1)) return;
+    if (const char* e=hostCallRefusal()) return p4m::refusal(f,e);
+    const auto epoch=state.scopeEpoch;
+    p4m::LoudnessProbe initial{};
+    auto observe = [&]() -> const char* {
+        if (const char* e=p4m::peekLoudness(initial)) return e;
+        if (!initial.vu) return "VU_channel_absent";
+        return nullptr;
+    };
+    if (!p4m::observe(f,q,observe)) return;
+    if (state.scopeEpoch!=epoch) return p4m::refusal(f,"meter_owner_changed_before_prepare");
+    Attempt attempt{};
+    attempt.epoch=epoch;
+    bool created=false;
+    // Another reader or Cubase's own UI might have created it between the audit and here.
+    if (!initial.big) {
+        if (!currentRoot(q.root) || ps.faulted || !ps.level || hostCallRefusal())
+            return p4m::refusal(f,"meter_owner_changed_before_prepare");
+        const char* why = provide(q,initial,attempt);
+        if (why) {
+            if (!attempt.entered && !attempt.calls) return p4m::refusal(f,why);
+            return unconfirmed(f,why,attempt);
+        }
+        if (!attempt.entered && !attempt.calls) return p4m::refusal(f,"meter_provider_not_invoked");
+        if (!attempt.entered || attempt.calls!=1) return unconfirmed(f,"meter_provider_result_unknown",attempt);
+        if (!currentRoot(q.root) || state.scopeEpoch!=epoch || hostCallRefusal()) return unconfirmed(f,"project_changed_during_meter_prepare",attempt);
+        // No full second mixer census. The normal H3 call resolves the controller on its own.
+        uintptr_t vu=0, big=0;
+        bool same=false;
+        auto peek=[&] {
+            NativeRegionCacheScope regions;
+            same=mixerStillOwns(initial) && rdv(initial.mixer+0xe60,vu) && vu==initial.vu && p4m::vtIs(vu,0x4576728)
+                 && rdv(vu+0x1808,big) && sameChild(vu,big,attempt);
+        };
+        if (!H16_GUARD(peek,"host16_meter_start_observe"))
+            return unconfirmed(f,"meter_owner_unreadable_after_prepare",attempt);
+        if (!same) return unconfirmed(f,
+            vu!=initial.vu ? "meter_owner_changed_after_prepare" :
+            (!big && !attempt.result) ? "meter_named_controller_not_found" :
+            !big ? "meter_not_cached_after_prepare" :
+            !attempt.result ? "meter_created_without_returned_controller" :
+            "meter_named_controller_identity_unconfirmed",attempt);
+        // A verified preparation is complete. A later genuine empty meter
+        // can be initialized again, in this project or another one.
+        unresolvedOwner=0;
+        ++ps.reads;
+        created=true;
+    } else if (unresolvedOwner==ownerMark(q,initial)) {
+        // The independently re-resolved current owner now has a valid cached table.
+        unresolvedOwner=0;
+    }
+    puse();
+    fprintf(f,"\"ok\":true,\"operation\":\"%s\",\"expected_pid\":%u,\"active_root\":\"%llx\","
+        "\"same_project_verified\":true,\"host_calls_this_request\":%u,\"project_touched\":false,"
+        "\"writes_performed\":0,\"meter_created\":%s,\"meter_present\":true,"
+        "\"controller_matched\":%s,"
+        "\"runtime_only\":true,\"reset_called\":false,\"setter_called\":false}",
+        kOperation,q.pid,static_cast<unsigned long long>(q.root),attempt.calls,jb(created),created?"true":"null");
+}
+} // namespace meter_start483
 static constexpr const char* kPluginOps[] = {
+    "prepare_master_loudness",
     "inspect_master_loudness_h3",
     "plan_strip_parameter_group", "inspect_plugin_parameter_ladder", "inspect_plugin_parameter_targets", "set_plugin_parameter_level", "inspect_plugin_parameters", "inspect_plugin_parameter_values", "inspect_plugin_program_lists", "inspect_instrument_note_expression_types", "inspect_plugin_state_snapshot", "inspect_insert_preset_targets", "apply_insert_preset", "set_plugin_parameter"};
 static unsigned long long requestSerial = 0;
@@ -859,6 +1008,7 @@ static void pluginParamDispatch(FILE* f, const char* op, size_t n) {
     if (ps.inFlight) { ++ps.refusals; fputs("\"ok\":false,\"error\":\"plugin_call_in_flight\",\"why\":\"a plug-in call of an earlier request has not returned (it pumped messages)\",\"write_attempted\":false,\"host_calls_this_request\":0}", f); return; }
     struct Flight { Flight() { ps.inFlight = true; } ~Flight() { ps.inFlight = false; } } flight;
     if (is("inspect_master_loudness_h3")) return h3217::run(f,op+n);
+    if (is("prepare_master_loudness")) return meter_start483::run(f,op+n);
     if (is("inspect_plugin_parameters")) return opInspect(f, op);
     if (is("inspect_plugin_parameter_values")) return opValues(f, op);
     if (is("plan_strip_parameter_group")) return stripplan::run(f, op);

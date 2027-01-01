@@ -11,7 +11,7 @@ enum Side : unsigned { kIn = 0, kOut = 1 };
 static constexpr ac::CommandClass kFadeCommand[2] = {{".?AVMFadeInCurveCommand@Steinberg@@", 0x41b8f90, 0x41b90a0, 8}, {".?AVMFadeOutCurveCommand@Steinberg@@", 0x41b93f8, 0x41b9508, 8}};
 
 // ── grammars. The 15 forms are byte-compatible; `items=` is the batch form (16 only) ──
-struct Item { uintptr_t id; char token[65]; bool set[2]; double seconds[2]; double cut; };   // set / seconds: fade in, fade out
+struct Item { uintptr_t id; char token[65]; bool set[2]; double seconds[2]; double cut; bool setGain, setMute, mute; double gainDb; };   // set / seconds: fade in, fade out
 struct Request { ac::Scope scope; bool batch; unsigned items; Item item[ac::kMaxItems]; };
 inline Item* next(Request& r) { return r.items < ac::kMaxItems ? &r.item[r.items++] : nullptr; }
 inline bool lengths(ac::Text in, ac::Text out, Item& i) {
@@ -40,7 +40,14 @@ inline bool parseFades(const char* wire, Request& r) {
         ac::Text t = ac::until(s, ','); Item* i = next(r);
         if (!i || !ac::reference(ac::until(t, '@'), i->id)) return false;
         const ac::Text in = ac::until(t, '@'), out = ac::until(t, '@');
-        if (!lengths(in, out, *i) || !ac::token(t, i->token)) return false;
+        if (!lengths(in, out, *i)) return false;
+        if (memchr(t.p,'@',t.n)) {
+            const ac::Text gain=ac::until(t,'@'), mute=ac::until(t,'@');
+            ac::Item p{};
+            if (!ac::property(gain,mute,p) || p.stretchRatio435 || p.pitchRatio433) return false;
+            i->setGain=p.setGain; i->gainDb=p.gainDb; i->setMute=p.setMute; i->mute=p.mute;
+        }
+        if (!ac::token(t, i->token)) return false;
     }
     return true;
 }
@@ -74,8 +81,15 @@ inline bool parseCrossfade(const char* wire, Request& r) {
 inline double secondsPerUnit(const ac::Frame& f) {   // 15 secondsPerNative; 0 = the length has no scalar scale (musical clip)
     const double v = f.duration.kind == 10 ? ac::scaleOf(f.duration) : 0; return isfinite(v) && v > 0 ? v : 0;
 }
+// Only endpoint geometry uses this comparison. Endpoint gain, direction,
+// curve identity, stored points and unmodified state checks remain exact.
+inline bool sameFadeEnd465(double point, double length) {
+    if (!isfinite(length) || !(length>0) || !isfinite(point) || !(point>0)) return false;
+    const double error=fabs(point-length);
+    return error<=length*(32.0*2.2204460492503131e-16) && error<=1.0e-6;
+}
 inline bool linear(const ac::Curve& c, unsigned side) {   // 15 matchesShape: (0,0)-(length,1) fades in, (0,1)-(length,0) fades out
-    return c.object && c.linear && isfinite(c.length) && c.length > 0 && c.mode == 0 && c.px[0] == 0 && c.px[1] == c.length && c.py[0] == (side == kOut ? 1 : 0) && c.py[1] == (side == kOut ? 0 : 1);
+    return c.object && c.linear && isfinite(c.length) && c.length > 0 && c.mode == 0 && c.px[0] == 0 && sameFadeEnd465(c.px[1], c.length) && c.py[0] == (side == kOut ? 1 : 0) && c.py[1] == (side == kOut ? 0 : 1);
 }
 inline bool ordinary(const ac::Fade& d, unsigned side) {   // 15 ordinary: no fade, or one linear curve and nothing saved beside it
     return !d.object || (d.raw == ac::kEmptyFadeRaw && !d.curve[1].object && linear(d.curve[0], side));

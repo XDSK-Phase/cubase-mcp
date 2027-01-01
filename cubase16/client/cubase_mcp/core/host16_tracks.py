@@ -56,11 +56,11 @@ def catalog(s):
             "creation_configurations":kinds,"read_only":True,"created_tracks":0}
 
 
-def _refs(s,track,tracks):
+def _refs(s,track,tracks, *, tree=None):
     names = ([track] if track is not None else []) + list(tracks or [])
     if not names:
         return []
-    nodes = R._tracks(s.tree())
+    nodes = R._tracks(tree if tree is not None else s.tree())
     result = set()
     for name in names:
         hits = R.match_tracks(s.project, nodes, name)
@@ -81,6 +81,7 @@ def run(s, action, *, track=None, tracks=None, scope=None, checkpoint=None, **kw
             raise ValueError("Expected an explicit open or close folder operation.")
         _require(s,VIEW,"folder_visibility","folder_view_write_level")
     scoped_read = reading and scope in ("selection", "all")
+    tree = None
     if scoped_read:
         if track is not None or tracks is not None:
             raise ValueError("Use an explicit track list or a selection/all scope, not both.")
@@ -91,9 +92,13 @@ def run(s, action, *, track=None, tracks=None, scope=None, checkpoint=None, **kw
             if not picked or picked.get("selected_set_complete") is not True or not _colour_source(s.project, picked):
                 raise _bad("Cubase could not identify the current selection. Pass track or tracks.")
             refs = picked["selected_track_refs"]
+            # The validated selection packet already contains the folder chain.
+            # Older rows without parent links still need the optional full tree.
+            if all("parent_event_ref" in n for n in picked["tree"] if n.get("formal_track_compatible") is True):
+                tree = {"nodes": picked["tree"]}
         else:
             tree = s.tree()
-            if not _colour_source(s.project, tree) or R.tree_issues(tree):
+            if not _colour_source(s.project, tree) or R.tree_issues(tree, tracks_only=True, arrangement437=True):
                 raise _bad("Cubase could not list all project tracks. Pass track or tracks.")
             from ..adapters.track_ops import _selection_ids
             refs = [n.get("event_ref") for n in tree["nodes"]
@@ -101,7 +106,9 @@ def run(s, action, *, track=None, tracks=None, scope=None, checkpoint=None, **kw
             if _selection_ids(s.project, refs) is None:
                 raise _bad("Cubase did not identify all project tracks. Pass track or tracks.")
     else:
-        refs = _refs(s,track,tracks)
+        if reading and (track is not None or tracks):
+            tree = s.tree()
+        refs = _refs(s,track,tracks,tree=tree)
         scope = scope or ("tracks" if refs else "selection")
         if scope not in ("all","tracks","selection") or (scope=="tracks")!=bool(refs):
             raise ValueError("Use an explicit track list or a selection/all scope, not both.")
@@ -111,7 +118,7 @@ def run(s, action, *, track=None, tracks=None, scope=None, checkpoint=None, **kw
         nodes_by_ref = {}
         tree_ok = False
         try:
-            tree_snap = s.tree()
+            tree_snap = tree if tree is not None else s.tree()
             for n in tree_snap.get("nodes") or ():
                 if isinstance(n, dict) and isinstance(n.get("event_ref"), str):
                     nodes_by_ref[n["event_ref"]] = n

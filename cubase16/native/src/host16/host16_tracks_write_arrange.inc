@@ -1251,7 +1251,7 @@ static void opDeletedPartsControl(FILE* f, const char* op, bool inspect) {
     if (restored) rc::resetInPlace(drc);
 }
 
-// ── move: by a common delta (batch) or one part to an absolute start ──
+// ── move: by a common delta, per-Part deltas, or one absolute start ──
 static bool canonicalDouble(const char* s, size_t n, double& v) {   // 15: strtod + "%.17g" round trip equality
     if (!n || n > 40) return false;
     char b[48] = {}; memcpy(b, s, n);
@@ -1261,29 +1261,48 @@ static bool canonicalDouble(const char* s, size_t n, double& v) {   // 15: strto
     return !strcmp(c, b);
 }
 static bool admissible(double v) { return std::isfinite(v) && v >= 0 && v <= 1000000; }   // 15 admissiblePosition (move: not signed)
+// Both move and slip accept delta_seconds=per_part:parts=path,ref,before,delta[;...]
+// under part_delta_rows_v1. Reject missing or noncanonical row deltas before planning.
+static bool rowDelta454(const char* s, size_t n, double& d) {
+    return canonicalDouble(s, n, d) && d != 0 && std::fabs(d) <= 1000000;
+}
+static void emitDelta454(FILE* f, double d, bool perPart) {
+    if (perPart) fputs(",\"requested_common_delta_seconds\":null,\"part_delta_rows_v1\":true", f);
+    else fprintf(f, ",\"requested_common_delta_seconds\":%.17g", d);
+}
 // returns 0 parse error, 1 ok, 2 more targets than 16 takes
 static int parseMoveDelta(const char* a, unsigned& pid, unsigned long long& root, double& delta) {
     unsigned long long r = 0; int used = 0;
-    if (!a || strlen(a) > 3500 || strpbrk(a, " \t\r\n") || sscanf_s(a, "expected_pid=%u:expected_root=%llx:delta_seconds=%lf:parts=%n", &pid, &r, &delta, &used) != 3 || !used || !pid || !r ||
-        !std::isfinite(delta) || delta == 0 || std::fabs(delta) > 1000000) return 0;
-    char prefix[192]; snprintf(prefix, sizeof(prefix), "expected_pid=%u:expected_root=%llx:delta_seconds=%.17g:parts=", pid, r, delta);
+    if (!a || strlen(a) > 3500 || strpbrk(a, " \t\r\n") ||
+        sscanf_s(a, "expected_pid=%u:expected_root=%llx:delta_seconds=%n", &pid, &r, &used) != 2 || !used || !pid || !r) return 0;
+    char prefix[192]; snprintf(prefix, sizeof(prefix), "expected_pid=%u:expected_root=%llx:delta_seconds=", pid, r);
     if (strncmp(a, prefix, strlen(prefix)) || strlen(prefix) != static_cast<size_t>(used)) return 0;
+    const char* value = a + used;
+    const char* list = strstr(value, ":parts=");
+    if (!list) return 0;
+    const bool perPart = list - value == 8 && !memcmp(value, "per_part", 8);
+    delta = 0;   // sentinel only for row-wise wires, never accepted for a scalar or row
+    if (!perPart && !rowDelta454(value, static_cast<size_t>(list - value), delta)) return 0;
     root = r; rc::resetInPlace(pj);
-    const char* s = a + used; unsigned count = 0;
+    const char* s = list + 7; unsigned count = 0;
     if (!*s) return 0;
     for (;;) {
         const char* end = strchr(s, ';'); const size_t len = end ? static_cast<size_t>(end - s) : strlen(s);
         const char* c1 = static_cast<const char*>(memchr(s, ',', len)); if (!c1) return 0;
         const char* c2 = static_cast<const char*>(memchr(c1 + 1, ',', len - static_cast<size_t>(c1 + 1 - s))); if (!c2) return 0;
-        if (memchr(c2 + 1, ',', len - static_cast<size_t>(c2 + 1 - s))) return 0;
+        const char* c3 = static_cast<const char*>(memchr(c2 + 1, ',', len - static_cast<size_t>(c2 + 1 - s)));
+        if (perPart != (c3 != nullptr)) return 0;
+        double shift = delta;
+        if (perPart && !rowDelta454(c3 + 1, static_cast<size_t>(s + len - (c3 + 1)), shift)) return 0;
+        const char* beforeEnd = c3 ? c3 : s + len;
         uint32_t path[tr::kMaxDepth + 2] = {}; unsigned depth = 0; unsigned long long id = 0; double before = 0;
         if (!partPathParse(s, static_cast<size_t>(c1 - s), path, depth) || !markerRef(c1 + 1, static_cast<size_t>(c2 - c1 - 1), id) ||
-            !canonicalDouble(c2 + 1, len - static_cast<size_t>(c2 + 1 - s), before) || !admissible(before) || !admissible(before + delta)) return 0;
+            !canonicalDouble(c2 + 1, static_cast<size_t>(beforeEnd - (c2 + 1)), before) || !admissible(before) || !admissible(before + shift)) return 0;
         if (count < kPartMax) {
             for (unsigned i = 0; i < count; ++i)
                 if (pj.t[i].obj == static_cast<uintptr_t>(id) - ttp::kGeneric || (pj.t[i].depth == depth && !memcmp(pj.t[i].path, path, depth * sizeof(uint32_t)))) return 0;
             PartTarget& t = pj.t[count];
-            t.obj = static_cast<uintptr_t>(id) - ttp::kGeneric; t.depth = depth; memcpy(t.path, path, sizeof(path)); t.expected = before; t.hasExpected = true; t.want = before + delta;
+            t.obj = static_cast<uintptr_t>(id) - ttp::kGeneric; t.depth = depth; memcpy(t.path, path, sizeof(path)); t.expected = before; t.hasExpected = true; t.want = before + shift;
         }
         ++count;
         if (!end) break;
@@ -1373,8 +1392,9 @@ static void opMoveParts(FILE* f, const char* op, bool batch) {
             jb(grc.verified), prun.queued, pj.n, jb(grc.applied), jb(grc.applied), jb(prun.read), jb(prun.effectOk), jb(hold.bound ? grc.verified : grc.applied && prun.read), jb(grc.applied && !grc.verified), jb(!grc.applied));
     js(f, prun.effect);
     if (batch) fputs(",\"semantic_action\":\"multi_Part_move_by_project_start_delta\"", f);   // R19-I: once per reply, as in 15 (the single move names it above)
-    fprintf(f, ",\"requested_common_delta_seconds\":%.17g,\"stored_local_event_coordinates_and_lengths\":\"unchanged\",\"constant_child_seconds_shift_promised\":false,\"history_grew_by_one\":%s,\"mutation_request_id\":%llu,\"targets\":[",
-            batch ? delta : pj.t[0].want - pj.t[0].prior, jb(prun.oneStep), grc.serial);
+    emitDelta454(f, batch ? delta : pj.t[0].want - pj.t[0].prior, batch && delta == 0);
+    fprintf(f, ",\"stored_local_event_coordinates_and_lengths\":\"unchanged\",\"constant_child_seconds_shift_promised\":false,\"history_grew_by_one\":%s,\"mutation_request_id\":%llu,\"targets\":[",
+            jb(prun.oneStep), grc.serial);
     for (unsigned i = 0; i < pj.n; ++i) {
         const PartTarget& x = pj.t[i];
         fprintf(f, "%s{\"part_id\":\"%llx\",\"part_path\":\"", i ? "," : "", static_cast<unsigned long long>(x.obj + ttp::kGeneric));

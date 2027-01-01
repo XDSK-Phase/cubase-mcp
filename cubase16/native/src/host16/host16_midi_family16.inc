@@ -69,6 +69,7 @@ static bool stageFamilyInsert(const wc::Row& r, Resolved& x, unsigned row, const
     }
     ok = ok && boundary.current() && callTime(generic, familyOps(kind)->start, reinterpret_cast<void*>(ctx), x.startSeconds, nullptr, fresh);
     if (ok && r.hasMute && r.mute) ok = boundary.current() && muteFreshInsert(r, main, pf);
+    if (ok && r.hasCurve) ok = initializeCurve458(r, main, fresh, boundary);
     ok = ok && boundary.current() && detachedSnapshot(r, main, pf, x);
     if (ok && wtarget(agg, "w.agg.add") != tAdd) ok = boundary.refuse("aggregate_add_target_changed");
     if (ok && !setter_guard::allowed(main, 0, 0, fresh)) { ok = false; run.why = "aggregate_or_detached_event_changed_before_add"; }

@@ -98,6 +98,38 @@ def needs_plan(points,repeat,replace):
     return any(getattr(p,"ramp",None) or getattr(p,"curve",None) or isinstance(_automation_position(p.position),ProjectSeconds) for p in points)
 
 
+def _inline_curve(edit):
+    return "insert_curve_v1" in getattr(edit, "extended", ())
+
+
+def _wire_shape(edit, point, fields):
+    # The match constraint is local, never serialized in a tool result.
+    if not getattr(point, "curve", None) or not _inline_curve(edit):
+        return ""
+    args = D.curve_fields(point)
+    try:
+        controls = pack("3f", *point.bezier_xyw) if point.curve == "bezier" else None
+    except (OverflowError, StructError) as exc:
+        raise ValueError("Bezier coordinates must fit the native float format.") from exc
+    fields["_curve_match"] = (point.curve, controls)
+    return "," + ",".join(args)
+
+
+def _seen_shape(row):
+    curve = (row or {}).get("curve")
+    if not isinstance(curve, dict):
+        return None
+    kind = curve.get("shape")
+    if kind in ("hold", "linear"):
+        return (kind, None)
+    if kind == "bezier":
+        try:
+            return (kind, pack("3f", *(curve[k] for k in "xyw")))
+        except (KeyError, TypeError, ValueError, OverflowError, StructError):
+            return None
+    return None
+
+
 def check_new_rows(edit,plan):
     # Newly inserted events do not have user-addressable IDs until apply.
     # With identical payloads and different shapes the receipt's ID set
@@ -106,6 +138,12 @@ def check_new_rows(edit,plan):
     for i,(p,k,t,ch,a,b) in enumerate(plan):
         if k!="cc":
             D._need(edit,"f_insert",k)
+        if _inline_curve(edit):
+            # The new event is identified by its own curve during the
+            # insertion. The legacy second pass needs an unambiguous ID.
+            if p.curve is not None and k not in ("cc","pitch_bend","pressure","poly_pressure"):
+                raise ValueError("Only CC, pitch bend and pressure events have a curve.")
+            continue
         if p.curve is not None:
             D._need(edit,"curve",k)
             if k!="cc":
@@ -138,6 +176,7 @@ def _insert(edit,plan):
             match["data1" if k=="program" else "data2"]=value
             if key:
                 match["data1"]=a
+        rows[-1] += _wire_shape(edit, p, match)
         wanted.append((k,match))
         echo.append(P.insertion_summary(p,k,t,ch,a,b))
     return rows,wanted,echo
@@ -241,12 +280,29 @@ def _curve_history202(out,first):
             history["note"]="The insertion was applied. Check its state and current history before undo. Do not replay."
 
 
-def finish_curves(edit,out,reply,plan,checkpoint,*,key="added"):
+def finish_curves(edit,out,reply,plan,checkpoint,*,key="added",inline=False):
     added=out[key]
     wanted=[i for i,(p,*_) in enumerate(plan) if p.curve]
     if not wanted:
         return
     first=_curve_pass202(out,"insert")
+    if inline:
+        # No second write on a disputed or incomplete read. The native
+        # insertion receipt already accounts for the requested shapes.
+        initial = edit._inserted()
+        disputed = []
+        for i in wanted:
+            item = added[i]
+            row = initial.get(item.get("id"))
+            if not _same_shape(plan[i][0], row):
+                item["curve_readback"] = "mismatch" if row else "unavailable"
+                disputed.append(i)
+        out["curves_verified"] = len(wanted) - len(disputed)
+        if disputed:
+            _disputed(out, "The MIDI insertion was applied. Read the affected events before editing again.")
+            out["curve_mismatch_rows"] = disputed
+        _curve_history202(out, first)
+        return
     second=None
     phase="identify_insertions"
     try:
@@ -268,7 +324,7 @@ def finish_curves(edit,out,reply,plan,checkpoint,*,key="added"):
             out["curves_verified"]=len(wanted)
             return
         phase="curve_binding"
-        # 16 c+ and f+ have no curve field. Only a new, still-bound
+        # On a legacy bridge c+ and f+ have no curve field. Only a new, still-bound
         # after-image can authorize c=/f= on the new IDs. The existing
         # native plan checks per-event owner and undo eligibility too.
         next_edit=W._Edit(edit.session,edit.only,edit.part_id,edit.tool)
@@ -358,28 +414,46 @@ def add(mailbox,only,part,points,checkpoint,default_channel,repeat,replace,*,cc)
         raise ValueError("default_channel must be 1..16.")
     tool="midi_add_controls" if cc else "midi_add_lane_points"
     with mailbox.session() as session,W.batch_scope.fresh_reads():
-        edit=W._Edit(session,only,part,tool)
-        axis=_axis(edit)
-        plan=P.add_plan(points,axis,default_channel,repeat,capacity=W.MAX_ROWS)
-        pairs,replace=P.replacement_targets(plan,replace)
-        check_new_rows(edit,plan)
-        rows,deleted=P.replacement_rows(_data(edit) if replace else {},pairs,axis,replace)
-        if not cc and deleted:
-            D._need(edit,"f_delete","replace")
-        inserts,wanted,echo=_insert(edit,plan)
-        commands=["x,"+row.event_id for row in rows]+inserts
-        reply=edit.apply(commands,checkpoint)
-        result=edit.result(reply,commands)
-        deleted=_removed(edit,result,deleted)
-        if result["status"]!="applied":
-            return _shape(result,"added",[])
-        out=W._check_assigned(_shape(result,"added",_actual(edit,wanted,echo)))
-        out.update(deleted_ids=deleted,inserted_count=len(plan),insert_status="applied",
-                   bezier_default_indices=P.defaults([p for p,*_ in plan]))
-        W._outside(edit,out,[r.get("id") for r in out["added"]])
-        ids=(out.get("outside_part") or {}).get("ids") or ()
-        rows=[r for r in out["added"] if r.get("id") in ids]
-        finish_curves(edit,out,reply,plan,checkpoint)
-        if ids:                                 # the curve pass may renew the IDs
-            out["outside_part"]["ids"]=[r["id"] for r in rows]
-        return out
+        from .host16_midi_scope import PointGap483
+        try:
+            edit=W._Edit(session,only,part,tool)
+        except PointGap483 as gap:
+            return fill_points483(gap.target, points, default_channel, tool, checkpoint, repeat)
+        plan=P.add_plan(points,_axis(edit),default_channel,repeat,capacity=W.MAX_ROWS)
+        return _apply_plan483(edit,plan,checkpoint,cc=cc,replace=replace)
+
+
+def fill_points483(target,points,default_channel,tool,checkpoint,repeat):
+    from .host16_phrase482 import create_and_insert
+    from . import host16_reads as R
+    plan=P.add_plan(points,_axis(target),default_channel,repeat,capacity=W.MAX_ROWS)
+    ticks=[row[2] for row in plan]
+    target.track_label=R._name(R._tracks(target.tree)[target.owner]) or target.query.track
+    return create_and_insert(target,(),None,ticks,default_channel,None,checkpoint,
+                             point_plan=plan, tool=tool)[0]
+
+
+def _apply_plan483(edit,plan,checkpoint,*,cc,replace=None):
+    axis=_axis(edit)
+    pairs,replace=P.replacement_targets(plan,replace)
+    check_new_rows(edit,plan)
+    rows,deleted=P.replacement_rows(_data(edit) if replace else {},pairs,axis,replace)
+    if not cc and deleted:
+        D._need(edit,"f_delete","replace")
+    inserts,wanted,echo=_insert(edit,plan)
+    commands=["x,"+row.event_id for row in rows]+inserts
+    reply=edit.apply(commands,checkpoint)
+    result=edit.result(reply,commands)
+    deleted=_removed(edit,result,deleted)
+    if result["status"]!="applied":
+        return _shape(result,"added",[])
+    out=W._check_assigned(_shape(result,"added",_actual(edit,wanted,echo)))
+    out.update(deleted_ids=deleted,inserted_count=len(plan),insert_status="applied",
+               bezier_default_indices=P.defaults([p for p,*_ in plan]))
+    W._outside(edit,out,[r.get("id") for r in out["added"]])
+    ids=(out.get("outside_part") or {}).get("ids") or ()
+    rows=[r for r in out["added"] if r.get("id") in ids]
+    finish_curves(edit,out,reply,plan,checkpoint,inline=_inline_curve(edit))
+    if ids:                                 # the curve pass may renew the IDs
+        out["outside_part"]["ids"]=[r["id"] for r in rows]
+    return out

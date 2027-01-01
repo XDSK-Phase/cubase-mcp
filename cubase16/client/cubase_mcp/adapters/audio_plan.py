@@ -88,6 +88,12 @@ def plannable(tool: str, args: dict[str, Any]) -> bool:
                 return False
         if action not in PLAN_AUDIO_ACTIONS or args.get("repeat") is not None or args.get("right_event") is not None:
             return False
+        if action in ("set_fades", "set_properties") and not any(
+                args.get(k) is not None for k in ("fade_in_seconds", "fade_out_seconds", "muted", "gain_db")):
+            return False
+        if ((action == "set_fades" and (args.get("gain_db") is not None or args.get("muted") is not None))
+                or (action == "set_properties" and (args.get("fade_in_seconds") is not None or args.get("fade_out_seconds") is not None))):
+            return False
         if isinstance(event, list):
             return action in ("set_fades", "set_properties") and bool(event) and all(isinstance(e, str) for e in event)
         if not isinstance(event, str):

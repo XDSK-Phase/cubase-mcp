@@ -186,6 +186,7 @@ def transform_midi_notes(
     start_tick: Tick | None = None,
     end_tick: Tick | None = None,
     checkpoint: Callable[[], None] | None = None,
+    preview_strum: bool = False,
 ) -> TransformNotesResult:
     """Compute musical note transforms in Python and apply atomically via edit_midi_notes_batch_native_planned."""
     from ..core.host import map_ticks
@@ -193,6 +194,8 @@ def transform_midi_notes(
     from ..core import midi_fast  # build 52: ONE read_midi_parts (rows + origin) and ONE engine request in ticks
     engine = getattr(session, "transform_engine", None)   # R20-C: the Cubase 16 row edit (core/host16_writes.py)
     midi_fast = engine or midi_fast
+    if preview_strum and (params.action != "strum" or engine is None):
+        raise ValueError("Only a Cubase 16 strum plan can be previewed here.")
     stretch = params.action == "scale_length" and (params.anchor is not None or params.include_controllers)
     controllers: list[tuple[str, float]] = []
     snap = None
@@ -226,7 +229,7 @@ def transform_midi_notes(
         targets.append((row, p_start, float(row["stored_length_native"])))
 
     targets.sort(key=lambda item: (item[1], item[0]["note_pitch"], item[0]["event_id"]))
-    if not targets:
+    if not targets and not preview_strum:
         return TransformNotesResult(
             part_id=part.id,
             action=params.action,
@@ -377,7 +380,9 @@ def transform_midi_notes(
     elif params.action == "fixed_length":
         if params.duration_beats is None or not math.isfinite(params.duration_beats) or params.duration_beats <= 0:
             raise ValueError("fixed_length requires positive duration_beats.")
-        target_dur = max(1.0, round(params.duration_beats * grid.ppq))
+        target_dur = params.duration_beats * grid.ppq
+        if engine is None:
+            target_dur = max(1.0, round(target_dur))
         for row, p_start, dur in targets:
             if abs(target_dur - dur) <= 1e-6:
                 continue
@@ -401,12 +406,18 @@ def transform_midi_notes(
     elif params.action == "strum":
         strum_meta: dict = {}
         extra["chords"] = _plan_strum(params, grid, targets, planned_ticks, ticks_to_map, summary_out=strum_meta)
+        if preview_strum:
+            return _preview_strum472(part.id, targets, planned_ticks, strum_meta, extra["chords"], engine.edit)
 
     elif params.action == "scale_length":
         if not math.isfinite(params.factor) or params.factor <= 0:
             raise ValueError("scale_length requires positive factor.")
         for row, p_start, dur in targets:
-            new_dur = max(1.0, round(dur * params.factor))
+            if params.factor == 1.0:
+                continue
+            new_dur = dur * params.factor
+            if engine is None:
+                new_dur = max(1.0, round(new_dur))
             if abs(new_dur - dur) <= 1e-6:
                 continue
             st_key = round(p_start) if abs(p_start - round(p_start)) < 1e-6 else p_start
@@ -687,3 +698,26 @@ def _plan_strum(params: NoteTransformParams, grid: ScoreGrid, targets: list, pla
             spread_ticks_max=max(chord_spreads) if (notes_moved and chord_spreads) else 0,
         )
     return count
+
+
+def _preview_strum472(part_id, targets, plans, summary, chords, edit):
+    """The same timing plan that would be sent for ordinary strum. No native Apply or Reset."""
+    notes = {row["event_id"]:(row,start,duration) for row,start,duration in targets}
+    planned = []
+    for key, _, velocity, start, end, _ in plans:
+        row, begin, length = notes[key]
+        if start is not None:
+            edit.local(start, f"note {key}")
+        start = begin if start is None else start
+        end = begin + length if end is None else end
+        if end <= start:
+            raise ValueError(f"Note {key} must end after its start.")
+        before_v = int(row["note_velocity_projection"])
+        planned.append({"id":key, "pitch":int(row["note_pitch"]),
+                        "project_start_tick":start, "project_end_tick":end,
+                        "duration_ticks":end-start, "velocity":before_v if velocity is None else velocity,
+                        "start_delta_ticks":start-begin, "end_delta_ticks":end-(begin+length)})
+    return dict(status="preview", preview=True, action="strum", strum_method="note_timing",
+                timing_basis="project_ticks", part_id=part_id, matched_note_count=len(targets),
+                planned_count=len(planned), planned=planned, chords=chords, strum_summary=summary,
+                changed_count=0, changed=[], submitted=False, writes_performed=0, batches=[])

@@ -555,10 +555,11 @@ static bool owns(const char* op,size_t n) {
            (n==sizeof("inspect_audio_event_properties")-1 && !memcmp(op,"inspect_audio_event_properties",n));
 }
 static void features(FILE* f) {
-    fprintf(f,",\"audio_event_features\":{\"typed_properties\":true,\"geometry_read\":true,"
+    const bool childEdits465=audioEditEnabled() && audioEventTokenServed();
+    fprintf(f,",\"audio_event_features\":{\"typed_properties\":true,\"geometry_read\":true,\"fade_properties_v1\":true,"
         "\"event_own_text\":true,\"formal_seconds\":%s,\"clip_statistics\":%s,\"write_token\":%s,"
-        "\"formal_read_level\":2,\"host_verified_on_build\":false,\"clip_frame_v1\":%s,\"bounds_write_token\":%s,\"part_child_properties\":%s,\"direct_property_page\":%u}",jb(formalOpen() && audioEventTokenServed()),jb(formalOpen()),jb(clipOpen()),jb(audioEventTokenServed()),jb(formalOpen() && audioEventTokenServed()),jb(audioEditEnabled() && audioEventTokenServed()),
-        audioEditEnabled() && audioEventTokenServed() ? host16_audio_edit::kDirectProperties : 0u);
+        "\"formal_read_level\":2,\"host_verified_on_build\":false,\"clip_frame_v1\":%s,\"bounds_write_token\":%s,\"part_child_properties\":%s,\"part_child_replace_clip\":%s,\"direct_property_page\":%u}",jb(formalOpen() && audioEventTokenServed()),jb(formalOpen()),jb(clipOpen()),jb(audioEventTokenServed()),jb(formalOpen() && audioEventTokenServed()),jb(childEdits465),jb(childEdits465),
+        childEdits465 ? host16_audio_edit::kDirectProperties : 0u);
 }
 static void report(FILE* f,bool* stageOk) {
     const bool timeOk=freport(f,"audio_parent_time",formalTable,pins::kFormalStages);

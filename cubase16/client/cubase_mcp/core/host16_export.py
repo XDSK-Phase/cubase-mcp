@@ -1235,7 +1235,7 @@ def _finish_print(host, out) -> None:
         out["warning"] = " ".join(warnings)
 
 
-def print_track(studio, source, *, start=None, end=None, start_seconds=None, length_seconds=None, sample_rate=48000,
+def print_track(studio, source, *, start=None, end=None, start_seconds=None, length_seconds=None, sample_rate=None,
                 bit_depth="24", render_type=None, mute_source_events=True, file_stem=None, channel=None, track=None,
                 checkpoint=None, directory=None, **_):
     if start_seconds is not None:
@@ -1253,8 +1253,21 @@ def print_track(studio, source, *, start=None, end=None, start_seconds=None, len
                 raise BridgeError(f"Nothing was written: export {job} is still running, and a dry print would change the channel it may be rendering. "
                                   f"Poll audio_export_render(action='mixdown_poll', job_id={job}) until terminal, then print.", outcome="not_submitted")
     host = _Print16(studio, source, kind)
-    host.ask = dict(sample_rate=sample_rate, bit_depth=bit_depth, mute_source=mute_source_events, render_type=kind)
+    host._explicit_export_rate456 = sample_rate is not None
+    host.ask = dict(sample_rate=48000 if sample_rate is None else sample_rate,
+                    bit_depth=bit_depth or "24", mute_source=mute_source_events, render_type=kind)
     out = _run_print(studio, host, start, end, checkpoint)
+    if isinstance(out.get("sample_rate"), dict):
+        out["sample_rate"]["requested"] = sample_rate
+        if sample_rate is None:
+            out["sample_rate"].pop("why", None)
+        elif out.get("exported_file") and (out.get("steps") or {}).get("rate_trials"):
+            # An import can use a converted copy. Keep the exported file's
+            # independently reported format distinct from the new event.
+            last = out["steps"]["rate_trials"][-1]
+            if last.get("converted_from") == out["exported_file"] and last.get("exported_rate"):
+                out["sample_rate"]["exported_hz"] = last["exported_rate"]
+                out["sample_rate"]["why"] = "The exported WAV is kept. The imported copy uses the project rate."
     if unused := _not_used(file_stem=file_stem, length_seconds=length_seconds, end=replaced):
         out["not_used"] = {**unused, "why": "The file is named after the track and range. length_seconds needs a start and goes before end."}
     if track is None and channel is not None:
@@ -1299,6 +1312,26 @@ def _run_print(studio, host, start, end, checkpoint):
     return out
 
 
+def _musical_render455(s, tree, node, ref, unused):
+    # This native operation renders every Part separately. Do not replace a
+    # request for a window in time, a channel print, or the sound of a Stack.
+    if node.get("native_class_family") not in ("native_instrument_track_event", "native_midi_track_event"):
+        return False
+    flags = (s.only.status.get("read_chain") or {}).get("project_features") or {}
+    if flags.get("native_render_music_v1") is not True:
+        return False
+    if any(unused.get(k) is not None for k in ("start", "end", "start_seconds", "length_seconds", "file_stem")):
+        return False
+    from .host16_features import stack_roles
+    roles, incomplete = stack_roles(tree)
+    if ref in roles:
+        return False
+    if incomplete or "instrument_stacks" not in tree:
+        # An unrelated unknown folder cannot contain a top-level source.
+        return len(node.get("event_path") or ()) == 1
+    return True
+
+
 def _render_in_place(v, *, track, channel, directory, render_type, mute_source_events, auto_retain, sample_rate,
                      project_id, checkpoint, **unused):
     from . import host16_reads as R
@@ -1306,14 +1339,17 @@ def _render_in_place(v, *, track, channel, directory, render_type, mute_source_e
     from ..adapters.export_ops import run_render_in_place
     asked = track or channel
     if not asked:
-        raise ValueError("action='render_in_place' requires track (Audio track ID/name).")
+        raise ValueError("action='render_in_place' requires a source track ID or name.")
     with v.mailbox.session() as s:
         if project_id is not None and s.project.id != project_id:
             raise ValueError(f"Nothing was written: project_id {project_id!r} is not the active project ({s.project.id!r}).")
         tree = s.tree()
         ref = F16._track_refs(s, [asked], tree=tree)[0]
         node = R._tracks(tree)[ref]
-        if "audio" not in str(node.get("native_class_family")):
+        music = (track is not None and channel is None and sample_rate is None
+                 and unused.get("bit_depth") in (None, "32f")
+                 and _musical_render455(s, tree, node, ref, unused))
+        if not music and "audio" not in str(node.get("native_class_family")):
             if render_type is not None and render_type not in SIGNAL:
                 raise ValueError("Choose a render_type from " + ", ".join(SIGNAL))
             source = PrintSource(v, s, tree, ref, node, asked)
@@ -1340,14 +1376,27 @@ def _render_in_place(v, *, track, channel, directory, render_type, mute_source_e
                 _drop(created)
         out["sample_rate"] = {"requested": sample_rate, "actual": "project rate"}
         out["range"] = "full_source"
-        if ignored := _not_used(**unused):
+        if music:
+            out.update(render_path="native_musical_parts", source_kind=node["native_class_family"])
+        products = out.get("product_files")
+        if isinstance(products, list) and products:
+            rates = [item["wav"].get("sample_rate") for item in products
+                     if isinstance(item, dict) and isinstance(item.get("wav"), dict)]
+            if len(rates) == len(products) and all(type(r) is int and r > 0 and r == rates[0] for r in rates):
+                out["sample_rate"]["observed_hz"] = rates[0]
+        if unused.get("bit_depth") == "32f":
+            unused.pop("bit_depth")
+        ignored = {k: x for k, x in unused.items() if x is not None}
+        if sample_rate is not None and sample_rate != out["sample_rate"].get("observed_hz"):
+            ignored["sample_rate"] = sample_rate
+        if ignored:
             out["not_used"] = {**ignored, "why": _WHOLE}
         if directory is None:
             out["defaults_used"] = {"directory": folder}
         return out
 
 
-def run(v, action, *, directory=None, file_stem=None, sample_rate=48000, bit_depth="24", channel=None, channels=None,
+def run(v, action, *, directory=None, file_stem=None, sample_rate=None, bit_depth=None, channel=None, channels=None,
         start=None, end=None, start_seconds=None, length_seconds=None, auto_verify=True, job_id=None, status_token=None,
         project_id=None, expect_sound=None, track=None, render_type=None, mute_source_events=True, auto_retain=True,
         receipt=None, checkpoint=None, _signal_path=None, channel_limit=None, stop_after_request_id=None):
@@ -1364,7 +1413,8 @@ def run(v, action, *, directory=None, file_stem=None, sample_rate=48000, bit_dep
     if action == "mixdown_start":
         if status_token is not None:
             validate_token(status_token)
-        return _mixdown(v, status_token=status_token, directory=directory or None, file_stem=file_stem, sample_rate=sample_rate, bit_depth=bit_depth,
+        return _mixdown(v, status_token=status_token, directory=directory or None, file_stem=file_stem,
+                        sample_rate=48000 if sample_rate is None else sample_rate, bit_depth="24" if bit_depth is None else bit_depth,
                         channel=channel, channels=channels, channel_limit=channel_limit, start=start, end=end, start_seconds=start_seconds,
                         length_seconds=length_seconds, auto_verify=auto_verify, project_id=project_id,
                         expect_sound=expect_sound, track=track, render_type=render_type, checkpoint=checkpoint)

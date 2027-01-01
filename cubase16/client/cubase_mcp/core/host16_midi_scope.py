@@ -16,6 +16,13 @@ class Query:
     track: str | None
     at: object = None
     first: tuple = ()
+    fill_gap: bool = False
+
+
+class PointGap483(Exception):
+    """Only emitted for a confirmed first-point miss, before the MIDI write."""
+    def __init__(self, target):
+        self.target = target
 
 
 def route(name, args, kwargs):
@@ -35,7 +42,7 @@ def route(name, args, kwargs):
             if not points:
                 raise ValueError("Provide at least one MIDI point.")
             first = tuple(p.position if hasattr(p,"position") else p["position"] for p in points)
-        opts["part"] = Query(part, track, at, first)
+        opts["part"] = Query(part, track, at, first, bool(first) and opts.get("replace") is None)
     return opts
 
 
@@ -101,7 +108,7 @@ def _described(session, only, project, candidates, matches):
                f"end_tick={b.get('project_end_tick')})")
 
 
-def _identify(session, only, candidates, when, project, q, *, native_score=False, marked298=False, score_siblings303=False, edit=False):
+def _identify(session, only, candidates, when, project, q, *, native_score=False, marked298=False, score_siblings303=False, edit=False, fill_gap=False):
     refs = list(candidates)
     if len(refs) == 1:
         # The edit/read already fetches this Part. Verify its bounds there.
@@ -131,11 +138,15 @@ def _identify(session, only, candidates, when, project, q, *, native_score=False
                 frame = R.read_bounds_only(session, only, project, batch, paths)
             else:
                 frame = R.read_parts(session, batch, only, ":from=t:0:to=t:1" + suffix)
+            if fill_gap and [r.get("part_id") for r in frame["parts"]] != batch:
+                _reject("Incomplete or changed MIDI Part bounds.")
             for entry in frame["parts"]:
                 if _covers(entry, when):
                     matches[entry["part_id"]] = entry
     matches = _name_matches(matches, candidates, q)
     if not matches:
+        if fill_gap:
+            return None, None
         _reject("No existing MIDI Part covers part_at. The end is exclusive.")
     if len(matches) != 1:
         if marked298 and when is None:
@@ -170,7 +181,15 @@ class Target:
         # A track/position qualifies the selected Part. A different Part with
         # the literal name "@selected" must never replace that target.
         selected302 = selected_read302 and not edit and scope == "part" and q.part == "@selected"
-        if selected302:
+        self.fill_gap = False
+        if edit and q.fill_gap:
+            from .host16_part_create import available
+            self.fill_gap = (available(only, "part_create", (), {}) and
+                             only.status["read_chain"]["midi_features"].get("expected_part") is True)
+        if self.fill_gap:
+            self.session, self.only = session, only
+            self.owner, self.candidates = _scoped_catalog(self.tree, project, q.track, allow_empty=True)
+        elif selected302:
             # Resolve globally before track/time qualification. A second selected
             # Part outside the requested track must not be silently ignored.
             _, parts = R._midi_parts(self.tree, project)
@@ -205,7 +224,10 @@ class Target:
                                                native_score=native_score, marked298=True)
         else:
             self.ref, self.initial = _identify(session, only, self.candidates, self.when, project, q,
-                                               native_score=native_score, score_siblings303=edit and score_siblings303, edit=edit)
+                                               native_score=native_score, score_siblings303=edit and score_siblings303,
+                                               edit=edit, fill_gap=self.fill_gap)
+            if self.ref is None and self.fill_gap:
+                raise PointGap483(self)
         self.node = self.candidates[self.ref]
         if edit and q.part:
             from .host import Part
@@ -222,6 +244,8 @@ class Target:
         if self.when is not None and not _covers(entry, self.when):
             if self.initial is not None:
                 _reject("The MIDI Part no longer covers the requested position.")
+            if self.fill_gap:
+                raise PointGap483(self)
             # A single match is read once. Nothing established it ever covered
             # this position, so its current bounds are more useful than a retry.
             b = R._bounds(entry)

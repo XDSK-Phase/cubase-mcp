@@ -169,7 +169,7 @@ def _directory310(s, *, scoped_send=False):
 class Mixer:
     """The channels of the active project for one call."""
 
-    def __init__(self, s, *, controls_only=None) -> None:
+    def __init__(self, s, *, controls_only=None, send_bindings=False) -> None:
         self.s, self.project = s, s.project
         # Plug-in scope, insert digest and mixdown targets use the full channel order,
         # active controls and identity, but no send slots. The additional
@@ -178,10 +178,13 @@ class Mixer:
                 "plugin_load", "plugin_remove", "plugin_slot_control", "plugins_read_slots",
                 "plugin_parameters_read", "plugin_parameters_set", "instrument_preset_load",
                 "automation_read", "automation_edit",
+                "channel_strip_read", "channel_strip_edit",
                 "audio_export_render(mixdown_start)"):
             controls_only = R._directory_controls310(s.only)
         if controls_only:
             self.frame, self.state = R._mixer_frame(s.real, s.project, s.only, "inspect_mixer_controls_state")
+        elif send_bindings:
+            self.frame, self.state = R._mixer_frame(s.real, s.project, s.only, send_bindings=True)
         else:
             self.frame, self.state = R._mixer_frame(s.real, s.project, s.only)
         self.channels = self.state["channels"]
@@ -1689,10 +1692,31 @@ def _routing_readout(only, state: dict) -> dict:
     return state
 
 
+def _assigned_label458(row):
+    """The verified after-menu belongs to this exact setter, never a cached preflight."""
+    if row.get("binding_and_cache_stable") is not True:
+        return None, False
+    name = row.get("current_display")
+    if row.get("current_matched_in_cache") is True and isinstance(name, str) and name:
+        return name, False
+    # The integer may settle before the menu checkmark. Take a unique enabled
+    # label from this frame by ID just like the independent routing reader.
+    options = row.get("options")
+    if (row.get("native_ID_mode") is True and row.get("cache_truncated") is False
+            and isinstance(options, list)):
+        hits = [item.get("display_name") for item in options
+                if isinstance(item, dict) and item.get("kind") == "item"
+                and item.get("selectable") is True and type(item.get("native_id")) is int
+                and item["native_id"] == row["native_current_id"]]
+        if len(hits) == 1 and isinstance(hits[0], str) and hits[0]:
+            return hits[0], True
+    return None, False
+
+
 def routing_set(s, channel: str, route: str, destination: str, number: int | None, match, *, prepare: bool,
                 checkpoint=None, native_owners=None, expected_bus_id=None, expected_current=None,
                 preset_bus_check=None) -> dict:
-    """One assignment against the menu just read, then an independent read of the route. The result is 15's."""
+    """One assignment against the menu just read. Reuse its observed route when available."""
     if route not in ("input", "output", "send"):
         raise BridgeError("Use input, output or send for the mixer route.", outcome="not_submitted")
     if (route == "send") is (number is None):
@@ -1733,7 +1757,8 @@ def routing_set(s, channel: str, route: str, destination: str, number: int | Non
     if not all(type(i) is int and -2**31 <= i < 2**31 for i in (now, target)):
         raise BridgeError("An exact integer bus ID is required. No assignment was sent.", outcome="not_submitted")
     before = {"id": current["id"], "name": current.get("name") or next((c["name"] for c in offered if c["native_id"] == now), None)}
-    out = {"status": "no_change", "route_id": rid, "before": before, "current": before, "request_id": None, "error": None,
+    out = {"project_id": s.project.id, "channel_id": ch,
+           "status": "no_change", "route_id": rid, "before": before, "current": before, "request_id": None, "error": None,
            "menu_prepared": state["menu_prepared"], "menu_request_id": state.get("menu_request_id"), "choice_id": choice_id}
     for key in ("refresh_deferred", "witness_send_number", "witness_channel_id", "send_witness_checks"):
         if key in state:
@@ -1743,6 +1768,7 @@ def routing_set(s, channel: str, route: str, destination: str, number: int | Non
     if peer:
         out.update(bus_owner_track_id=f"{s.project.id}.{peer[1][0]}", bus_owner_check="observed")
     if target == now:
+        out["current_native_id"] = now
         return out
     if state.get("truncated") is not False:
         raise BridgeError("Cubase did not return an untruncated routing menu. Nothing was changed.",
@@ -1781,23 +1807,6 @@ def routing_set(s, channel: str, route: str, destination: str, number: int | Non
         out["original_destination_restorable"] = (out["original_destination_restorable"]
                                                     and reply["original_destination_restorable"])
     out.update(status="unknown", current=None, request_id=None if reply.get("id") is None else str(reply["id"]))
-    try:
-        observed = _routing(s, mixer, ch, route, number)
-        actual = observed["current"]
-        after = actual["native_id"]
-    except (BridgeError, ValueError, KeyError, TypeError) as exc:
-        out.update(result_unknown=True, automatic_retry_allowed=False)
-        out["error"] = f"The assignment outcome is unknown. Independent routing read failed: {exc}"
-        return out
-    label = actual.get("name")
-    if label is None:
-        # Cubase sometimes updates the integer before the menu checkmark.
-        # Show a unique label from the independent observation, never from the old menu.
-        hits = [r.get("name") for r in observed.get("choices", ()) if r.get("native_id") == after]
-        if len(hits) == 1 and hits[0]:
-            label = hits[0]
-            out["current_name_source"] = "observed_menu_id"
-    out["current"] = {"id": f"{rid}/{after}", "name": label}
     old, new = reply.get("before"), reply.get("after")
     key = f"Sends[{slot}]:outputBus" if route == "send" else route + "Bus"
     # Earlier 16 builds reported the route owner's history guard and explicitly
@@ -1811,13 +1820,13 @@ def routing_set(s, channel: str, route: str, destination: str, number: int | Non
         owner_proved = (reply.get("known_MIDI_unchanged") is True or
                         ("known_MIDI_unchanged" in reply and reply["known_MIDI_unchanged"] is None
                          and reply.get("known_MIDI_why") == "not_read_a_routing_change_touches_no_MIDI_data"))
-    if (reply.get("ok") is True and reply.get("submitted") is True and reply.get("formal_integer_setter_called") is True
+    confirmed = (reply.get("ok") is True and reply.get("submitted") is True and reply.get("formal_integer_setter_called") is True
             and owner_proved and reply.get("result_unknown") is False and reply.get("effect_verified") is True
             and reply.get("operation") == ASSIGN and reply.get("active_root") == p.root
             and type(reply.get("id")) is int and 0 < reply["id"] < 2**64
             and type(reply.get("pid")) is int and reply["pid"] == p.pid
             and type(reply.get("thread")) is int and reply["thread"] == p.thread
-            and type(reply.get("slot")) is int and type(after) is int
+            and type(reply.get("slot")) is int
             and all(type(reply.get(k)) is int and -2**31 <= reply[k] < 2**31
                     for k in ("expected_before_ID", "requested_ID", "actual_accepted_ID"))
             and reply.get("track_id") == mixer.native(ch) and reply.get("route") == route and reply.get("slot") == slot
@@ -1825,7 +1834,37 @@ def routing_set(s, channel: str, route: str, destination: str, number: int | Non
             and isinstance(old, dict) and isinstance(new, dict) and old.get("key") == new.get("key") == key
             and type(old.get("native_current_id")) is int and type(new.get("native_current_id")) is int
             and old.get("option_tree_token") == state["option_tree_token"] and old.get("native_current_id") == now
-            and new.get("native_current_id") == after == target):
+            and new.get("native_current_id") == target and not O.uncertain(reply)
+            and reply.get("active_project_changed") is not True)
+    # The assignment already read back the binding, owner, ID and after-menu.
+    # A later read can represent a different edit. Keep it for incomplete
+    # replies and legacy labels, never as a substitute for assignment proof.
+    label, by_id = (_assigned_label458(new) if confirmed and reply.get("same_route_owner_verified") is True
+                    else (None, False))
+    if label is not None:
+        after = new["native_current_id"]
+        if by_id:
+            out["current_name_source"] = "observed_menu_id"
+    else:
+        try:
+            observed = _routing(s, mixer, ch, route, number)
+            actual = observed["current"]
+            after = actual["native_id"]
+        except (BridgeError, ValueError, KeyError, TypeError) as exc:
+            out.update(result_unknown=True, automatic_retry_allowed=False)
+            out["error"] = f"The assignment outcome is unknown. Independent routing read failed: {exc}"
+            return out
+        label = actual.get("name")
+        if label is None:
+            # Cubase sometimes updates the integer before the menu checkmark.
+            # Show a unique label from the independent observation, never from the old menu.
+            hits = [r.get("name") for r in observed.get("choices", ()) if r.get("native_id") == after]
+            if len(hits) == 1 and hits[0]:
+                label = hits[0]
+                out["current_name_source"] = "observed_menu_id"
+    out["current"] = {"id": f"{rid}/{after}", "name": label}
+    if confirmed and type(after) is int and after == target:
+        out["current_native_id"] = after
         out["status"] = "applied"
         if source:
             out.update(_source_report(s.project.id, source))
@@ -1851,7 +1890,7 @@ def send_read(s, channel: str, number: int, *, mixer: Mixer | None = None, ch: s
     return dedicated_send(s, mixer, ch, number, routing)
 
 
-def _first_send_values(mixer, ch, slot, steps, scope):
+def _first_send_values(mixer, ch, slot, steps, scope, *, destination=None):
     """Pin each requested raw value before the first setter. Never infer a fader from the displayed dB."""
     from .host16_mixer_cells import sends
     frame = getattr(mixer, "frame", None)
@@ -1861,11 +1900,19 @@ def _first_send_values(mixer, ch, slot, steps, scope):
     row = next((r for r in frame.get("channels") or () if r["track_id"] == native), {})
     # The existing census has on/volume/pre. P4 menus carry the same trio and no pan.
     # Decode just this slot, with no implicit fallback reads of unrelated controls.
-    seen = sends(row, None, number=slot + 1) or {}
+    # Reuse the send frame already taken for the controls. A local bus token or
+    # stale display name alone never proves that the destination changed.
+    bound = (destination is not None and frame.get("send_bindings_v1") is True
+             and frame.get("same_project_verified") is True and frame.get("two_walks_identical") is True)
+    seen = sends(row, None, number=slot + 1, channel_id=ch if bound else None) or {}
     if seen.get("error"):
         raise BridgeError(f"Cannot bind send {slot + 1} of {ch} ({seen['error']}). No setter sent.",
                           outcome="not_submitted")
     item = (seen.get("slots") or [{}])[0]
+    if (bound and item.get("destination_id_binding_verified") is True
+            and item["destination"]["native_id"] != destination):
+        raise BridgeError("The send destination changed after routing. No send controls were written.",
+                          outcome="not_submitted")
     issues = item.get("control_issues", {})
     expected = {}
     for index, (name, field, _) in enumerate(steps):
@@ -1914,10 +1961,19 @@ def send_undo(out):
     return result
 
 
-def send_edit(s, channel: str, number: int, *, enabled, level_db, pre_fader, pan, priority_answer, checkpoint=None) -> dict:
+def send_edit(s, channel: str, number: int, *, enabled, level_db, pre_fader, pan, priority_answer,
+              checkpoint=None, routing=None) -> dict:
     slot = _slot(number)
-    mixer = Mixer(s)
+    routed = routing or {}
+    destination = routed.get("current_native_id")
+    chain = (getattr(getattr(s, "only", None), "status", None) or {}).get("read_chain") or {}
+    flags = chain.get("mixer_write") or {}
+    bindings = destination is not None and flags.get("send_bindings_v1") is True
+    mixer = Mixer(s, send_bindings=True) if bindings else Mixer(s)
     ch, source = mixer.resolve_edit(channel)
+    if routed.get("channel_id") and routed["channel_id"] != ch:
+        raise BridgeError("The routed track now feeds a different mixer channel. No send controls were written.",
+                          outcome="not_submitted")
     scope = {"source": source} if source else {}
     if level_db is not None and bool(mixer.get(ch, "readEnable", **scope)["raw"]):
         hit = mixer.curve(ch, f"send{slot}_level", channel, **scope)      # 15 does not look at Write for a send
@@ -1931,7 +1987,8 @@ def send_edit(s, channel: str, number: int, *, enabled, level_db, pre_fader, pan
         steps.append(("pre_fader", "send_pre", pre_fader))
     if pan is not None:
         steps.append(("pan", "send_pan", pan))
-    expected = _first_send_values(mixer, ch, slot, steps, scope)
+    expected = _first_send_values(mixer, ch, slot, steps, scope, destination=destination)
+    scoped = destination is not None and flags.get("send_destination_scope_v1") is True
     channels = [c for c in getattr(mixer, "channels", ()) if c["id"] == ch]
     wanted = [(ch, field) for _, field, value in steps
               if field == "send_volume" or expected.get(field) is None or _f32(expected[field]) != _f32(float(value))]
@@ -1949,6 +2006,10 @@ def send_edit(s, channel: str, number: int, *, enabled, level_db, pre_fader, pan
         out.update(_source_report(mixer.project.id, source))
     for index, (name, field, value) in enumerate(steps):
         guard = {**scope, "expected_raw": expected.get(field)}
+        # Existing native SendScope covers gain and enable only. Keep pre/post
+        # and pan on their own setter protocol and do not add any menu reads.
+        if scoped and field in ("send_volume", "send_on"):
+            guard["send_scope"] = (destination, None)
         if blocked is not None:
             guard["refuse_change"] = blocked
         try:

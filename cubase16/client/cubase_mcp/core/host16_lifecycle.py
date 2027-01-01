@@ -1036,7 +1036,7 @@ def _close_document(studio, port, answer, *, target_root, attachment, checkpoint
     return result
 
 
-def _close(port, answer, *, sandbox, target_root, attachment, checkpoint, unsaved, wait_seconds, clock, delay, before_quit=False):
+def _close(port, answer, *, sandbox, target_root, attachment, checkpoint, unsaved, wait_seconds, clock, delay, before_quit=False, quit_origin460=None):
     """project_close. One message, then observation only. The reply has the members of 15 (facade.py:14907-14924).
 
     No record outlives the call: the bridge knows its own unresolved close and ends it by itself (host16_project_close.inc
@@ -1069,13 +1069,19 @@ def _close(port, answer, *, sandbox, target_root, attachment, checkpoint, unsave
             # gone, request-bound discard can join the existing passive wait.
             discarded319 = (probe and trial and unsaved == "discard"
                             and _settled_discard319(port, answer, out["prompts"]))
-            one = (probe and not unloading and reason == "close_registry_read_refused" and not before_quit
+            # Only the original single document already checked by _quit.
+            # No ordinary close or caller with just before_quit=True gains authority.
+            final460 = (probe and before_quit and trial and _ordinary(port) and before.roots == (root,)
+                        and quit_origin460 == _scope(before) and answer.get("target_pid") == b.pid)
+            one = (probe and not unloading and reason == "close_registry_read_refused"
+                   and (not before_quit or final460)
                    and (not out["prompts"] or discarded319) and answer.get("close_snapshot_matched") is True
                    and answer["close_submitted"] is True and type(rid) is int and rid > 0
                    and str(rid) == answer.get("close_request_id") and str(rid) != probe["request_id"]
                    and root in before.roots)
             single_open = before.roots == (root,)
-            if one and discarded319:
+            bounded460 = one and (discarded319 or final460)
+            if bounded460:
                 # WindowsPort uses the operation's MailboxSession. Session16
                 # forwards reads via .real, but does not forward assignments.
                 session319 = getattr(port, "session", None)
@@ -1085,7 +1091,7 @@ def _close(port, answer, *, sandbox, target_root, attachment, checkpoint, unsave
                 earlier319 = getattr(session319, "probe_deadline", None)
                 end319 = until if earlier319 is None else min(until, earlier319)
             if observed is None:
-                if one and discarded319:
+                if bounded460:
                     if not clock() < end319:
                         probe["recheck"] = "registry_wait_expired"
                         raise Refusal("close_observation_timeout")
@@ -1125,12 +1131,12 @@ def _close(port, answer, *, sandbox, target_root, attachment, checkpoint, unsave
                                       "Leave it untouched. Do not repeat the close."}
             if probe:
                 # Only passive project-list observations. Never go back to the loop,
-                # a dialog answer or File|Quit on the strength of this read.
+                # a dialog answer or File|Quit on the strength of this read alone.
                 probe.update(recheck="registry_only", target_listed=root in observed.roots)
                 expected_after = set(before.roots) - {root}
                 if one and observed.roots and set(observed.roots) not in (set(before.roots), expected_after):
                     probe["recheck"] = "open_projects_changed"
-                if one and discarded319 and clock() > end319:
+                if bounded460 and clock() > end319:
                     # A blocking observation can finish after the budget. Keep
                     # its actual project listing, but do not upgrade this result.
                     probe["recheck"] = "registry_wait_expired"
@@ -1608,7 +1614,8 @@ def _quit(port, answer, *, sandbox, checkpoint, unsaved, wait_seconds, clock, de
                 if len(now.roots) == 1 and current.path and unsaved in ("save", "discard"):
                     closed = _close(port, dict(answer, action="close", quit_cubase=False), sandbox=sandbox,
                                     target_root=b.handle(now.active), attachment=attachment, checkpoint=None,
-                                    unsaved=unsaved, wait_seconds=wait_seconds, clock=clock, delay=delay, before_quit=True)
+                                    unsaved=unsaved, wait_seconds=wait_seconds, clock=clock, delay=delay, before_quit=True,
+                                    quit_origin460=_scope(current))
                     if closed.get("outcome") != "closed_verified":
                         return {**closed, "action": "quit", "quit_cubase": True, "quit_submitted": False,
                                 "cubase_exited": False, "close_result": dict(closed)}
@@ -1621,6 +1628,19 @@ def _quit(port, answer, *, sandbox, checkpoint, unsaved, wait_seconds, clock, de
                     port.preflight("quit")
                     now = _sample(port)
                     now.empty()
+                    recheck460 = closed.get("close_observation") or {}
+                    if recheck460.get("recheck") == "empty_hub_verified":
+                        # A new document could have opened and closed since the
+                        # recovered observation. Stay on this same empty epoch.
+                        _need(port.binding == b and _trial_port(port) and _ordinary(port)
+                              and now.epoch == closed.get("scope_epoch_after")
+                              and now.raw.get("trial",False) is b.trial
+                              and str(getattr(port, "close_request", None)) == closed.get("close_request_id")
+                              and _passive_close_read(now.raw) and not _close_read_conflict(b, now.raw)
+                              and type(now.raw.get("id")) is int and now.raw["id"] > 0
+                              and str(now.raw["id"]) not in (closed.get("close_request_id"),
+                                  recheck460.get("request_id"), recheck460.get("recheck_request_id")),
+                              "close_recheck_mismatch")
                     _need(not _host_input(now.raw), "user_took_over_project", user=True)
                     _need(not _host_input(_guard_census(port, now)), "user_took_over_project", user=True)
             port.quit_scope = now

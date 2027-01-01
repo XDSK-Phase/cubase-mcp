@@ -305,7 +305,7 @@ struct Capture {
 struct Snapshot {
     Capture a,b;
     int32_t componentQuery=-1;
-    bool payload=false,shared=false,split=false,repeated=false,stable=false;
+    bool payload=false,shared=false,split=false,repeated=false,stable=false,displayCopy=false;
     char classId[33]{};
     static const char* getCid(Session& s,pl::lc::ClassID& id) {
         const char* why=nullptr;
@@ -348,7 +348,11 @@ struct Snapshot {
         return nullptr;
     }
     void emit(FILE* f) const {
-        const bool raw=payload && repeated && stable;
+        // One instance-bound read supplies a throwaway display formatter. Live
+        // instruments can legitimately serialize different bytes each time.
+        // This mode is never exportable and does not loosen the preset path.
+        const bool raw=displayCopy ? a.comp.available && !a.comp.bytes.empty() : payload && repeated && stable;
+        if (displayCopy) fputs(",\"display_copy\":true",f);
         const bool presetCapable=a.comp.available && !a.comp.bytes.empty() && (a.cont.available || a.cont.unsupported);
         const char* extent=a.comp.available ? (a.cont.available?"component_and_controller":"component_only") :
                            a.cont.available ? "controller_only" : "no_serialized_state";
@@ -358,7 +362,7 @@ struct Snapshot {
         fprintf(f,",\"state_scope\":\"%s\",\"state_chunks\":",extent);a.emit(f,raw);
         fprintf(f,",\"raw_requested\":%s,\"raw_included\":%s,\"repeat_checked\":%s,\"byte_stable\":%s,"
             "\"preset_exportable\":%s,\"second_read\":",jb(payload),jb(raw),jb(repeated),
-            repeated?jb(stable):"null",jb(raw && presetCapable));
+            repeated?jb(stable):"null",jb(!displayCopy && raw && presetCapable));
         if (repeated) b.emit(f,false); else fputs("null",f);
         fputs(",\"audio_verified\":false,\"file_created\":false,\"restorable_verified\":false",f);
     }
@@ -395,7 +399,7 @@ struct Reader {
     }
 };
 // Reuse the PP1 instrument binding and the existing SDK snapshot/program readers.
-// No loading or owner capture. Ordinary instruments retain their existing digest path.
+// No loading or transaction. Ordinary instruments can supply private, non-exportable display data.
 // Only the sampler's bound component can return repeat-checked chunks for a file.
 inline bool ordinaryRead() { return synth_observation::tableServed() && !mx::inst::kInstrumentVerified; }
 struct InstrumentScope : synth_observation::Frame {
@@ -403,10 +407,23 @@ struct InstrumentScope : synth_observation::Frame {
     pv::Result noParameters;
     explicit InstrumentScope(Reader& r) : reader(r) {}
     const char* parse(const char* op,pv::Query& q) {
+        // Accepted only within this scoped primary-instrument reader.
+        // Both owner tokens, the project and the physical slot are checked
+        // before and after exactly as for the existing state digest.
+        constexpr char suffix[]=":display_copy=1";
+        constexpr size_t n=sizeof(suffix)-1;
+        std::string plain;
+        if (!reader.programs && op && strlen(op)>n && strlen(op)<bridge_ceiling::kWireBytes &&
+                !strcmp(op+strlen(op)-n,suffix)) {
+            plain.assign(op,strlen(op)-n);
+            reader.snapshot.displayCopy=true;
+            op=plain.c_str();
+        }
         if (const char* why=reader.parse(op,q)) return why;
+        if (reader.snapshot.displayCopy && reader.snapshot.payload) return "separate_display_copy_required";
         if (q.slot!=pc::kInstrument || q.wire.slot || q.wire.child)
             return "primary_instrument_inspection_only";
-        if (!reader.programs) primary325=reader.snapshot.payload ?
+        if (!reader.programs && !reader.snapshot.displayCopy) primary325=reader.snapshot.payload ?
             PrimaryRead325::SamplerPayload : PrimaryRead325::ValuesOrDigest;
         guard=q.wire.guard; serial=q.serial; sdk=&noParameters;
         return nullptr;

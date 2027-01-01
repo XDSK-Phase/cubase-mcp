@@ -321,6 +321,7 @@ class SoundLibrary:
         self.roots = tuple(Path(r) for r in roots)
         self._snapshot_root = snapshot_dir()  # bound to this catalog, even when another client starts
         self._indexed_folders = set()
+        self._last_folder_page = None
         self._instrument_classes = instrument_classes
         # WAV header check (the import's own preflight): path -> None if importable, else a plain reason.
         self._sample_check = sample_check
@@ -346,10 +347,20 @@ class SoundLibrary:
         con.execute(f"CREATE VIRTUAL TABLE sounds_fts{suffix} USING fts5(sound_id UNINDEXED, name, folder, tags, "
                     "tokenize='unicode61 remove_diacritics 2')")
 
-    def _walk(self, root: Path) -> Iterable[tuple[str, int]]:
+    @staticmethod
+    def _index_stamp(path):
+        try:
+            info = os.stat(path, follow_symlinks=False)
+            return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
+        except OSError:
+            return None
+
+    def _walk(self, root: Path, watched=None) -> Iterable[tuple[str, int]]:
         stack = [str(root)]
         while stack:
             d = stack.pop()
+            if watched is not None:
+                watched[d] = self._index_stamp(d)
             try:
                 with os.scandir(d) as it:
                     for e in it:
@@ -361,16 +372,21 @@ class SoundLibrary:
                                 if ext in EXT:
                                     yield e.path, e.stat(follow_symlinks=False).st_size
                         except OSError:
+                            if watched is not None:
+                                watched[d] = None
                             continue
             except OSError:
+                if watched is not None:
+                    watched[d] = None
                 continue
 
-    def _rows(self, roots: Sequence[Path] | None = None) -> Iterable[tuple]:
+    def _rows(self, roots: Sequence[Path] | None = None, *, watched=None) -> Iterable[tuple]:
         seen: set[str] = set()
         for root in (self.roots if roots is None else roots):
             if not root.is_dir():
                 continue
-            for path, size in self._walk(root):
+            files = self._walk(root) if watched is None else self._walk(root, watched)
+            for path, size in files:
                 ext = os.path.splitext(path)[1].lower()
                 kind, loader = EXT[ext]
                 full = path.replace("\\", "/")
@@ -494,27 +510,53 @@ class SoundLibrary:
 
     MAX_FOLDER_FILES = 20000
 
-    def index_folder(self, folder: Path, *, replace: bool = False) -> dict:
+    def index_folder(self, folder: Path, *, replace: bool = False, continued: bool = False) -> dict:
         """Deploy 29 (blind g1/g2/d1): index one folder on demand (files not yet indexed, e.g. a test or project
         folder) so a folder-scoped search sees everything in it. Only adds/updates rows; nothing else changes.
         replace=True (blind d6: refresh with a folder rebuilt the whole library, 22 s): this folder's rows are
         re-read from disk (renamed/removed files drop out); the rest of the index is untouched."""
         folder = Path(folder)
         self.ensure()
+        # Keep one continuation, never a cached query result. If a folder was
+        # replaced, a nested entry changed or the index was rebuilt, scan again.
+        last = self._last_folder_page
+        if continued and not replace and last and last[0] == folder:
+            _, db_stamp, watched, size = last
+            if (db_stamp and db_stamp == self._index_stamp(self.db_path) and watched and
+                    all(stamp and self._index_stamp(path) == stamp for path,stamp in watched.items())):
+                return {"folder": str(folder), "files": size, "newly_indexed": 0, "continued_index": True}
+        self._last_folder_page = None
+        watched = {}
         rows = []
-        for row in self._rows([folder]):
+        for row in self._rows([folder], watched=watched):
             rows.append(row)
             if len(rows) > self.MAX_FOLDER_FILES:
                 raise ValueError(f"{folder} holds more than {self.MAX_FOLDER_FILES} sound files; pass a narrower folder.")
         with self._lock:
             con = self._connect()
             try:
-                known = {r[0] for r in con.execute(
-                    "SELECT sound_id FROM sounds WHERE path LIKE ? ESCAPE '!'", (_like_prefix(folder),))}
-                if replace and known:
-                    con.executemany("DELETE FROM sounds WHERE sound_id = ?", [(k,) for k in known])
-                    con.executemany("DELETE FROM sounds_fts WHERE sound_id = ?", [(k,) for k in known])
-                    known = set()
+                catalog = dict(con.execute(
+                    "SELECT sound_id, path FROM sounds WHERE path LIKE ? ESCAPE '!'", (_like_prefix(folder),)))
+                known = set(catalog)
+                complete = bool(watched) and all(stamp and self._index_stamp(path) == stamp
+                                                  for path, stamp in watched.items())
+                drop = set()
+                if complete and replace:
+                    drop = known.copy()
+                elif complete:
+                    # Keep records that still exist but are outside this folder
+                    # walk (e.g. an explicitly indexed path behind a link).
+                    for key in known.difference(row[0] for row in rows):
+                        try:
+                            os.stat(catalog[key])
+                        except FileNotFoundError:
+                            drop.add(key)
+                        except OSError:
+                            continue
+                if drop:
+                    con.executemany("DELETE FROM sounds WHERE sound_id = ?", [(k,) for k in drop])
+                    con.executemany("DELETE FROM sounds_fts WHERE sound_id = ?", [(k,) for k in drop])
+                    known.difference_update(drop)
                 new = [r for r in rows if r[0] not in known]
                 con.executemany("INSERT OR REPLACE INTO sounds VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [r[:14] for r in new])
                 con.executemany("INSERT INTO sounds_fts (sound_id, name, folder, tags) VALUES (?,?,?,?)",
@@ -523,7 +565,10 @@ class SoundLibrary:
             finally:
                 con.close()
         self._indexed_folders.add(folder)  # an explicitly requested folder stays eligible for direct ID use
-        return {"folder": str(folder), "files": len(rows), "newly_indexed": len(new)}
+        if complete:
+            self._last_folder_page = (folder, self._index_stamp(self.db_path), watched, len(rows))
+        return {"folder": str(folder), "files": len(rows), "newly_indexed": len(new),
+                **({} if complete else {"scan_incomplete": True})}
 
     def built(self) -> bool:
         if not self.db_path.is_file():

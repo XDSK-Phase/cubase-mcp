@@ -80,7 +80,7 @@ def _adopt(session, p, key, *, save=True):
     old = A._OPEN.get(key) or {}
     anchor = tuple(p[k] for k in ("pid", "project_root", "scope_epoch", "history_ref", "track_ref", "event_ref"))
     binding = R._binding(session)
-    R._require(old.get("binding", binding) == binding
+    R._require(R._same_receipt_binding(old, binding)
                and old.get("wav_anchor", anchor) == anchor and old.get("entry") in (None, p["owned_entry"])
                and (not old.get("verified") or p["effect_verified"]),
                "The original WAV owner or verified state changed.")
@@ -235,7 +235,7 @@ def control(session, request, checkpoint=None):
     key = A._key(project_id, A.IMPORT, rid)
     with R._reserve(key):
         old = A._OPEN.get(key)
-        R._require(not old or old.get("binding") == R._binding(session), "The selected WAV import host changed.")
+        R._require(R._same_receipt_binding(old, R._binding(session)), "The selected WAV import host changed.")
         names = R._advertised(session)
         view = _probe(session, names) if A.INSPECTIONS[R.PROBE] in names else None
         if view is None:

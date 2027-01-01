@@ -697,7 +697,12 @@ static void opCreateTracks(FILE* f, const char* op) {
     fputs(",\"requested_root_context_not_actual_direct_root_placement_promise\":true,\"new_target_placements\":[", f);
     bool comma = false;
     for (uintptr_t id : createdRefs()) if (const auto* n = unified_track_observer::find(createAfter(), id)) {
-        fputs(comma ? ",{\"ref\":" : "{\"ref\":", f); comma = true; hex(n->id); fputs(",\"parent_ref\":", f); hex(n->parent); fprintf(f, ",\"placement\":\"%s\",\"path\":[", n->parent == createBefore().nodes[0].id ? "direct_root" : "inside_another_track");
+        fputs(comma ? ",{\"ref\":" : "{\"ref\":", f); comma = true; hex(n->id);
+        // frameOf recorded the observed class in role. No second project walk.
+        if (ok && n->track) for (const auto& c : ttp::kTrackClasses) if (n->role == c.shortName) {
+            fputs(",\"native_class_family\":", f); js(f, tr::observedTrackFamily458(c)); break;
+        }
+        fputs(",\"parent_ref\":", f); hex(n->parent); fprintf(f, ",\"placement\":\"%s\",\"path\":[", n->parent == createBefore().nodes[0].id ? "direct_root" : "inside_another_track");
         for (size_t i = 0; i < n->path.size(); ++i) fprintf(f, "%s%u", i ? "," : "", n->path[i]);
         fputs("]}", f);
     }

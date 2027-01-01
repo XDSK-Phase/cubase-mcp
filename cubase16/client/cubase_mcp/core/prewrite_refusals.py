@@ -229,6 +229,13 @@ def refusal_for(operation: str, reply: dict) -> tuple[str, str] | None:
     if code in ("split_host_busy", "native_mailbox_thread_and_resolved_pending_mutations_required",
                 "canonical_track_color_request_and_idle_host_required"):
         return code, "Check the pending edits and the Cubase window. The host may still be busy."
+    if operation == "replace_audio_clip":
+        if code == "conflicting_shared_child_replacements":
+            return code, "Both Audio Parts share this event. Name it once or use the same WAV for each linked occurrence."
+        if code == "conflicting_shared_clip_replacements":
+            return code, "Use one WAV per original Pool clip, or scope='events' for separate events with different WAVs."
+        if code == "conflicting_audio_event_replacements":
+            return code, "The same event ID was assigned different WAVs. Supply one WAV per event ID."
     if operation == "set_project_track_color" and code in _COLOR_HINTS:
         return code, _COLOR_HINTS[code]
     row = load_registry().get(operation, {}).get(code)

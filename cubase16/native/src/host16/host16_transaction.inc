@@ -438,7 +438,7 @@ static void serve(FILE* f, const char* op) {
 #include "host16_reply_members.inc"   // "recording":true, the member 15's request wrapper adds
 
 // 15's readOnlyOp: only a write is watched.
-static bool reads(const char* op) { for (const char* p : {"inspect_", "read_", "preview_", "plan_", "list_", "set_write_level"}) if (!strncmp(op, p, strlen(p))) return true; return false; }
+static bool reads(const char* op) { for (const char* p : {"inspect_", "read_", "preview_", "plan_", "list_", "set_write_level", "prepare_master_loudness:", "native_clipboard_copy", "native_clipboard_inspect", "native_clipboard_clear"}) if (!strncmp(op, p, strlen(p))) return true; return false; }
 // These operations submit a uniquely labelled History entry or none. Do not let
 // a refusal, an early return or a failed check claim a concurrent human edit,
 // even when the system input tick stayed unchanged (remote control).
@@ -447,7 +447,8 @@ static bool mustWitness312(const char* op, size_t n) {
             "set_project_track_color", "rename_track_by_ref", "reorder_project_tracks", "move_tracks_to_folder",
             "edit_project_chords", "edit_midi_lyrics", "edit_arranger_sections", "edit_arranger_chain", "create_marker", "edit_marker", "delete_marker", "delete_midi_parts", "move_midi_parts_by_delta",
             "edit_midi_part_geometry", "size_midi_parts_moves_contents", "slip_midi_parts_by_delta",
-            "stretch_midi_part_content", "split_midi_part", "glue_midi_parts", "apply_16_midi_edit", "create_midi_part"})
+            "stretch_midi_part_content", "split_midi_part", "glue_midi_parts", "apply_16_midi_edit", "create_midi_part",
+            "replace_audio_clip", "native_copy_paste_events", "native_to_real_copy", "native_clipboard_paste"})
         if (strlen(id)==n && !memcmp(op,id,n)) return true;
     return false;
 }

@@ -341,6 +341,15 @@ def _page402(score, notes, start, end):
                        (end is None or row["project_tick"] < end))]
 
 
+MARKS476 = "single_selected_part_native_midi_event_marks"
+
+
+def editor_marks476(entry):
+    """The native event selection is known. No view, binding or recipient was proven."""
+    return (entry.get("editor_source") == MARKS476 and entry.get("current_context_index", False) is None
+            and entry.get("editor_view_verified") is False)
+
+
 def observe(entry, events, features, ref, part_id, scope):
     """Public audit rows are kept apart from the normal, confirmed note properties."""
     out = {"part_id": part_id, "scope": scope}
@@ -352,22 +361,26 @@ def observe(entry, events, features, ref, part_id, scope):
         if not _id(key) or key in ids:
             return {**out, "error": "ambiguous_event_identity"}
         ids[key] = row.get("kind")
-    # These are observations of the active editor at capture, never selection instructions.
+    # Event marks alone do not identify an active editor or command recipient.
     # Do not place Part-level lyric events on selected notes.
     if scope == "editor_selection":
         context = entry.get("current_context_index")
+        marked = editor_marks476(entry)
+        viewer = (entry.get("editor_source") == "current_PKeyEditViewer_part_and_native_selected_bit"
+                  and type(context) is int and context >= 0)
         if (entry.get("selection_scope") == scope and entry.get("editor_selection_complete") is True
                 and entry.get("editor_part_id") == ref and part_id.endswith("." + ref)
                 and part_id.split(".")[-2] == entry.get("editor_root")
                 and entry.get("selected_event_ids") == list(ids)
-                and entry.get("editor_source") == "current_PKeyEditViewer_part_and_native_selected_bit"
-                and type(context) is int and context >= 0):
+                and (viewer or marked)):
             out["editor_context"] = dict(source=entry["editor_source"], current_context_index=context,
                                          part_id=part_id, selected_event_count=len(ids),
                                          selected_note_count=sum(k == "note" for k in ids.values()))
             token = entry.get("editor_binding_stamp")
             count = entry.get("editor_context_count")
-            if (isinstance(token, str) and re.fullmatch(r"[0-9a-f]{16}", token)
+            if marked:
+                out["editor_context"].update(editor_view_verified=False, command_recipient_verified=False)
+            elif (isinstance(token, str) and re.fullmatch(r"[0-9a-f]{16}", token)
                     and type(count) is int and count > context
                     and entry.get("editor_context_class") == "MEditContext"
                     and _id(entry.get("editor_context_vtable_rva"))):
@@ -402,6 +415,58 @@ def observe(entry, events, features, ref, part_id, scope):
         except (ValueError, OverflowError) as exc:
             out["attachments"] = {"state": "unavailable", "reason": str(exc)}
     return out
+
+
+def _observed474(offsets, page):
+    """Measurements on this page only. Never infer a chord, slider or playback order."""
+    if (offsets.get("state") != "served" or offsets.get("time_source") != "stored_native_ticks"
+            or offsets.get("component_presence") != "reported" or offsets.get("unreadable") != []
+            or not offsets.get("rows") or not page):
+        return
+    rows = {r["id"]:r for r in offsets["rows"]}
+    if len(rows) != len(offsets["rows"]) or any(not r.get("stored") for r in rows.values()):
+        return
+    counts = {key:sum(key in r["stored"] for r in rows.values()) for key in ("STSt","STLe")}
+    report = {"scope":"returned_notes", "note_count":len(page), "stored_key_counts":counts}
+    offsets["observed"] = report
+    for boundary in ("start","end"):
+        if boundary == "end" and any(n.get("note_expression") is not False for n in page.values()):
+            continue
+        shift = boundary + "_offset_tick"
+        current = "project_" + boundary + "_tick"
+        base = "unstrummed_" + current
+        if any(not _num(r.get(shift)) for r in rows.values()):
+            continue
+        stats = {"earlier":sum(r[shift] < 0 for r in rows.values()),
+                 "later":sum(r[shift] > 0 for r in rows.values())}
+        report[boundary] = stats
+        # A missing row with a complete mask means no stored offsets. Use the
+        # note's own position as its baseline. Never synthesize an attribute.
+        origin = None
+        times = []
+        for key, note in page.items():
+            tick = note.get(current)
+            initial = rows[key].get(base) if key in rows else tick
+            if not _num(tick) or not _num(initial) or (origin is not None and initial != origin):
+                break
+            origin = initial
+            times.append((tick,key))
+        else:
+            if len(times) < 2:
+                continue
+            times.sort()
+            span = times[-1][0] - times[0][0]
+            if not _num(span):
+                continue
+            stats.update(common_base_tick=origin, span_ticks=span)
+            if not span:
+                continue
+            gaps = [y[0] - x[0] for x, y in zip(times,times[1:])]
+            stats.update(min_gap_ticks=min(gaps), max_gap_ticks=max(gaps))
+            if gaps[0] > 0:
+                stats["earliest_id"] = times[0][1]
+            if gaps[-1] > 0:
+                stats["latest_id"] = times[-1][1]
 
 
 def page(score, notes, start, end, grid):
@@ -483,6 +548,7 @@ def page(score, notes, start, end, grid):
         page_ids = {r["id"]: r for r in notes}
         offsets["rows"] = [r for r in offsets["rows"] if r["id"] in page_ids]
         offsets["unreadable"] = [r for r in offsets["unreadable"] if r["event_id"] in page_ids]
+        offsets.setdefault("settings_read_back", False)  # Offsets alone do not reveal panel settings.
         # Project ticks minus raw STSt / STLe only for tick-based content.
         # A note with expression can carry its own length domain.
         if offsets.get("time_source") == "stored_native_ticks":
@@ -492,3 +558,17 @@ def page(score, notes, start, end, grid):
                     row["unstrummed_project_start_tick"] = note["project_start_tick"] - row["start_offset_tick"]
                 if note.get("note_expression") is False and _num(note.get("duration_ticks")):
                     row["unstrummed_duration_ticks"] = note["duration_ticks"] - row["length_offset_tick"]
+                    # STLe modifies the duration, not the project's note-off position.
+                    # Do not fold an unconfirmed family or a different length domain into it.
+                    if offsets.get("state") == "served":
+                        delta = row["start_offset_tick"] + row["length_offset_tick"]
+                        if _num(delta):
+                            row["end_offset_tick"] = delta
+                            offsets["end_offset_source"] = "STSt + STLe"
+                            if _num(note.get("project_end_tick")):
+                                base_end = note["project_end_tick"] - delta
+                                if _num(base_end):
+                                    row["unstrummed_project_end_tick"] = base_end
+        offsets.pop("observed", None)
+        if len(page_ids) == len(notes):
+            _observed474(offsets, page_ids)

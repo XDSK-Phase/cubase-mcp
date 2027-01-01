@@ -297,8 +297,9 @@ def _stream(f: BinaryIO, rate: int, channels: int, tag: int, width: int, frames:
     return _gate(powers), max(sample_peak, peak), sample_peak
 
 
-def analyze_wav(path: Path) -> dict[str, Any]:
-    with Path(path).open("rb") as f:
+def analyze_wav(path: Path, *, data: bytes | None = None) -> dict[str, Any]:
+    from io import BytesIO
+    with (BytesIO(data) if data is not None else Path(path).open("rb")) as f:
         rate, channels, tag, width, frames = _header(f, path)
         if frames < 1:
             raise ValueError("WAV has no complete audio frames to measure.")
@@ -321,3 +322,24 @@ def analyze_wav(path: Path) -> dict[str, Any]:
                                       else "digital_silence" if sample_peak == 0.0
                                       else "below_absolute_gate")} if lufs is None else {}),
     }
+
+
+def measure_file(path: Path, expected_bytes: int | None = None, *, data: bytes | None = None) -> dict[str, Any]:
+    """Measure the file actually on disk, with no second mixdown or transport request."""
+    def stamp():
+        info = path.stat()
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+    original = stamp() if data is None else None
+    if original is not None and expected_bytes is not None and original[2] != expected_bytes:
+        raise ValueError("The WAV length changed since the file receipt.")
+    values = analyze_wav(path, data=data)
+    if original is not None and stamp() != original:
+        raise ValueError("The WAV changed during measurement.")
+    if values["true_peak_method"] == "sample_peak":
+        values["true_peak_dbtp"] = None
+    if values["channels"] > 2:
+        values["channel_layout_note"] = "Assumed channel order with surround weighting on channels 4 and 5. File layout unverified."
+    if any(isinstance(v, float) and not math.isfinite(v) for v in values.values()):
+        raise ValueError("Non-finite WAV measurement.")
+    return {"source": "wav_file", "status": "measured", **values}

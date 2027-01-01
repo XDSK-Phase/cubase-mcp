@@ -2,7 +2,7 @@
 
 [简体中文](QUICKSTART.zh-CN.md) · [16 client guide](README.md) · [Installation and recovery](native/INSTALL.md) · [Repository](../README.md)
 
-**Client 0.10.3 targets Cubase Pro 16.0.5.174 on Windows x64.** You need your own licensed installation of that build. This source release includes the Python client and native bridge source. You build the bridge locally. See the [notice](../NOTICE.md) and [credits](../CONTRIBUTORS.md).
+**Client 1.0.0 targets Cubase Pro 16.0.5.174 on Windows x64.** You need your own licensed installation of that build. This source release includes the Python client and native bridge source. You build the bridge locally. See the [notice](../NOTICE.md) and [credits](../CONTRIBUTORS.md).
 
 A first request can be as simple as “Find both Sampler Tracks named Atlas. Tell me which sample each uses, its start and end, and the pitch envelope settings. Leave playback and the project untouched.” The assistant can read both inventories together, then use the channel IDs to distinguish the two instruments.
 
@@ -79,7 +79,14 @@ Open the MCP resource `cubase://guide/quickstart` for positions, batching and re
 
 ## What was tested
 
-The standard profile offers 83 tools. The [operation checklist](COVERAGE.md) records 345 verified actions on a 356-action baseline, with eight additional capabilities listed separately. Tests used Cubase Pro 16.0.5.174 on Windows x64.
+The standard profile offers 84 tools. The [operation checklist](COVERAGE.md) records 348 verified actions on a 356-action baseline, with 26 additional capabilities and workflows listed separately. Tests used Cubase Pro 16.0.5.174 on Windows x64.
+
+### Production examples
+
+- **Swap hits.** `audio_event_edit(action="replace_clip", event=[id1, id2], source_path=wav)` targets just those events. Use `scope="track"` or `scope="project"` to include other uses of the same Pool clip.
+- **Write notes and expression.** Pass `track`, `notes` and `controls` in one `midi_add_notes` call. Reuse `part_used.part_id`. Read a short page with `columns=["id","pitch","project_tick","velocity"]`.
+- **Shape movement.** Inspect slots and connections with `mixer_read(channel=name, fields=["modulators"])`. Use `inspect_curve` and `set_curve` in `plugin_slot_control` for the full Shaper curve. Copy settings with `plugin_load(kind="modulator", plugin=source_plugin_id, channel=destination)`. Source links stay in place.
+- **Measure an export.** Use `measure_loudness=true` on `mixdown_start` or on `wav_export_verify(action="inspect", path=wav)`. Offline synth auditions use notes at constant tempo and omit CC, pitch bend, pressure and host effects. Use an actual mixdown or the listening extension for the processed track.
 
 ### Select the tempo mode
 
@@ -126,15 +133,23 @@ Set `CUBASE_MCP_SYNTH_HOST` in the 16 service's environment to the printed absol
 
 Standard stdio keeps listening off. For explicit opt-in, follow the [shared VST3 build instructions](../extensions/codex-listen/README.md) **only for building, validating and installing the listening plug-in**. That page's MCP launch example targets 15.
 
-Keep the matching 16 source checkout. Its `client/codex_listen.py` and `client/gpt/` are separate from the installed wheel. In Codex, replace the existing 16 entry's arguments and merge the environment key below. Use the same Python executable as step 1 and the absolute path to **`cubase16/client/codex_listen.py`**. Keep any other service settings. Avoid two servers controlling the same host.
+Keep `client/codex_listen.py` and `client/gpt/` from this checkout and the virtual environment at `cubase16/.venv16`. From `cubase16`, print the absolute base interpreter and entry paths. Substitute the two paths below, keeping unrelated arguments and environment variables. The Windows virtual environment launcher adds a process between Codex and the interpreter. The dedicated entry uses the base interpreter directly and imports the dependencies installed in this release's virtual environment.
+
+```powershell
+$base = & .\.venv16\Scripts\python.exe -I -c "import sys; print(sys._base_executable)"
+$base
+(Resolve-Path -LiteralPath .\client\codex_listen.py).Path
+```
 
 ```toml
 [mcp_servers.cubase16]
-command = '<ABSOLUTE_PATH_TO_16_PYTHON_EXE>'
-args = ['-I', '-B', '<ABSOLUTE_PATH_TO_CUBASE16_CLIENT_CODEX_LISTEN_PY>', '--profile', 'full']
+command = '<ABSOLUTE_PATH_TO_16_BASE_PYTHON_EXE>'
+args = ['-I', '-B', '-S', '<ABSOLUTE_PATH_TO_CUBASE16_CLIENT_CODEX_LISTEN_PY>', '--profile', 'full']
 
 [mcp_servers.cubase16.env]
 CUBASE_CODEX_LISTEN = 'opt-in-v1'
 ```
 
-The official Windows Codex app must launch the Python process directly with the full profile. Omit the 15 mailbox. After reconnecting, insert Cubase Listen on the intended bus. Use `audio_listen` with `action="status"` to identify the source, then explicitly enable it with `action="on"`. Use `action="off"` after capture. For standard operation, restore the ordinary arguments and remove the opt-in key.
+Reconnect `cubase16`. Look for `audio_listen` in addition to the standard tools. For a file, no insert is needed. Request `delivery="audio"` with `media_preview(action="start", media_id=sound_id_or_absolute_wav)`, `wav_export_verify(action="inspect", path=wav)` or an audition in `synth_patch` to send audio to an audio-capable model. The optional `start_seconds`, `duration_seconds` and `gain_db` only affect the audition. Try a 2–3 second window first. Local playback by default does not send audio to a model. Only choose material you want the connected model to receive.
+
+For live listening, insert Cubase Listen on the intended bus. Check the source with `audio_listen(action="status")`, enable it with `on`, take a window with `get` and disable it with `off`. Request `delivery="audio"` explicitly for audio blocks inside a batch. The dedicated entry requires the official Windows Codex app as its direct parent and the full profile. To return to standard mode, restore the ordinary interpreter and arguments and remove the opt-in variable.

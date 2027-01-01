@@ -833,9 +833,12 @@ def _search_axis(intent, target, units, parse_candidate, current_text):
         hits, how = match_label(texts, str(intent.value))
         if hits and len({label_key(texts[i]) for i in hits}) == 1:
             run = [grid[i][0] for i in hits]
-            mid = (min(run) + max(run)) / 2
-            if 0 in hits or len(texts) - 1 in hits:   # d55 owner: 'Off' shown at the minimum = the minimum (or max end)
-                mid = 0.0 if 0 in hits else 1.0
+            # Use only positions where the formatter returned this label.
+            # The same name can occur on both sides of a different setting.
+            center = (min(run) + max(run)) / 2
+            mid = min(run, key=lambda v: abs(v - center))
+            if 0.0 in run or 1.0 in run:
+                mid = 0.0 if 0.0 in run else 1.0
             return Plan(mid, ("label", texts[hits[0]]), f"formatter_label_{how}", display=texts[hits[0]])
         names = list(dict.fromkeys(texts))
         sug = suggestions(names, str(intent.value))

@@ -6,10 +6,27 @@
 
 | Windows x64 | Release | Coverage | Start here |
 | --- | --- | --- | --- |
-| Cubase Pro 16.0.5.174 | **0.10.3** · 83 standard tools | MIDI, lyrics, articulations & Expression Map assignment, Note Expression, native Track Presets, Arranger chain repeats, stacks, modulation, mixing & stems | [Quick start](cubase16/QUICKSTART.md) · [Coverage](cubase16/COVERAGE.md) · [Changelog](cubase16/CHANGELOG.md) |
+| Cubase Pro 16.0.5.174 | **1.0.0** · 84 standard tools | MIDI, lyrics, articulations & Expression Map assignment, Note Expression, native Track Presets, Arranger chain repeats, stacks, modulation, mixing & stems | [Quick start](cubase16/QUICKSTART.md) · [Coverage](cubase16/COVERAGE.md) · [Changelog](cubase16/CHANGELOG.md) |
 | Cubase Pro 15.0.30.287 | 2.0.0 · 81 standard tools | Projects, MIDI, audio, patches, automation, routing and export | [Tool index](docs/TOOLS.md) · [Install](#connect-cubase) |
 
 The [cubase16/](cubase16/) directory contains the 16 client, native bridge and rollback instructions. The root tree still serves 15. Both can coexist with separate Python environments, bridges and service names. Check the exact build before installing. Other versions are unverified.
+
+## New in Cubase 16 MCP
+
+[Release 1.0.0](https://github.com/XDSK-Phase/cubase-mcp/releases/tag/cubase16-v1.0.0) · [Install or roll back](cubase16/QUICKSTART.md) · [Verified operations](cubase16/COVERAGE.md)
+
+“Replace these five snare hits in the second chorus with this WAV. Keep the timing and leave the other hits alone.” The assistant can use the five event IDs and make one undoable edit. You can give it the same level of direction for notes, tracks, plug-ins and files.
+
+| Cubase area | Controls available in the 16 client |
+| --- | --- |
+| Project, Arranger and Chord tracks | Create and switch projects, change tempo modes, set chord following, edit sections and playback chains, copy across tracks and paste repeatedly |
+| Key Editor and MIDI | Write notes and CC to an empty track, edit pitch bend and per-note expression, target note IDs, work with shared Parts and exchange multitrack MIDI |
+| Audio and sampling | Swap samples by event or by shared clip, trim, edit gain and fades, stretch and transpose audio, load Sampler Tracks |
+| Instruments and patches | Save and load multi-track presets, build instrument stacks, adjust published Kontakt controls, edit from Init and compare loudness-matched patches |
+| MixConsole and modulation | Set inserts, sidechains and sends, load 12 modulator types, edit Shaper curves, steps and scripts, connect targets and copy settings across channels |
+| Automation and delivery | Edit individual points, read levels and loudness, export mixes and stems, measure the delivered WAV without rendering twice |
+
+Five independent production sessions and a project-management check exercised all 84 standard tools. The original checklist has 348 of 356 operations verified cumulatively. The [checklist](cubase16/COVERAGE.md) identifies remaining manual and conditional cases. [Audio replies and live listening](cubase16/QUICKSTART.md#live-listening-in-the-official-codex-app) are optional in the official Codex app.
 
 ## Cubase 15 guide
 

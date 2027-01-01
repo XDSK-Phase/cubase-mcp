@@ -1992,6 +1992,7 @@ static void stageAndSubmit(const EditReq& e, const PartFrame& pf, const wchar_t*
                 if (!setter_guard::allowed(main, 0, 0, fresh)) { ok = false; run.why = "detached_event_changed_before_mute"; }
                 else ok = boundary.current() && muteFreshInsert(r, main, pf);
             }
+            if (ok && r.hasCurve) ok = initializeCurve458(r, main, fresh, boundary);
             if (ok) ok = boundary.current() && detachedSnapshot(r, main, pf, x);
             if (ok && wtarget(aggU,"w.agg.add")!=tAdd) ok = boundary.refuse("aggregate_add_target_changed");
             if (ok && !setter_guard::allowed(main, 0, 0, fresh)) { ok = false; run.why = "aggregate_or_detached_event_changed_before_add"; }
@@ -2145,7 +2146,17 @@ struct MidiDifference {
     }
 };
 
-struct Verdict { bool ok = false; const char* why = nullptr; unsigned inserted = 0, deleted = 0, changed = 0; bool ticksExact = true; unsigned newCount = 0; MidiDifference first; unsigned lyricsMoved305=0, lyricsDeleted305=0; bool details420=false; };
+constexpr unsigned kMidiPrefix458 = 256;
+struct MidiTail458 {
+    unsigned count = 0;
+    unsigned indices[kMidiPrefix458]{};
+    void note(unsigned index) {
+        if (index < kMidiPrefix458) return;
+        if (count < kMidiPrefix458) indices[count] = index;
+        ++count;
+    }
+};
+struct Verdict { MidiTail458 tail458; bool ok = false; const char* why = nullptr; unsigned inserted = 0, deleted = 0, changed = 0; bool ticksExact = true; unsigned newCount = 0; MidiDifference first; unsigned lyricsMoved305=0, lyricsDeleted305=0; bool details420=false; };
 static host16_rows::Table<uintptr_t> newIds;
 static bool tickBits(double a, double b) { return !memcmp(&a, &b, sizeof(a)); }
 static bool ticksExactOf(const mr::MRow& want, const mr::MRow& got) { return tickBits(want.local, got.local) && (!want.hasLength || tickBits(want.length, got.length)); }
@@ -2255,6 +2266,22 @@ static void emitRows(FILE* f, const PartFrame& pf, const mr::MRow* rows, unsigne
     }
     fputc(']', f);
     if (pf.count > limit) fprintf(f, ",\"rows_capped_at\":%u", limit);
+}
+// Only rows changed or added beyond the usual 256-row prefix. They are
+// details already observed by verify(), never an echo of requested values.
+// Keep the original prefix and rows_capped_at for old clients.
+static void emitMidiTail458(FILE* f, const PartFrame& pf, const mr::MRow* rows, const Verdict& v) {
+    const auto& tail = v.tail458;
+    if (!tail.count || tail.count > kMidiPrefix458) return;
+    for (unsigned i = 0; i < tail.count; ++i)
+        if (tail.indices[i] >= pf.count || rows[tail.indices[i]].sysex) return;
+    fputs(",\"edited_rows_after_cap\":[", f);
+    for (unsigned i = 0; i < tail.count; ++i) {
+        const auto& r = rows[tail.indices[i]];
+        if (i) fputc(',', f);
+        mr::emitDetail(f, r, pf.clock.stored() ? r.local : pf.clock.at(r.local) - pf.origin, pf.clock.span(r));
+    }
+    fputc(']',f);
 }
 static void emitStagePlan(FILE* f, unsigned stage) {
     fputs("\"would_call\":[\"w.agg.setMode(0)\"", f);
@@ -2602,7 +2629,7 @@ static void applyParsed(FILE* f, EditReq& e) {
     fputs(",\"history_after\":", f); emitHistory(f, h1);
     fprintf(f, ",\"modified_before\":%s,\"modified_after\":%s,\"part_before\":{\"events\":%u,\"token\":\"%016llx\"},\"part_after\":",
             h0.modified < 0 ? "null" : h0.modified ? "true" : "false", !hOk || h1.modified < 0 ? "null" : h1.modified ? "true" : "false", frames[0].count, static_cast<unsigned long long>(frames[0].token));
-    if (pOk) { fprintf(f, "{\"events\":%u,\"token\":\"%016llx\",\"rows\":", frames[1].count, static_cast<unsigned long long>(frames[1].token)); emitRows(f, frames[1], frameRows[1], 256); mr::emitSharedToken(f,"expected_target",frames[1].target); fputc('}', f); }
+    if (pOk) { fprintf(f, "{\"events\":%u,\"token\":\"%016llx\",\"rows\":", frames[1].count, static_cast<unsigned long long>(frames[1].token)); emitRows(f, frames[1], frameRows[1], kMidiPrefix458); if (ok) emitMidiTail458(f, frames[1], frameRows[1], v); mr::emitSharedToken(f,"expected_target",frames[1].target); fputc('}', f); }
     else fputs("null", f);
     fprintf(f, ",\"rolled_back\":%s,\"rollback\":", jb(rolledBack));
     if (undoRun.ran || rolledBack || undoRun.why) fprintf(f, "{\"edit_undo_executed\":%s,\"history_back\":%s,\"restored_exact\":%s,\"restored_content\":%s,\"why\":", jb(undoRun.executed), jb(undoRun.historyBack), jb(undoRun.restoredExact), jb(undoRun.restoredContent)), js(f, undoRun.why), fprintf(f, ",\"expression_children_verified\":%s,\"after_undo\":", jb(undoRun.allRead)), js(f, undoRun.after), fputc('}', f);
@@ -3936,12 +3963,28 @@ static void opImportExpressionMapFile(FILE* f, const char* op);
 static void opLoadTrackPresetFile(FILE* f, const char* op);
 static void opSaveTrackPresetFile(FILE* f, const char* op);
 }
+namespace copy453 {
+static void opNativeCopyPasteEvents(FILE* f, const char* op);
+static void opNativeToRealCopy(FILE* f, const char* op);
+static void opNativeClipboardCopy(FILE* f, const char* op);
+static void opNativeClipboardInspect(FILE* f, const char* op);
+static void opNativeClipboardClear(FILE* f, const char* op);
+static void opNativeClipboardPaste(FILE* f, const char* op);
+}
+#include "host16_audio_replace.inc"
 static constexpr const char* kWriteOps[] = {
 "apply_16_note_articulations",
 "assign_track_expression_map",
 "import_expression_map_file",
 "load_track_preset_file",
 "save_track_preset_file",
+"replace_audio_clip",
+"native_copy_paste_events",
+"native_to_real_copy",
+"native_clipboard_copy",
+"native_clipboard_inspect",
+"native_clipboard_clear",
+"native_clipboard_paste",
 "apply_16_note_expression_values",
 "apply_16_note_expression_initialize",
 "apply_16_note_expression_fields",
@@ -3994,6 +4037,13 @@ static void writeDispatch(FILE* f, const char* op, size_t n) {
     if (is("import_expression_map_file")) return neon450::opImportExpressionMapFile(f, op);
     if (is("load_track_preset_file")) return neon450::opLoadTrackPresetFile(f, op);
     if (is("save_track_preset_file")) return neon450::opSaveTrackPresetFile(f, op);
+    if (is("replace_audio_clip")) return clipSwap459::apply(f,op);
+    if (is("native_copy_paste_events")) return copy453::opNativeCopyPasteEvents(f, op);
+    if (is("native_to_real_copy")) return copy453::opNativeToRealCopy(f, op);
+    if (is("native_clipboard_copy")) return copy453::opNativeClipboardCopy(f, op);
+    if (is("native_clipboard_inspect")) return copy453::opNativeClipboardInspect(f, op);
+    if (is("native_clipboard_clear")) return copy453::opNativeClipboardClear(f, op);
+    if (is("native_clipboard_paste")) return copy453::opNativeClipboardPaste(f, op);
     if (is("apply_16_note_expression_initialize")) return ne275::apply(f,op);
     if (is("apply_16_note_expression_fields")) return ne274::apply(f,op);
     if (is("apply_16_note_expression_collection")) return ne270::apply(f,op);

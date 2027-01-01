@@ -32,8 +32,11 @@ static int parseList(const char* list, bool slip, double delta) {
         auto is = [&](unsigned k, const char* word) { return size(k) == strlen(word) && !memcmp(at[k], word, size(k)); };
         pg::Plan p{};
         if (slip) {
-            if (n != 3 || !number(at[2], size(2), p.expected) || !pg::position(p.expected, true) || !pg::position(p.expected + delta, true)) return 0;
-            p.kind = pg::Kind::Slip; p.hasExpected = true; p.requested = p.expected + delta;
+            const bool perPart = delta == 0;   // opSlip validates the explicit per_part tag
+            double shift = delta;
+            if (n != (perPart ? 4u : 3u) || (perPart && !rowDelta454(at[3], size(3), shift)) ||
+                !number(at[2], size(2), p.expected) || !pg::position(p.expected, true) || !pg::position(p.expected + shift, true)) return 0;
+            p.kind = pg::Kind::Slip; p.hasExpected = true; p.requested = p.expected + shift;
         } else {
             if (n != 4 && n != 6) return 0;
             p.kind = is(2, "normal_left") ? pg::Kind::NormalLeft : is(2, "left") ? pg::Kind::Left : is(2, "right") ? pg::Kind::Right :
@@ -150,8 +153,9 @@ static void edit(FILE* f, unsigned pid, unsigned long long root, Family family, 
             jb(grc.verified || (settled && prun.effectOk)), prun.queued, pj.n, jb(grc.applied), jb(grc.applied), jb(prun.read), jb(prun.effectOk), jb(bound ? grc.verified : grc.applied && prun.read), jb(grc.applied && !grc.verified), jb(!grc.applied));
     js(f, prun.effect);
     if (family == SlipBatch) {
-        fprintf(f, ",\"mutation_request_id\":\"%llu\",\"independent_fresh_readback\":%s,\"semantic_action\":\"multi_Part_slip_by_project_content_origin_delta\",\"requested_common_delta_seconds\":%.17g,"
-                   "\"Part_boundaries\":\"unchanged\",\"stored_local_event_coordinates_and_lengths\":\"unchanged\",\"constant_child_seconds_shift_promised\":false", grc.serial, jb(prun.read), delta);
+        fprintf(f, ",\"mutation_request_id\":\"%llu\",\"independent_fresh_readback\":%s,\"semantic_action\":\"multi_Part_slip_by_project_content_origin_delta\"", grc.serial, jb(prun.read));
+        emitDelta454(f, delta, delta == 0);
+        fputs(",\"Part_boundaries\":\"unchanged\",\"stored_local_event_coordinates_and_lengths\":\"unchanged\",\"constant_child_seconds_shift_promised\":false", f);
     } else {
         if (!single && plan[0].kind == pg::Kind::NormalLeft)
             fputs(",\"semantic_action\":\"multi_Part_normal_left_boundary\",\"stored_outside_and_crossing_events\":\"preserved\",\"absolute_content_positions\":\"unchanged\",\"right_edges\":\"unchanged\"", f);
@@ -197,7 +201,8 @@ static void opSlip(FILE* f, const char* args) {
     if (!pg::slipOpen()) return refuse15(f, pg::kSlipOff, pg::kSlipResolver);
     unsigned pid = 0; unsigned long long root = 0; const char* s = nullptr; double delta = 0; rc::resetInPlace(pj);
     const char* list = scopePrefix(args, "delta_seconds=", pid, root, s) ? strstr(s, ":parts=") : nullptr;
-    const bool good = list && number(s, static_cast<size_t>(list - s), delta) && delta != 0 && std::fabs(delta) <= 1000000;
+    const bool perPart = list && list - s == 8 && !memcmp(s, "per_part", 8);
+    const bool good = perPart || (list && rowDelta454(s, static_cast<size_t>(list - s), delta));
     const int r = good ? parseList(list + 7, true, delta) : 0;
     if (r != 1) return refuse15(f, kBadTargets);
     edit(f, pid, root, SlipBatch, nullptr, delta);

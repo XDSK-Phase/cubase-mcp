@@ -30,6 +30,7 @@ template<size_t Capacity>static int bridgeReadOperation(FILE*request,unsigned lo
 // fixed arrays are not visible to it). The six parsers that cut an argument silently now refuse it (build 46).
 static const char* const kBridgeDynamicWirePrefixes[]={
  // Grouped track-level properties parse every peer from a view into the bounded wire.
+ "replace_audio_clip:",
  "inspect_audio_event_properties:", "edit_audio_event_properties:",
  // Public large Part capability. Each handler parses a dynamic string of
  // canonical identity/path tokens (no fixed-length copy of a whole op).

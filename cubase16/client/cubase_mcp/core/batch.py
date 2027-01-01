@@ -10,7 +10,8 @@ if the model had called the tool itself. What the batch adds:
 * for_each: {"param": [v1, v2, ...]} runs the step once per value (several params are zipped, equal lengths) - the
   "one or many targets" convention for every tool, with one result per target.
 * a failure (a raised tool error, or a result whose status is a failure status) skips the later steps that use its
-  result (${ref}, directly or through a skipped step); independent steps still run (blind d6). stop_on_error=True:
+  result (${ref}, directly or through a skipped step); independent steps still run. An explicit
+  ${step.items.0.id} can use a completed item even if a sibling failed. stop_on_error=True:
   nothing after the first failure runs, except steps marked always=true (cleanup such as transport stop). Completed
   writes are NOT rolled back; the report lists every completed step with its own result (request/retain IDs
   included) so nothing is hidden.
@@ -52,7 +53,40 @@ ALWAYS_KEEP = ("status", "fact", "outcome", "error", "warning", "warnings", "ret
                "undo", "do_not_replay", "reconnect", "automation_read_unavailable")
 
 _ID = r"[A-Za-z_][A-Za-z0-9_\-]{0,31}|\d{1,3}"
-REF_RE = re.compile(r"\$\{(" + _ID + r")((?:\.[A-Za-z0-9_\-]+)*)\}")
+_INDEX459 = r"\.?\[\s*(-?[0-9]+)\s*\]"
+REF_RE = re.compile(r"\$\{(" + _ID + r")((?:\.[A-Za-z0-9_\-]+|" + _INDEX459 + r")*)\}")
+_LIKE459 = re.compile(r"\$\{(" + _ID + r")([.\[][^{}]*)(?:\}|$)")
+
+
+class _CompletedItems460(dict):
+    """A sparse list view for explicit indexes of a partially completed for_each."""
+
+
+def _bad_indices459(text, known, results=None):
+    # Restrict errors to expressions pointing at earlier steps. Unrelated
+    # templates, pitch labels, prose and ordinary brackets stay literal.
+    if known and "$" in text:
+        for m in _LIKE459.finditer(text):
+            if m[1] not in known or REF_RE.fullmatch(m[0]):
+                continue
+            path = m[2]
+            if ("[" in path or "]" in path or ".." in path or path.endswith(".")
+                    or any(p.strip().lstrip("+-").isnumeric() for p in path.split("."))):
+                yield m
+            elif "." in path[1:]:
+                # Plan before values exist. At dispatch, distinguish a bad
+                # subscript on a real list from unrelated literal text.
+                if results is None or m[1] not in results:
+                    yield m
+                    continue
+                obj = results[m[1]]
+                for key in path[1:].split("."):
+                    if isinstance(obj, (list, _CompletedItems460)):
+                        yield m
+                        break
+                    if not isinstance(obj, dict) or key not in obj:
+                        break
+                    obj = obj[key]
 
 
 def _json_arg(value: Any) -> Any:
@@ -89,41 +123,82 @@ class StepFailed(Exception):
 
 # ----------------------------------------------------------------------------------------------- refs
 
-def find_refs(value: Any) -> set[str]:
+def find_refs(value: Any, known=()) -> set[str]:
     if isinstance(value, str):
-        return {m.group(1) for m in REF_RE.finditer(value)}
+        return {m[1] for m in REF_RE.finditer(value)} | {m[1] for m in _bad_indices459(value, known)}
     if isinstance(value, dict):
-        return set().union(*(find_refs(v) for v in value.values())) if value else set()
+        return set().union(*(find_refs(v, known) for v in value.values())) if value else set()
     if isinstance(value, list):
-        return set().union(*(find_refs(v) for v in value)) if value else set()
+        return set().union(*(find_refs(v, known) for v in value)) if value else set()
     return set()
 
 
 def lookup(value: Any, path: str, ref: str) -> Any:
+    if "[" in path:
+        if isinstance(value, dict) and path in value and not path.startswith("."):
+            return value[path]
+        path = re.sub(_INDEX459 + r"(?=\.|\[|$)", r".\1", path)
     for part in [p for p in path.split(".") if p]:
         if isinstance(value, dict) and part in value:
             value = value[part]
-        elif isinstance(value, list) and part.lstrip("-").isdigit() and -len(value) <= int(part) < len(value):
-            value = value[int(part)]
+        elif isinstance(value, list):
+            number = part.removeprefix("-")
+            if number.isdecimal():
+                try:
+                    index = int(part)
+                except ValueError:
+                    pass
+                else:
+                    if -len(value) <= index < len(value):
+                        value = value[index]
+                        continue
+            raise StepFailed(f"reference {ref} not found at '{part}' (available: list of {len(value)})")
         else:
             keys = sorted(value)[:24] if isinstance(value, dict) else (f"list of {len(value)}" if isinstance(value, list) else type(value).__name__)
             raise StepFailed(f"reference {ref} not found at '{part}' (available: {keys})")
     return value
 
 
-def resolve(value: Any, results: dict[str, Any]) -> Any:
+def resolve(value: Any, results: dict[str, Any], known=()) -> Any:
     if isinstance(value, str):
         whole = REF_RE.fullmatch(value)
         if whole:
             return _deref(whole, results)
         if "${" not in value:
             return value
+        if bad := next(_bad_indices459(value, known or results, results), None):
+            raise StepFailed(f"invalid list reference {bad[0]}. Use .0 or [0] for the first item.")
         return REF_RE.sub(lambda m: str(_deref(m, results)), value)
     if isinstance(value, dict):
-        return {k: resolve(v, results) for k, v in value.items()}
+        return {k: resolve(v, results, known) for k, v in value.items()}
     if isinstance(value, list):
-        return [resolve(v, results) for v in value]
+        return [resolve(v, results, known) for v in value]
     return value
+
+
+def _references(value: Any):
+    if isinstance(value, str):
+        yield from REF_RE.finditer(value)
+    elif isinstance(value, (dict, list)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from _references(item)
+
+
+def _available_items(step, uses, completed):
+    """Expose only named successes at their original indexes. Never return a partial list."""
+    allowed = uses.intersection(completed)
+    seen = set()
+    for match in _references([step.args, step.for_each]):
+        sid = match[1]
+        if sid in allowed:
+            # REF_RE already matched the complete expression; require a concrete
+            # original item index, never a negative index relative to a partial list.
+            index = re.match(r"\.items(?:\.([0-9]+)|\.?\[\s*([0-9]+)\s*\])(?=\.|\[|$)", match[2])
+            if index and (index[1] or index[2]) in completed[sid]:
+                seen.add(sid)
+            else:
+                allowed.discard(sid)
+    return {sid: {"items": completed[sid]} for sid in allowed & seen}
 
 
 def _deref(match: re.Match, results: dict[str, Any]) -> Any:
@@ -407,6 +482,57 @@ def _parameter_shared(rows, *, native):
                       for row,omit in zip(rows,hidden)] if defaults else rows
 
 
+def _parameter_summary456(result, rows, counts, native):
+    """One row per requested control. Retain every exceptional read and all undo arguments."""
+    if result.get("different_after_write_ids") or any(
+            isinstance(r.get("post_write_read"),dict) and
+            r["post_write_read"].get("compared_to_controller") in ("value_changed","parameter_metadata_changed") for r in rows):
+        return result
+    if any(r.get("restored") or r.get("unconfirmed") or r.get("warning") or
+           r.get("error") or r.get("state_unknown") or r.get("result_unknown") or
+           r.get("receipt_pending") or r.get("shifted_in_batch") for r in rows + native):
+        return result
+    writes = {r["param_id"]:r for r in native}
+    ids = {r["parameter_id"] for r in rows}
+    if len(ids) != len(rows) or len(writes) != len(native) or not writes.keys() <= ids:
+        return result
+    merged = []
+    for r in rows:
+        a = dict(r)
+        item = writes.get(r["parameter_id"])
+        if item is None:
+            if r.get("status") != "unchanged":
+                return result
+        else:
+            a.setdefault("request_id", str(item["id"]))
+            a.setdefault("before_normalized", item.get("before_normalized"))
+        after = a.get("post_write_read")
+        if (isinstance(after, dict) and after.get("compared_to_controller") == "same_value"
+                and after.get("normalized") == a.get("normalized")
+                and after.get("display") == a.get("display_after")
+                and not after.keys() - {"normalized","step_count","display","units","compared_to_controller","request_id"}):
+            a.pop("post_write_read")
+            if after.get("units"):
+                a["units"] = after["units"]
+            if after.get("step_count"):
+                a["step_count"] = after["step_count"]
+        if a.get("status") == "exact" and "normalized" in a:
+            for key in ("after_normalized", "effective_target_normalized"):
+                if a.get(key) == a["normalized"]:
+                    a.pop(key, None)
+        merged.append(a)
+    changes = result.get("changes") or ()
+    for ch in changes:
+        if (not isinstance(ch, dict) or ch.get("parameter_id") not in ids
+                or ch.get("confirmed") is not True or ch.get("shifted_in_batch")
+                or ch.get("error") or ch.get("result_unknown") or ch.get("warning")):
+            return result
+    view = {k:v for k,v in result.items() if k not in (
+        "native_parameter_receipts", "native_parameter_pages", "parameters", "changes")}
+    return dict(view, parameters=merged, parameter_status_counts=counts,
+                native_write_requests=len({w["id"] for w in native}))
+
+
 def parameter_receipt(result, mode, *, writing):
     """Only the visible report is projected. Unknown and incomplete outcomes stay whole."""
     if mode not in ("ids", "summary") or not isinstance(result, dict):
@@ -433,11 +559,15 @@ def parameter_receipt(result, mode, *, writing):
                     return result
                 counts[status] = counts.get(status, 0) + 1
             native = result.get("native_parameter_receipts")
-            if not isinstance(native, list) or len(native) < 2 or not all(
+            if not isinstance(native, list) or not native or not all(
                     isinstance(r, dict) and r.get("ok") is True and type(r.get("id")) is int
                     and type(r.get("param_id")) is int and not r.get("error") and not r.get("plugin_fault")
                     and not r.get("result_unknown") and not r.get("state_unknown") and not r.get("receipt_pending")
                     and not r.get("unconfirmed") for r in native):
+                return result
+            if mode == "summary":
+                return _parameter_summary456(result, rows, counts, native)
+            if len(native) < 2:
                 return result
             defaults, sparse = _parameter_shared(native, native=True)
             if not defaults:
@@ -482,12 +612,12 @@ def parameter_receipt(result, mode, *, writing):
 
 def midi_receipt(result: Any, mode: str) -> Any:
     """Keep full step results intact for references and explicit fields."""
-    view = _midi_rows308(result, mode)
     try:
+        view = _midi_rows308(result, mode)
         if view is not result and _same_copies308(view):
             view["shared_copy_same_at"] = ["before_submit", "after"]
             del view["shared_copy_before_submit"], view["shared_copy_after"]
-    except MemoryError:
+    except (MemoryError, TypeError, LookupError, ValueError, ArithmeticError, AttributeError):
         return result
     return view
 
@@ -665,7 +795,7 @@ def plan(steps: list[BatchStep], validate: Validate, guard: Guard | None = None)
             problems.append(f"{label}: a numeric id must equal the step index {i}")
         if sid in seen:
             problems.append(f"{label}: duplicate id '{sid}'")
-        refs = find_refs(step.args) | find_refs(step.for_each)
+        refs = find_refs(step.args, seen) | find_refs(step.for_each, seen)
         for ref in sorted(refs):
             if ref not in seen:
                 problems.append(f"{label}: ${{{ref}...}} must name an EARLIER step (by id or index)")
@@ -677,8 +807,6 @@ def plan(steps: list[BatchStep], validate: Validate, guard: Guard | None = None)
                 if not isinstance(v, list) and not (isinstance(v, str) and REF_RE.fullmatch(v)):
                     problems.append(f"{label}: for_each['{k}'] must be a list or one whole ${{ref}} to a list")
             lengths = {len(v) for v in lists.values()}
-            if any(n == 0 for n in lengths):
-                problems.append(f"{label}: a for_each list is empty")
             if len(lengths) > 1:
                 problems.append(f"{label}: for_each lists differ in length {sorted(lengths)}")
             if lists and len(lists) == len(step.for_each) and len(lengths) == 1:
@@ -722,7 +850,8 @@ def _plannable_run(steps: list[BatchStep], start: int, validate: Validate, guard
         if candidates is not None and planned is not None and planned[i]["tool"] not in candidates:
             break
         step = steps[i]
-        if step.always or find_refs(step.args) or find_refs(step.for_each):
+        if (step.always or (planned is not None and planned[i].get("refs"))
+                or find_refs(step.args) or find_refs(step.for_each)):
             break
         each = step.for_each or None
         if each is not None and (not all(isinstance(v, list) and v for v in each.values())
@@ -797,12 +926,76 @@ def continuation(report, project_id=None):
         if completed:
             done.append({"step":index,"items":[j for j,x in enumerate(items) if x.get("status")=="ok"]})
         if each:
-            tail=entry.get("not_run",0)-int(items[-1].get("status")=="deferred" or plan_not_submitted(items[-1].get("result")))
+            tail=entry.get("not_run",0)-sum(x.get("status")=="deferred" or plan_not_submitted(x.get("result")) for x in items)
             if tail>0:
                 unsent.append(dict(step=index,first_item=len(items),count=tail,reason="unexpanded_tail"))
     out=dict(completed=done,inspect=check,not_sent=unsent,automatic_replay=False)
     if project_id:out["project_id"]=project_id
     return out
+
+
+
+def _tail_kind460(tool, expanded, is_write_call):
+    """No dependency joins. The existing dispatcher still validates each row."""
+    if is_write_call is None or tool in ("audio_export_render","project_copy_paste"):
+        return None  # a poll can consume a job, a copy can replace the clipboard
+    try:
+        modes = {is_write_call(tool, args) for args, _ in expanded}
+    except (KeyError, TypeError, ValueError):
+        return None
+    if modes == {False}:
+        return "read"
+    # Independent writes require existing pre-dispatch refusal proof and
+    # distinct explicit targets in the same project. No alias or selection.
+    if modes != {True} or tool != "track_rename":
+        return None
+    tracks = [str(vary.get("track","")).lower() for _,vary in expanded]
+    if (len(set(tracks)) == len(tracks) and len({t.rpartition(".")[0] for t in tracks}) == 1
+            and all(re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9a-f]+[.][0-9a-f]+", t) for t in tracks)):
+        return "distinct"
+    return None
+
+
+def _independent460(kind, item, body, exception, risk):
+    from .cooperation import current
+    turn = current()
+    if (not kind or risk.hold or risk.partial or (turn and (turn.busy or turn.takeover))
+            or item["status"] not in ("ok", "failed")):
+        return False
+    if exception is not None:
+        if kind != "read":
+            return False
+        # A missing event reaches the SDK as ToolError, possibly wrapping
+        # an ordinary lookup error. Do not consume cancellations or timeouts.
+        from .mailbox import BridgeError
+        seen = set()
+        while exception is not None:
+            native = getattr(exception, "native_reply", None)
+            if isinstance(native, dict) and (receipt(native).hold or any(native.get(k) for k in (
+                    "busy", "active_project_changed", "session_changed", "host_exited", "handed_back"))):
+                return False
+            if (id(exception) in seen or getattr(exception, "outcome", "not_submitted") != "not_submitted"
+                    or any(getattr(exception,k,None) for k in ("pending_batch","result_unknown","host_busy","host_exited"))
+                    or not (isinstance(exception,(ValueError, FileNotFoundError, BridgeError))
+                            or type(exception).__name__ == "ToolError")):
+                return False
+            seen.add(id(exception))
+            exception = exception.__cause__ or exception.__context__
+        return True
+    if not isinstance(body,dict):
+        return item["status"] == "ok"
+    state = receipt(body)
+    collab = body.get("collaboration")
+    if (state.hold or state.partial or (isinstance(collab,dict) and collab.get("pause"))
+            or body.get("status") in
+            ("unknown","timeout","needs_user","blocked_by_dialog","busy","not_run","unconfirmed","exited_early")
+            or body.get("request_outcome") == "unknown" or body.get("receipt_released") is False
+            or any(body.get(k) for k in ("busy","host_exited","handed_back","session_changed","active_project_changed",
+                                          "deferred_by_user_activity","cancelled","canceled","needs_user",
+                                          "state_unknown","execution_unknown","submitted_result_unknown","pending_batch"))):
+        return False
+    return (item["status"] == "ok" or kind == "read" and not state.no_retry or
+            kind == "distinct" and state.nothing_sent)
 
 
 async def run(
@@ -841,6 +1034,7 @@ async def run(
     report: list[dict[str, Any]] = []
     failed: dict[str, Any] | None = None
     failures: list[dict[str, Any]] = []
+    completed_items: dict[str, dict[str, Any]] = {}
     blocked: set[str] = set()  # ids and indexes of steps that failed or were skipped
     calls_run = calls_ok = 0
     pre: dict[tuple[int, int], int] = {}  # positions in the last set sent ahead
@@ -851,8 +1045,15 @@ async def run(
         report.append(entry)
         # An already submitted plan is independent of the stop-on-error policy for future steps.
         ahead = outcomes[pre[i, 0]] if (i, 0) in pre else None
+        sources = results
+        uses = blocked.intersection(info["refs"]) if blocked else set()
+        if uses and completed_items and (step.always or not stop_on_error):
+            available = _available_items(step, uses, completed_items)
+            if available:
+                sources = {**results, **available}
+                uses.difference_update(available)
         if failed is not None and not step.always and not (ahead and ahead[2]):
-            uses = sorted(set(info["refs"]) & blocked)
+            uses = sorted(uses)
             if stop_on_error or uses:
                 entry["status"] = "skipped"
                 entry["skipped_because"] = (f"uses the result of step(s) {uses}" if uses else "stop_on_error=true")
@@ -861,13 +1062,20 @@ async def run(
         try:
             each = None
             if step.for_each:
-                each = {k: resolve(v, results) for k, v in step.for_each.items()}
-                bad = [k for k, v in each.items() if not isinstance(v, list) or not v]
+                each = {k: resolve(v, sources, info["refs"]) for k, v in step.for_each.items()}
+                bad = [k for k, v in each.items() if not isinstance(v, list)]
                 if bad or len({len(v) for v in each.values()}) != 1:
-                    raise StepFailed(f"for_each values must resolve to non-empty lists of equal length ({bad or 'lengths differ'})")
+                    raise StepFailed(f"for_each values must resolve to lists of equal length ({bad or 'lengths differ'})")
+                if not next(iter(each.values())):
+                    # No call, no use of an implicit target, no resolution of
+                    # unused args. A following step may reference the empty list.
+                    full = {"items": [], "calls_run": 0, "no_change": True}
+                    entry.update(status="ok", **full)
+                    results[info["id"]] = results[str(i)] = full
+                    continue
                 if calls_run + len(next(iter(each.values()))) > MAX_CALLS:
                     raise StepFailed(f"the batch would exceed {MAX_CALLS} calls")
-            resolved_args = resolve(step.args, results)
+            resolved_args = resolve(step.args, sources, info["refs"])
             resolved_view = {k: v for k, v in resolved_args.items() if find_refs(step.args.get(k))}
             expanded = _expand(step.model_copy(update={"args": resolved_args}), each)
             if plan_set is not None and plannable is not None and failed is None and ahead is None:
@@ -889,8 +1097,10 @@ async def run(
         items: list[dict[str, Any]] = []
         full_items: list[Any] = []
         step_failed = None
+        tail_kind460 = None
         for j, (args, vary) in enumerate(expanded):
             item: dict[str, Any] = {"with": vary} if vary else {}
+            raised460 = None
             if progress is not None:
                 verb = info["tool"]
                 if verb == "audio_export_render" and args.get("action") == "mixdown_start":
@@ -904,7 +1114,10 @@ async def run(
             # unprojected result for references, just like the mixed insert.
             midi_insert = info["tool"] in MIDI_INSERTS or info["tool"] == "midi_compose"
             parameter_step = parameter_reports and info["tool"] in PARAMETER_TOOLS
-            compact = args.get("receipt", midi_report) if midi_insert or parameter_step else "full"
+            panel_summary = (parameter_reports and info["tool"] == "kontakt_rack"
+                             and args.get("controls") is not None and args.get("receipt", "summary") == "summary")
+            automation_step = parameter_reports and info["tool"] == "automation_edit" and args.get("receipt") in ("ids","summary")
+            compact = args.get("receipt", midi_report) if midi_insert or parameter_step or automation_step else "full"
             try:
                 # a call of a set sent ahead that did not run because an earlier call of the set failed: this step
                 # does not use that result (else it was skipped above), so it is sent on its own now
@@ -929,6 +1142,12 @@ async def run(
                     if (midi_insert or parameter_step) and compact in ("ids", "summary"):
                         # Only project the final report. Preserve all row fields for ${id.added.0.id} etc.
                         checked = {k: v for k, v in checked.items() if k != "receipt"}
+                    if automation_step:
+                        # Preserve affected point rows until the references have been built.
+                        checked = {**checked, "receipt": "changes"}
+                    if panel_summary:
+                        # Preserve the full result for reference resolution and fields.
+                        checked = {**checked, "receipt": "full"}
                     start222 = len(scope222.entries) if scope222 is not None else 0
                     if scope222 is not None:
                         scope222._calling447 = (i, j)
@@ -940,9 +1159,12 @@ async def run(
                     if paused(result):
                         calls_run -= 1
             except Exception as exc:  # noqa: BLE001 - ToolError/ValueError text is the model-facing error
-                step_failed = str(exc) or type(exc).__name__
+                raised460 = exc
+                message460 = str(exc) or type(exc).__name__
+                step_failed = step_failed or message460
                 risk.refused = False
-                item.update(status="failed", error=step_failed)
+                item.update(status="failed", error=message460)
+                full_items.append(None)  # preserve indexes of already submitted later replies
             else:
                 why = failure_of(result)
                 if why:
@@ -951,9 +1173,22 @@ async def run(
                     else:
                         risk.refused = False
                     item.update(status="deferred" if paused(result) else "failed", error=why, result=result)
-                    step_failed = why
+                    step_failed = step_failed or why
                 else:
                     calls_ok += 1
+                    # The fold runs after the last step. Keep only a reference to the
+                    # native pass receipt for this projected row; no music data and
+                    # nothing private in the response or used to resolve later args.
+                    if (step.fields and isinstance(result,dict) and isinstance(result.get("curve_history"),dict)
+                            and info["tool"] in ("midi_compose","midi_add_notes","midi_add_controls","midi_add_lane_points")):
+                        from .transaction import current as current_txn203
+                        scope203=current_txn203()
+                        if scope203 is not None:
+                            vars(scope203).setdefault("_curve_views203",{})[i,j]=result["curve_history"]
+                    if (prior is None and scope222 is not None and scope222.fold_owners
+                            and len(scope222.entries) > start222):
+                        scope222._step_aliases222[i, j] = tuple(
+                            scope222.fold_owners.get(k) for k in scope222.entries[start222:])
                     try:
                         if (info["tool"] == "midi_compose" and not args.get("controls") and
                                 (not isinstance(result, dict) or result.get("native_path") != "apply_16_midi_edit")):
@@ -961,39 +1196,71 @@ async def run(
                         if (not step.fields and midi_report in ("ids","summary")
                                 and info["tool"] in ("midi_edit_notes","midi_edit_controls","midi_edit_lane_points")):
                             view = _edit_copies309(result)
-                        elif parameter_step and not step.fields:
-                            view = parameter_receipt(result, compact, writing=info["tool"] == "plugin_parameters_set")
+                        elif (parameter_reports and info["tool"]=="kontakt_rack" and
+                              midi_report in ("ids","summary") and args.get("receipt")!="full" and
+                              args.get("action","inspect") in ("inspect","controls") and args.get("controls") is None):
+                            from .kontakt_view487 import views
+                            original_panel487=result
+                            result,view=views(result,args)
+                            if step.fields:
+                                source487=result if any("label_table" in key for key in step.fields) else original_panel487
+                                view=project(source487,step.fields)
+                        elif panel_summary:
+                            from .host16_kpanel import _batch_views
+                            result, view = _batch_views(result)
+                            if step.fields:
+                                view = project(result, step.fields)
+                        elif (automation_step or parameter_step or midi_insert) and compact in ("ids","summary") and isinstance(result,dict):
+                            # A visible added_ids / parameter_table must resolve as
+                            # well as the full added / parameters it came from.
+                            if automation_step:
+                                from .automation_views import write_view, compact_points458
+                                if "points" in result and (args.get("detail") or result.get("points_scope") != "affected"):
+                                    # Keep affected references separate from the entire lane
+                                    # even if the second formatting pass fails.
+                                    lane_result = result
+                                    result = {k:v for k,v in result.items() if k not in ("points","points_ids","points_scope")}
+                                    result["points_unavailable"] = True
+                                    result = write_view(lane_result, args.get("action"), "changes",
+                                                        point_id_arg=args.get("point_id"), point_ids=args.get("point_ids"))
+                                view = compact_points458(dict(result), compact)
+                            elif parameter_step:
+                                view = parameter_receipt(result, compact, writing=info["tool"] == "plugin_parameters_set")
+                            else:
+                                view = midi_receipt(result, compact)
+                            if view is not result:
+                                combined = {**view, **result}
+                                if (parameter_step and info["tool"] == "plugin_parameters_set"
+                                        and compact == "summary" and "native_write_requests" in view):
+                                    # The write summary can add per-row units and IDs.
+                                    combined["parameters"] = [{**shown, **raw} for shown,raw in
+                                                              zip(view["parameters"],result["parameters"],strict=True)]
+                                result = combined
+                            if step.fields:
+                                view = project(result, step.fields)
                         else:
                             view = project(result, step.fields) if step.fields else midi_receipt(result, compact)
-                        # The fold runs after the last step. Keep only a reference to the
-                        # native pass receipt for this projected row; no music data and
-                        # nothing private in the response or used to resolve later args.
-                        if (step.fields and isinstance(result,dict) and isinstance(result.get("curve_history"),dict)
-                                and info["tool"] in ("midi_compose","midi_add_notes","midi_add_controls","midi_add_lane_points")):
-                            from .transaction import current as current_txn203
-                            scope203=current_txn203()
-                            if scope203 is not None:
-                                vars(scope203).setdefault("_curve_views203",{})[i,j]=result["curve_history"]
-                        if (prior is None and scope222 is not None and scope222.fold_owners
-                                and len(scope222.entries) > start222):
-                            scope222._step_aliases222[i, j] = tuple(
-                                scope222.fold_owners.get(k) for k in scope222.entries[start222:])
                         item.update(status="ok", result=view)
-                    except MemoryError:
-                        # The call completed. Keep its real receipt and reference values, without a second call.
-                        item.update(status="ok", result=result, projection_error="MemoryError")
+                    except Exception as exc:
+                        # Only presentation runs in this block. Preserve the
+                        # full, already successful receipt and all reference IDs.
+                        item.update(status="ok", result=result, projection_error=type(exc).__name__)
                 full_items.append(result)
             items.append(item)
-            # Stop expanding at the first error. A result already submitted as part
-            # of this same plan must still be accounted for, even after an error.
+            # Always account for items already submitted. Never resend a plan member.
             if step_failed and not ((i, j + 1) in pre and outcomes[pre[i, j + 1]][2]):
-                break
+                if stop_on_error or each is None or j + 1 == len(expanded) or (i,j) in pre or (i,j+1) in pre:
+                    break
+                if tail_kind460 is None:
+                    tail_kind460 = _tail_kind460(info["tool"], expanded, is_write_call)
+                if not _independent460(tail_kind460, item, full_items[-1], raised460, risk):
+                    break
         if each is not None:
             entry["items"] = items
             entry["status"] = "failed" if step_failed else "ok"
             if step_failed:
                 held = items[-1]["status"] == "deferred"
-                unsent = held or plan_not_submitted(items[-1].get("result"))
+                unsent = sum(x["status"] == "deferred" or plan_not_submitted(x.get("result")) for x in items)
                 entry["not_run"] = len(next(iter(each.values()))) - len(items) + int(unsent)
                 if held:
                     entry.update(status="deferred", resume_at=len(items) - 1)
@@ -1002,6 +1269,10 @@ async def run(
             entry.update(items[0])
             full = full_items[0] if full_items else None
         if step_failed:
+            if each is not None and entry["status"] == "failed" and not risk.hold:
+                done = _CompletedItems460((str(j), full_items[j]) for j, row in enumerate(items) if row["status"] == "ok")
+                if done:
+                    completed_items[info["id"]] = completed_items[str(i)] = done
             failures.append({"step": i, "id": info["id"], "tool": info["tool"], "error": step_failed})
             failed = failed or failures[-1]
             blocked.update({info["id"], str(i)})

@@ -195,7 +195,33 @@ static void emitPayload(FILE* f, const MRow& r) {
     }
     fputc('"', f);
 }
-static void emitDetail(FILE* f, const MRow& r, double tick, double length, const expr::Census* display252=nullptr) {
+// A page and its captured children share the same native row order. Skip
+// omitted notes once. Never scan the whole Part per returned note.
+static void pointRows485(FILE* f,const MRow& r,const expr::Census& c,unsigned& cursor485) {
+    const auto& snap=c.present(r.nested);
+    if (c.why || snap.why || !snap.points || !snap.nodes) return;
+    while (cursor485<c.count && c.points[cursor485].note!=r.id) ++cursor485;
+    const unsigned start=cursor485;
+    while (cursor485<c.count && c.points[cursor485].note==r.id) ++cursor485;
+    if (cursor485-start!=snap.nodes) return;
+    bool wrote=false;
+    for (unsigned i=start; i<cursor485; ++i) {
+        const auto& child=c.points[i];
+        if (child.kind!=expr::Kind::Change || child.parent<0 || !std::isfinite(child.native) ||
+            !std::isfinite(child.value) || child.value<0 || child.value>1) continue;
+        const unsigned parent=static_cast<unsigned>(child.parent);
+        if (parent<start || parent>=i) continue;
+        const auto& stream=c.points[parent];
+        if (stream.kind!=expr::Kind::Stream || stream.parent!=-1 || stream.note!=r.id) continue;
+        if (!wrote) fputs(",\"direct_expression_rows\":[",f);
+        fprintf(f,"%s[\"%llx\",\"%llx\",%u,%.17g,%.17g]",wrote?",":"",
+                static_cast<unsigned long long>(child.event),static_cast<unsigned long long>(stream.event),
+                static_cast<unsigned>(child.param),child.native,child.value);
+        wrote=true;
+    }
+    if (wrote) fputc(']',f);
+}
+static void emitDetail(FILE* f, const MRow& r, double tick, double length, const expr::Census* display252=nullptr, unsigned* cursor485=nullptr) {
     fprintf(f, "{\"event_id\":\"%llx\",\"kind\":\"%s\",\"channel\":%d,\"data1\":", static_cast<unsigned long long>(r.id),
             mt::kindName(r.kind), static_cast<int>(r.channel));
     if (r.sysex && r.payloadWhy) fputs("null", f); else fprintf(f, "%u", static_cast<unsigned>(r.word));
@@ -204,6 +230,7 @@ static void emitDetail(FILE* f, const MRow& r, double tick, double length, const
     fprintf(f, ",\"data2_normalized\":%.17g,\"muted\":%s", r.norm, jb(r.muted));
     if (r.kind == mt::Note) fprintf(f, ",\"release_byte\":%d,\"release_normalized\":%.17g,\"note_expression\":%s", r.releaseByte, r.releaseNorm, jb(r.expression));
     expr::detail(f,r,display252);
+    if (cursor485 && r.expression && display252) pointRows485(f,r,*display252,*cursor485);
     emitSharedToken(f,"shared_event_token",sharedEventToken(r));
     if (canCurve(r.kind)) emitCurve(f, r);
     if (r.attrWhy) { fputs(",\"attribute_warning\":", f); js(f, r.attrWhy); }

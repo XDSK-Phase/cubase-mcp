@@ -975,6 +975,23 @@ static const char* selectedMidiPart298(const Directory& d, uintptr_t& result298)
     return nullptr;
 }
 
+// A missing top-level window is normal when the piano roll is docked.
+// Reuse the active project's directory and only the selected events in its
+// single selected MIDI Part. Do not manufacture a context or window. The
+// ordinary selection filter and command's project/selection checks still apply.
+namespace piano {
+static const char* captureEvents(const Directory& directory,Binding& out, Search252* summary=nullptr) {
+    const char* why = capture(directory,out,summary);
+    if (!why || strcmp(why,"no_current_piano_editor_for_active_project")!=0) return why;
+    uintptr_t id=0;
+    const char* selection=selectedMidiPart298(directory,id);
+    if (selection) return selection;
+    out=Binding{};
+    out.primary=id-mdp::kGeneric;
+    out.eventMarks=true;
+    return nullptr;
+}
+}
 // This evidence refers to the Part and the event flags only. It neither
 // identifies an editor nor supplies an editor selection stamp to a writer.
 static void emitMarked298(FILE* f,uintptr_t root298,bool implicit298,const PartRead& pr,const ReadScope& scope) {
@@ -1324,7 +1341,7 @@ static void opReadMidiParts(FILE* f, const char* op) {
         }
         if (req.editorRoot) {
             if (req.editorRoot!=g.activeRoot) { error="editor_project_changed"; return; }
-            if (const char* failure=piano::capture(dir,beforeEditor,&observer252)) { error=failure; return; }
+            if (const char* failure=piano::captureEvents(dir,beforeEditor,&observer252)) { error=failure; return; }
             const uintptr_t active=beforeEditor.primary+0x20;
             if (req.parts[0] && req.parts[0]!=active) { error="requested_part_not_current_in_key_editor"; return; }
             req.parts[0]=active;
@@ -1367,7 +1384,7 @@ static void opReadMidiParts(FILE* f, const char* op) {
         }
         if (req.editorRoot) {
             piano::Binding afterEditor;
-            if (piano::capture(dir,afterEditor) || !afterEditor.same(beforeEditor)) { error="editor_context_changed_during_read"; return; }
+            if (piano::captureEvents(dir,afterEditor) || !afterEditor.same(beforeEditor)) { error="editor_context_changed_during_read"; return; }
         }
         if (req.markedRoot298) { HOST16_MIDI_READ_TEST_STEP(0u,~0u); }
         validateCohortData(dir);   // cohort=0 suppresses display, never weakens expected_part
@@ -1588,6 +1605,9 @@ static void opReadMidiParts(FILE* f, const char* op) {
         }
         if (req.details) {
             fputs(",\"event_details\":[", f); bool comma = false;
+            unsigned cursor485=0;
+            unsigned* page485=(req.snapshot321 && display321 && !summary.why &&
+                summary.nodes==display321->count) ? &cursor485 : nullptr;
             for (unsigned k = first311; k < after311 && pr.firstRow + k < kMaxRows; ++k) {
                 const MRow& r = midiRows()[pr.firstRow + k];
                 if (paged311 && !req.page310.family311(r)) continue;
@@ -1598,7 +1618,7 @@ static void opReadMidiParts(FILE* f, const char* op) {
                     if (!req.page310.includes(r,x.local,pageDetails310)) continue;
                 } else if (((req.editorRoot || req.markedRoot298) && !r.selected) || !req.filter.accept(x, 0)) continue;
                 if (comma) fputc(',', f);
-                comma = true; emitDetail(f, r, x.local, pr.clock.span(r),display321);
+                comma = true; emitDetail(f, r, x.local, pr.clock.span(r),display321,page485);
             }
             fputc(']', f);
         }

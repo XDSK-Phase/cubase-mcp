@@ -39,7 +39,7 @@ def _sampler325(s, section, row, payload):
             and bool(row.get("slot_identity_token")))
 
 
-def _target(s, plugin_id, *, instrument_row=None, sampler325=False):
+def _target(s, plugin_id, *, instrument_row=None, sampler325=False, display_copy=False):
     from ..facade import _PLUGIN_ID_RE
     p = s.project
     fixed = getattr(s.turn, "plugin_id", "")
@@ -53,7 +53,12 @@ def _target(s, plugin_id, *, instrument_row=None, sampler325=False):
         raise _bad("invalid channel epoch and serial")
     kind, slot = m["kind"], int(m["slot"])
     section = {"instrument": "Instrument", "strip": "Strips", "modulator": "Modulators"}.get(kind, "Inserts")
-    if instrument_row is not None:
+    if display_copy:
+        from .host16_plugin_lane import features
+        if (kind!="instrument" or slot!=0 or sampler325 or instrument_row is not None or
+                features(s.only).get("instrument_display_copy_v1") is not True):
+            raise _bad("no owner-scoped instrument display reader")
+    elif instrument_row is not None:
         if (kind != "instrument" or slot != 0 or not (sampler325 or _ordinary(s, section, instrument_row))
                 or instrument_row.get("track_id") != native or instrument_row.get("active_root") != p.root
                 or instrument_row["node_identity_token"] != m["node"]
@@ -88,7 +93,35 @@ def _read(s, op, plugin_id, options="", *, payload=False, instrument_row=None, s
     return reply
 
 
-def _bound_read(s, op, native, section, slot, kind, node, ctrl, *, options="", payload=False):
+def _display_copy(s, plugin_id):
+    """Bound primary instrument read, no archive, receipt, editor or export."""
+    target = _target(s,plugin_id,display_copy=True)
+    r = _bound_read(s,SNAPSHOT,*target,display_copy=True)
+    from .host16_instrument_values import _SEEN, _token
+    b = r.get("instrument_read") or {}
+    cid=r.get("class_id")
+    seen=_SEEN.get(plugin_id,{})
+    proof=getattr(s.turn,"instrument_pp",None)
+    if (not isinstance(b,dict) or b.get("binding_unchanged") is not True or b.get("slot_member") is not True
+            or b.get("observation_only") is not False or b.get("writes_enabled") is not False
+            or not _token(b.get("slot_identity_token")) or b["slot_identity_token"] in target[-2:]
+            or type(cid) is not str or not re.fullmatch("[0-9A-F]{32}",cid) or cid=="0"*32
+            or b.get("class_id")!=cid or proof and proof[:2]!=(plugin_id,cid)
+            or seen.get("channel_class")=="sampler"
+            or b.get("channel_class") not in (None,"instrument") or r.get("display_copy") is not True):
+        raise _bad("The instrument binding changed before the display read.", r.get("id"))
+    tokens=b.get("instance_tokens")
+    if (type(tokens) is not dict or set(tokens)!={"controller_wrapper","component_wrapper","component"}
+            or not _token(tokens.get("controller_wrapper"))
+            or any(x is not None and not _token(x) for x in tokens.values())):
+        raise _bad("The display reader could not establish the instrument identity.",r.get("id"))
+    now=dict(class_id=cid,slot=b["slot_identity_token"],**tokens)
+    if any(seen.get(k) not in (None,v) for k,v in now.items()):
+        raise _bad("The instrument changed while resolving a display value.",r.get("id"))
+    return r
+
+
+def _bound_read(s, op, native, section, slot, kind, node, ctrl, *, options="", payload=False, display_copy=False):
     p = s.project
     table = s.ladder.table().raw
     rows = [row for row in table.get("operation_levels") or () if isinstance(row,dict) and row.get("operation") == op]
@@ -98,7 +131,10 @@ def _bound_read(s, op, native, section, slot, kind, node, ctrl, *, options="", p
         raise _bad("no scoped PP1 read declaration for "+op)
     head = f"{op}:{native}:section={section}:slot={slot}:child=0"
     guard = f":{p.wire}:node={node}:controller={ctrl}"
-    r = s.native(head+options+guard+(":payload=1" if payload else ""))
+    if display_copy and (op!=SNAPSHOT or options or payload or kind!="instrument" or slot!=0):
+        raise _bad("Expected one bound instrument formatter read.")
+    suffix = ":display_copy=1" if display_copy else ":payload=1" if payload else ""
+    r = s.native(head+options+guard+suffix)
     if not isinstance(r, dict):
         raise _bad("invalid reply")
     if r.get("ok") is not True:

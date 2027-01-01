@@ -126,7 +126,7 @@ def _verify_chunks(chunks, *, shared, include_bytes):
     return raw
 
 
-def validate_snapshot(r: dict, *, requested: bool | None = None) -> dict[str, bytes]:
+def validate_snapshot(r: dict, *, requested: bool | None = None, display_copy=False) -> dict[str, bytes]:
     """Check SDK scope and repeat evidence. Host identity is checked separately at the live request boundary."""
     _require(isinstance(r,dict) and r.get("ok") is True and r.get("operation") == SNAPSHOT
              and r.get("read_only") is True and r.get("same_instance_verified") is True
@@ -151,6 +151,13 @@ def validate_snapshot(r: dict, *, requested: bool | None = None) -> dict[str, by
     scope = { (True, True): "component_and_controller", (True, False): "component_only",
               (False, True): "controller_only", (False, False): "no_serialized_state" }[comp,cont]
     _require(r.get("state_scope") == scope, "inconsistent_state_scope")
+    if display_copy:
+        _require(r.get("display_copy") is True and r.get("plugin_kind")=="instrument" and
+                 not ask and raw and comp and payload.get("Comp") and r.get("preset_exportable") is False
+                 and r.get("repeat_checked") is False and "byte_stable" in r and r["byte_stable"] is None
+                 and "second_read" in r and r["second_read"] is None, "expected_one_private_display_read")
+        return payload
+    _require("display_copy" not in r, "a display sample cannot be used as a preset")
     repeated = ask and (comp or cont)
     _require(r.get("repeat_checked") is repeated and "byte_stable" in r and "second_read" in r,
              "missing_repeat_evidence")

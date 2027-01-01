@@ -19,6 +19,11 @@ def available(only):
     return isinstance(mixer, dict) and mixer.get("compiled") is True and mixer.get("slot_identity_v1") is True
 
 
+def mod_power461(only):
+    chain=(getattr(only,"status",None) or {}).get("read_chain") or {}
+    return available(only) and chain["mixer_write"].get("modulator_power_switch_v1") is True
+
+
 def _matches(r, op, project, native, section, index):
     return (r.get("operation") == op and r.get("scope_identity_v1") is True
             and r.get("pid", project.pid) == project.pid and r.get("thread", project.thread) == project.thread
@@ -57,7 +62,8 @@ def run(s, action, channel, index, *, section, power=None, bypassed=None, checkp
     from .host16_mixer import Mixer, _source_report
     if not available(s.only):
         raise BridgeError("The scoped slot-control reader is unavailable.", outcome="not_submitted")
-    if (type(index) is not int or not 0 <= index <= 63 or section not in ("Inserts", "Instrument", "Strips") or section == "Strips" and index > 5
+    if (type(index) is not int or not 0 <= index <= 63 or section not in ("Inserts", "Instrument", "Strips", "Modulators") or section == "Strips" and index > 5
+            or section=="Modulators" and (index>15 or action!="set_power" or not mod_power461(s.only))
             or section == "Instrument" and index != 0):
         raise ValueError("Use an Insert index or instrument slot_index=0.")
     if (action not in ("inspect_power", "inspect_controls", "set_power", "set_bypass")
@@ -80,6 +86,8 @@ def run(s, action, channel, index, *, section, power=None, bypassed=None, checkp
         scope += ":section=Instrument"
     elif section == "Strips":
         scope += ":section=Strips"
+    elif section=="Modulators":
+        scope += ":section=Modulators"
     scope += f":slot={index}"
     first = mixer._control(f"{_INSPECT}:{scope}", ch, source)
     if not isinstance(first, dict):
@@ -88,11 +96,16 @@ def run(s, action, channel, index, *, section, power=None, bypassed=None, checkp
             or first.get("read_only") is not True or first.get("host_calls_this_request") != 0
             or any(first.get(k) is not None and type(first[k]) is not bool for k in ("bypassed", "power"))):
         _refuse(first.get("error") or "Slot scope or switch readback changed.", first)
+    if section=="Modulators" and (first.get("external_hardware") is not False or first.get("bypassed") is not None):
+        _refuse("Expected the modulator's own On switch.",first)
     identified = first.get("slot_identity_verified") is True and _identity(first, section)
     identity = {k: first.get(k) for k in _FIELDS}
     current = {**identity, **{k: first.get(k) for k in ("plugin_name", "power", "bypassed", "power_why",
                                                        "bypass_why", "plugin_class_id_why")},
                "slot_identity_verified": identified, **_power(first.get("power"))}
+    if section == "Modulators":
+        # "On" is a slot switch. It reports no processing state, even when off.
+        current["processing_active"] = None
     base = {"channel_id": ch, "section": section, "slot_index": index, "action": action,
             "before_slot_power_on": first.get("power"), "read_request_id": str(first.get("id"))}
     if source:
@@ -116,7 +129,7 @@ def run(s, action, channel, index, *, section, power=None, bypassed=None, checkp
     if before is desired:
         mixer._legacy_join(ch, source)
         return {**result, "after": current, "status": "no_change", "submitted": False,
-                "effect_verified": True, "setter_calls": 0, **_power(current["power"])}
+                "effect_verified": True, "setter_calls": 0, **_power(current["power"]), **({"processing_active":None} if section=="Modulators" else {})}
     if section == "Instrument" and first.get("instrument_class_qualified") is not True:
         _refuse("instrument_slot_observation_pending_for_channel_class", first)
     op = "set_insert_slot_" + what
@@ -146,6 +159,7 @@ def run(s, action, channel, index, *, section, power=None, bypassed=None, checkp
                   after={**identity, key:r["after"]} if exact and type(r.get("after")) is bool else None)
     if key == "power":
         result.update(_power(r.get("after") if exact else None))
+        if section=="Modulators": result["processing_active"]=None
     if matched:
         result.update(status="applied", result_unknown=False, undo_kind=r.get("undo_kind"),
                       mixconsole_history_verified=r.get("mixconsole_history_verified") is True,

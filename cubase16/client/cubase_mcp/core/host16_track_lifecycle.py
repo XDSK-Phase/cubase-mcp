@@ -237,6 +237,23 @@ def _bus_menus(studio, s, buses, checkpoint) -> dict:
     return result
 
 
+def _created_rows458(observed, refs):
+    """Rows observed after Submit, used only for native_kind on this request."""
+    if (not isinstance(observed, dict) or observed.get("verified") is not True
+            or observed.get("complete") is not True or observed.get("names_not_readable_here") != 0):
+        return None
+    items = observed.get("new_target_placements")
+    if not isinstance(items, list) or len(items) != len(refs):
+        return None
+    by_id = {}
+    for item in items:
+        if (not isinstance(item, dict) or not isinstance(item.get("ref"), str)
+                or not isinstance(item.get("native_class_family"), str)):
+            return None
+        by_id[item["ref"]] = item
+    return by_id if by_id.keys() == set(refs) else None
+
+
 def _create_all(s, lane, project, tracks, checkpoint, *, created_frame=None, palette_index=None) -> dict:
     """15's create_tracks (core/track_create.py) for one request: same choice of layouts, same checks of the reply, same result."""
     from .track_create import BUS_KINDS, _REF, _speaker_choice, _undo_label, _wire
@@ -358,22 +375,25 @@ def _create_all(s, lane, project, tracks, checkpoint, *, created_frame=None, pal
         _finish_creation_color(result)
     if kind == "mixed":
         result["created_as"] = "one mixed-kind request (one Cubase History entry)"
-    try:                                        # as 15: Cubase's own class name per new track; absent when unreadable
-        frame, nodes = _rows(lane, project)
-        if created_frame is not None:
-            created_frame.update(frame)   # midi_compose qualifies the returned ref before colouring it
-        if check_names:
-            # Same scoped directory checks as set_color. No second read or scan.
+    # Some compound operations request the full frame. Never hand them placements.
+    rows = None if check_names or created_frame is not None else _created_rows458(observed, refs)
+    if rows is None:
+        try:                                        # as 15: Cubase's own class name per new track; absent when unreadable
+            frame, nodes = _rows(lane, project)
+            if created_frame is not None:
+                created_frame.update(frame)   # midi_compose qualifies the returned ref before colouring it
+            if check_names:
+                # Same scoped directory checks as set_color. No second read or scan.
+                rows = {}
+                if (_colour_source(project, frame) and frame.get("two_track_snapshots_stable", True) is True
+                        and frame.get("project_id", project.id) == project.id):
+                    for node in nodes:
+                        key = node.get("event_ref")
+                        rows[key] = node if key not in rows else {}
+            else:
+                rows = {n.get("event_ref"): n for n in nodes}
+        except (BridgeError, KeyError, ValueError, TypeError, AttributeError):
             rows = {}
-            if (_colour_source(project, frame) and frame.get("two_track_snapshots_stable", True) is True
-                    and frame.get("project_id", project.id) == project.id):
-                for node in nodes:
-                    key = node.get("event_ref")
-                    rows[key] = node if key not in rows else {}
-        else:
-            rows = {n.get("event_ref"): n for n in nodes}
-    except (BridgeError, KeyError, ValueError, TypeError, AttributeError):
-        rows = {}
     for track, ref in zip(created, refs):
         node = rows.get(ref) or {}
         if family := node.get("native_class_family"):

@@ -15,6 +15,7 @@ struct Request {
     int from=-1,to=-1;
     Frame expected{};
     unsigned long long receipt=0;
+    bool modulators=false;
 };
 inline bool resolution(Action a) { return a!=Action::Empty && a!=Action::Reorder; }
 template<class T> inline bool number(std::string_view s,T& value,int base) {
@@ -44,6 +45,9 @@ inline bool frame(std::string_view wire,Frame& f) {
 inline bool parse(const char* body,Action a,Request& r) {
     if(!body || std::strlen(body)>700) return false;
     std::string_view w(body),v;
+    constexpr std::string_view rack="section=Modulators:";
+    r.modulators=w.substr(0,rack.size())==rack;
+    if(r.modulators) w.remove_prefix(rack.size());
     if(!field(w,"expected_pid=",v) || !number(v,r.pid,10) || !r.pid ||
        !field(w,"expected_root=",v) || !number(v,r.root,16) || !r.root ||
        !field(w,"track_id=",v,a==Action::Inspect)) return false;
@@ -57,11 +61,11 @@ inline bool parse(const char* body,Action a,Request& r) {
     return !resolution(a) || (field(w,"receipt=",v,true) && number(v,r.receipt,10) && r.receipt);
 }
 inline bool sameScope(const Request& a,const Request& b) {
-    return a.pid==b.pid && a.root==b.root && a.epoch==b.epoch && a.serial==b.serial &&
+    return a.modulators==b.modulators && a.pid==b.pid && a.root==b.root && a.epoch==b.epoch && a.serial==b.serial &&
         a.from==b.from && a.to==b.to && a.expected==b.expected;
 }
-inline bool project(const Frame& before, int from,int to,bool occupied,bool sourceAnchor,Frame& after) {
-    if(from<0 || from>=16 || to<0 || to>=16 || from==to || !before[from] ||
+inline bool project(const Frame& before, int from,int to,bool occupied,bool sourceAnchor,Frame& after,int width=16) {
+    if(width<1 || width>16 || from<0 || from>=width || to<0 || to>=width || from==to || !before[from] ||
         ((before[to]!=0)!=occupied)) return false;
     after=before;
     after[from]=0;
@@ -75,8 +79,8 @@ inline bool project(const Frame& before, int from,int to,bool occupied,bool sour
         // Stock generic vacancy arm searches right first, including a source
         // released by the same transfer, then searches left.
         hole=to;
-        while(hole<16 && after[hole]) ++hole;
-        if(hole==16) {
+        while(hole<width && after[hole]) ++hole;
+        if(hole==width) {
             hole=to-1;
             while(hole>=0 && after[hole]) --hole;
             if(hole<0) return false;

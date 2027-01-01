@@ -253,13 +253,41 @@ class Kontakt(SoundTracks, Live):
         if slot is None:
             slot = ((self.plugins_read_slots(channel=track, kind="instruments").get("instruments") or {}).get("slots") or [{}])[0]
         target = CubaseStudio._drop_target(self, track, slot=slot)
+        if (scope := vars(self).get("_finishing_multi458")) is not None:
+            # The ordinary finish call already determined this slot's identity.
+            scope["target"] = (target, instance(slot))
+
         if _drop_owner.get() is not None:
             _drop_owner.set(instance(slot) or "")
         return target
 
     _track_names = _of15("_track_names")
     _new_track_for = _of15("_new_track_for")
-    _finish_sound_drop = _of15("_finish_sound_drop")
+
+    def _finish_sound_drop(self, track, *, checkpoint=None):
+        from ..facade import CubaseStudio
+        from .host16_krefresh import finished_multi
+        # A Kontakt view belongs to this one dispatch. Don't confer drop
+        # ownership on a finish operation or use a user-facing track name.
+        scope = {}
+        object.__setattr__(self, "_finishing_multi458", scope)
+        try:
+            out = CubaseStudio._finish_sound_drop(self, track, checkpoint=checkpoint)
+        finally:
+            vars(self).pop("_finishing_multi458", None)
+        finished_multi(self._studio, scope.get("target"), out)
+        return out
+
+    def _cache_pending_drop(self, pend):
+        self._studio._cache_pending_drop(pend)
+        owner = _drop_owner.get()
+        if (owner and (pend.queued or pend.submission_unconfirmed)
+                and str(pend.file).casefold().endswith(".nkm")
+                and not getattr(pend, "_notified_multi458", False)):
+            from .host16_krefresh import queued_multi
+            queued_multi(self._studio, pend, owner)
+            pend._notified_multi458 = True
+
     _load_sound = _of15("_load_sound")
     _kontakt_apply_routes = _of15("_kontakt_apply_routes")
 
@@ -324,3 +352,98 @@ def route(name, studio, only, args, kwargs):
 
 
 __all__ = ["FLAG", "Kontakt", "available", "by_drop", "drops", "route"]
+
+
+class _DropControls454:
+    """Read PP1 on this exact open session. No second mailbox and no new editor."""
+    def __init__(self, s, pid):
+        self.turn = Turn("plugin_parameters_read", plugin_id=pid)
+        self.project, self.ladder, self.only, self._session = s.project, s.ladder, s.only, s
+
+    def native(self, command):
+        from .host16_values import OP
+        if (not command.startswith(OP+":") or ":ids=" not in command
+                or not command.endswith((":instrument_table=1", ":instrument_read=1"))):
+            raise BridgeError("Expected a read of published instrument parameters.")
+        vars(self._session).pop("_rack_capture", None)  # same lifetime as KontaktSession.call
+        packet = self._session.native(command)
+        if isinstance(packet,dict) and isinstance(packet.get("parameters"),list):
+            for q in packet["parameters"]:
+                if isinstance(q,dict) and q.get("display") and (
+                        "display_result" in q and (type(q["display_result"]) is not int or q["display_result"] != 0)
+                        or q.get("display_available") is False):
+                    raise BridgeError("Contradictory controller display in the snapshot observation.")
+        return packet
+
+
+def _published454(view, plugin_id, ids, *, project=None, preparing=False):
+    """None means legacy caller. An inconclusive exact read never falls back to page numbers."""
+    from . import batch_scope, host16_instrument_values as iv, host16_param_selection as select
+    from ..kontakt_loader import KONTAKT_CLASS_ID
+    from ..kontakt_rack import _requires_pause
+    during = project is not None
+    if during:
+        if not isinstance(view, KontaktSession) or not iv.enabled(view.only):
+            return None
+        guard = vars(view).get("_drop_wire")
+        if (not guard or guard._expected != plugin_id
+                or not plugin_id.startswith(f"{project.id}.{guard._native}.instrument.0.")
+                or any(getattr(view.project,k) != getattr(project,k) for k in ("id","pid","thread","root"))
+                or view.turn.uncertain_write):
+            return []
+        reader = _DropControls454(view, plugin_id)
+    elif not isinstance(view, Kontakt) or not iv.enabled(view._only):
+        return None
+    unique = sorted({n for n in ids if type(n) is int and 0 <= n <= 0xffffffff})
+    out = []
+    count = None
+    with batch_scope.fresh_reads():
+        for start in range(0,len(unique),200):
+            requested = unique[start:start+200]
+            if during:
+                page = select.by_id(reader, plugin_id, requested, limit=len(requested))
+            else:
+                page = view.plugin_parameters_read(plugin_id=plugin_id,
+                      query="id:"+",".join(map(str,requested)), offset=0, limit=len(requested), display=True)
+            if isinstance(page,dict):
+                if page.get("modal_dialog_open") or page.get("blocked_by_dialog") or page.get("reason") == "modal_dialog_open":
+                    from .mailbox import ModalDialogUp
+                    raise ModalDialogUp(page.get("request_id") or 0, page)
+                if page.get("busy") or page.get("status") in ("busy","needs_user"):
+                    raise BridgeError("Cubase is busy during the Kontakt parameter read.",
+                                      outcome="busy", request_id=page.get("request_id"))
+                if page.get("do_not_replay") or _requires_pause({k:v for k,v in page.items() if k!="parameters"}):
+                    raise BridgeError("The Kontakt parameter read was interrupted.",
+                                      outcome="unknown", request_id=page.get("request_id"))
+                if preparing and (page.get("plugin_id",plugin_id) != plugin_id
+                        or page.get("class_id", KONTAKT_CLASS_ID) != KONTAKT_CLASS_ID
+                        or page.get("reason") in ("instrument_changed","same_tokens_other_class")
+                        or page.get("instance_note") and start > 0):
+                    changed = BridgeError("The Kontakt instance changed before the snapshot was sent.",
+                                          request_id=page.get("request_id"))
+                    changed.instrument_identity_conflict = True
+                    raise changed
+            if (not isinstance(page,dict) or page.get("plugin_id") != plugin_id
+                    or page.get("class_id") != KONTAKT_CLASS_ID
+                    or page.get("query_match") != "exact_parameter_ids_in_request_order"
+                    or page.get("ok") is False or page.get("status") in ("failed","incomplete","refused","not_submitted")
+                    or type(page.get("offset")) is not int or page["offset"] != 0 or page.get("next_offset") is not None
+                    or page.get("read_only") is not True or page.get("instance_note")
+                    or page.get("error")
+                    or type(page.get("total_plugin_parameters")) is not int
+                    or count is not None and count!=page["total_plugin_parameters"]):
+                return []
+            count = page["total_plugin_parameters"]
+            rows = page.get("parameters")
+            if not isinstance(rows, list) or any(not isinstance(r,dict) for r in rows):
+                return []
+            echoed = [r.get("parameter_id") for r in rows]
+            if not all(type(k) is int for k in echoed):
+                return []
+            found = set(echoed)
+            if len(found) != len(echoed) or echoed != [k for k in requested if k in found]:
+                return []
+            out.extend(r for r in rows if not r.get("hidden") and not r.get("data")
+                       and r.get("can_automate") is True and r.get("title") != "NIKT0008"
+                       and type(r.get("normalized")) in (int,float) and 0 <= r["normalized"] <= 1)
+    return out

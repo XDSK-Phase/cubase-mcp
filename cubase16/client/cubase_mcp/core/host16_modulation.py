@@ -161,6 +161,18 @@ def _target(s, mixer, store, native, item) -> dict:
     """{place test, parameter id or channel tag} of the wanted target."""
     from ..facade import _PLUGIN_ID_RE
     target, wanted, ch = item.target, item.parameter, None
+    slot461 = getattr(item,"target_modulator_slot",None)
+    if slot461 is not None:
+        if _PLUGIN_ID_RE.fullmatch(target or ""):
+            raise _no("Use target=plugin_id alone, or target=channel with target_modulator_slot.")
+        other = mixer.native(mixer.resolve(target)) if target else native
+        places = [x["place"] for x in store["places"] if isinstance(x.get("place"),dict)
+                  and x["place"].get("section")=="modulator" and x["place"].get("track_id")==other
+                  and x["place"].get("slot")==slot461]
+        target = X.plugin_id_of(places[0],s.project.id) if len(places)==1 else None
+        if not target:
+            raise _no(f"Modulator slot {slot461} has no unique connected controller on the target channel. Check mixer_read(fields=['modulators']).")
+        # Reuse the standard parameter and identity checks below, including protected data controls.
     parsed = _PLUGIN_ID_RE.fullmatch(target or "")
     if target and not parsed:
         try:
@@ -434,31 +446,145 @@ def _nameless(plan) -> str:
     return f"No tool can name this target (device {device}, parameter tag {tag}), so the connection can only be made again by hand."
 
 
-def removed_with(s, native, slot, project_channel) -> dict:
-    """The connections of the modulator in `slot` as ready edits, read before it is removed."""
+def _routing_pairs482(store):
+    # Compare the two ends rather than connection tokens. Depth alone can change a token.
+    from collections import Counter
+    pairs = Counter()
+    for link in store["routings"]:
+        if not isinstance(link, dict):
+            raise ValueError("Invalid modulation row.")
+        ends = (link.get("source"), link.get("target"))
+        if not all(isinstance(p, dict) and X._device(p) is not None and type(p.get("param_tag")) is int for p in ends):
+            raise ValueError("Incomplete modulation endpoints.")
+        pairs[tuple(_address(p) for p in ends)] += 1
+    return pairs
+
+
+def _neighbors482(store):
+    # Cubase's place token binds the device, slot, channel and controller. Do not
+    # offer an edit against a different instance which happens to have this slot.
+    places = {}
+    for row in store.get("places") or ():
+        device = X._device(row)
+        place = row.get("place")
+        token = place.get("at") if isinstance(place, dict) else None
+        places[device] = token if device not in places and isinstance(token, str) else None
+    return places
+
+
+def removed_with(s, native, slot, project_channel, *, expected=None, held=None) -> dict:
+    """One fresh pre-change table, including links TO a modulator which has no outgoing links."""
     reply = _store_reply(s)
     from .host16_plugin_load import _check_modulator_source
     _check_modulator_source(s, reply)
     try:
-        return _reconnect_edits(s, native, slot, project_channel, _decode_store(s, reply))
-    except (BridgeError, ValueError) as exc:
-        return {"edits": [], "not_covered": [str(exc)]}
+        store = _decode_store(s, reply)
+        return _reconnect_edits(s, native, slot, project_channel, store, expected=expected, held=held)
+    except (BridgeError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        return {"edits": [], "not_covered": [_bare(exc)]}
 
 
-def _reconnect_edits(s, native, slot, project_channel, store):
+def _reconnect_edits(s, native, slot, project_channel, store, *, expected=None, held=None):
+    from math import isfinite
     from types import SimpleNamespace as Item
-    m = Item(slot=slot, op="remove", output=None)
-    device, _, outputs = _source(s, store, native, m)
-    edits, lost = [], []
-    for link in _links(store, device):
-        plan = {"item": m, "target": None, "device": device, "channel_id": project_channel, "outputs": outputs,
-                "source_tag": link["source"]["param_tag"], "end": _address(link["target"])}
-        _name_target(plan, link, s)
-        back = _inverse(plan, _state(link))
-        edits.append(back) if back else lost.append(_nameless(plan))
-        if back and (gap := _unread(plan, _state(link))):
-            lost.append(gap)
+    item = Item(slot=slot, op="remove", output=None)
+    device, _, outputs = _source(s, store, native, item)
+    device = str(device)
+    places = [p.get("place") for p in store["places"] if X._device(p) == device]
+    if len(places) != 1 or not isinstance(places[0], dict):
+        raise ValueError("The modulator has no unique device identity.")
+    if expected and X.plugin_id_of(places[0], s.project.id) != expected:
+        raise ValueError("The routing table could not identify the original modulator instance.")
+    pairs = _routing_pairs482(store)
+    involved = {k: n for k, n in pairs.items() if device in (k[0][0], k[1][0])}
+    outgoing = sum(n for (start, _), n in involved.items() if start[0] == device)
+    incoming = sum(n for (_, end), n in involved.items() if end[0] == device)
+    outputs_by_device = {}
+    for row in store.get("outputs") or ():
+        if isinstance(row, dict) and type(row.get("param_tag")) is int:
+            outputs_by_device.setdefault(X._device(row), set()).add(row["param_tag"])
+    edits, lost, plans = [], [], []
+    for link in store["routings"]:
+        start, end = _address(link["source"]), _address(link["target"])
+        key = (start, end)
+        if key not in involved:
+            continue
+        if involved[key] != 1:
+            lost.append("Repeated modulation endpoints cannot be restored independently.")
+            continue
+        state = _state(link)
+        if (type(state["depth"]) not in (int, float) or not isfinite(state["depth"])
+                or state["polarity"] not in ("bipolar", "unipolar") or type(state["active"]) is not bool):
+            lost.append("A connection had unreadable depth, polarity or activation.")
+            continue
+        if start[1] < KEY_BIAS or start[1] not in outputs_by_device.get(start[0], ()):
+            lost.append("The original modulation output could not be identified.")
+            continue
+        if start[0] == device and end[0] != device:
+            plan = {"item": item, "target": None, "device": device, "channel_id": project_channel, "outputs": outputs,
+                    "source_tag": start[1], "end": end}
+            _name_target(plan, link, s)
+            back = _inverse(plan, state)
+            if back is None:
+                lost.append(_nameless(plan))
+                continue
+        else:
+            # A new load has a new plug-in ID. Resolve the destination by channel + slot
+            # at the user's next request, including an incoming route across stack layers.
+            src = X._endpoint(link["source"], s.project.id, False)
+            dst = X._endpoint(link["target"], s.project.id, False)
+            if (src.get("section") != "modulator" or not src.get("plugin_id")
+                    or type(dst.get("parameter_id")) is not int
+                    or dst["parameter_id"] < 0 or dst["parameter_id"] + KEY_BIAS != end[1]
+                    or dst.get("section") != "modulator" or dst.get("channel_id") != project_channel
+                    or dst.get("slot") != slot or (expected and dst.get("plugin_id") != expected)):
+                lost.append("The source or target of an incoming connection could not be identified.")
+                continue
+            back = {"channel": src["channel_id"], "modulation": {
+                "op": "add", "slot": src["slot"], "output": start[1] - KEY_BIAS,
+                "target": project_channel, "target_modulator_slot": slot,
+                "parameter": dst["parameter_id"], **state}}
+        edits.append(back)
+        plans.append(key)
+    if held is not None:
+        held.update(before=involved, planned=plans, incoming=incoming, outgoing=outgoing,
+                    removed_device=device, neighbors=_neighbors482(store))
     return {"edits": edits, **({"not_covered": lost} if lost else {})}
+
+
+def check_detached482(s, held, back):
+    """Count former endpoint pairs absent from the current project. Never sends an edit."""
+    before = held.get("before")
+    if before is None:
+        return {"status": "before_unknown", "removed": None}
+    total = sum(before.values())
+    out = {"before": total, "incoming_before": held["incoming"], "outgoing_before": held["outgoing"]}
+    if not total:
+        return {**out, "status": "none_before", "removed": 0}
+    try:
+        reply = _store_reply(s)
+        from .host16_plugin_load import _check_modulator_source
+        _check_modulator_source(s, reply)
+        store = _decode_store(s, reply)
+        current = _routing_pairs482(store)
+        neighbors = _neighbors482(store)
+    except (BridgeError, ModalDialogUp, OSError, ValueError, TypeError, KeyError, AttributeError):
+        # A confirmed slot change stays confirmed even if the routing read is unavailable.
+        return {**out, "status": "after_unknown", "removed": None}
+    present = sum(min(n, current[k]) for k, n in before.items())
+    if back:
+        checked = []
+        for key, edit in zip(held["planned"], back["edits"]):
+            if current[key]:
+                continue
+            other = [d for d, _ in key if d != held["removed_device"]]
+            if any(held["neighbors"].get(d) and held["neighbors"][d] != neighbors.get(d) for d in other):
+                back.setdefault("not_covered", []).append("An adjacent device moved or is no longer identifiable.")
+                continue
+            checked.append(edit)
+        back["edits"] = checked
+    return {**out, "status": "old_endpoints_present" if present else "old_endpoints_absent",
+            "removed": total - present, "still_present": present}
 
 
 def _numbered(exc, index):
@@ -529,7 +655,7 @@ def _send(s, op, plan, token, values, checkpoint) -> dict:
         if reply["host_result_meaning"] == EXISTS:
             text += " The connection is there: change it with op='set'."
         if reply["host_result_meaning"] == ONLY_HERE:
-            text += " A modulator moves parameters of its own channel only: load one on the target's channel."
+            text += " Cubase rejected this source and destination. Use a modulator on the target channel or its instrument Stack."
     else:
         text = f"{REFUSED[code.partition('(')[0]]} ({code.partition('(')[0]})." if code.partition("(")[0] in REFUSED else f"{op}: {code}."
     raise BridgeError(text + " Nothing was written by this request.", outcome="not_submitted", request_id=reply.get("id"))
@@ -940,6 +1066,70 @@ def _refuse_closed(s, edits, original) -> None:
         closed = s.ladder.refuse_reply(f"mixer_edit ({shut[0]})", {"ok": False, "id": report.get("id"), "error": CLOSED})
         closed.args = (f"{closed} Also, before that: {original}",)
         raise s.refused(shut[0], closed, True) from original
+
+
+def preview461(s, edits, checkpoint=None):
+    """No write route. Ask Cubase about each new connection in isolation; show exact existing targets for edits."""
+    from . import host16_mixer as M, host16_outcomes as outcomes
+    if not edits or any(e.modulation is None or
+                        set(e.model_dump(exclude_none=True,exclude_defaults=True)) - {"channel","modulation"}
+                        for e in edits):
+        raise ValueError("To preview modulation, send only channel and modulation in each edit.")
+    mixer = M.Mixer(s)
+    store = _edit_store(s)
+    rows = []
+    for i,e in enumerate(edits):
+        if checkpoint is not None:
+            checkpoint()
+        try:
+            p = _plan(s,mixer,store,i,e)
+        except (BridgeError,ValueError) as exc:
+            if isinstance(exc,BridgeError) and getattr(exc,"outcome",None)!="not_submitted":
+                raise
+            rows.append(dict(index=i,status="unresolved",detail=str(exc)))
+            continue
+        m = p["item"]
+        t = p.get("target") or {}
+        row = {"index":i,"op":m.op,"channel_id":p["channel_id"],"slot":m.slot,
+               "target":{k:t[k] for k in ("channel_id","parameter_id","parameter","plugin_id") if k in t}}
+        rows.append(row)
+        old = _find(store,p)
+        if old is not None:
+            row["current"] = _state(old)
+        if m.op!="add":
+            row.update(status="resolved" if p["calls"] else "unchanged",checked_by_cubase=False)
+            continue
+        # The .174 test branch asks the modulation service if the endpoint pair is eligible.
+        # It never calls Add with test=false and does not validate follow-on depth or polarity.
+        wire = (f"add_modulation_routing:source={p['device']}.{p['source_tag']}"
+                f":target={p['end'][0]}.{p['end'][1]}:expected_connection={p['token']}"
+                f"{p['at']}:depth={m.depth!r}:test_only=1")
+        r = s.native(wire, writes=False, checkpoint=checkpoint)
+        if (not isinstance(r,dict) or C.executed(r) or outcomes.uncertain(r)
+                or any(r.get(k) for k in ("receipt_pending","pending_receipt","pending_batch",
+                                              "result_unknown","changed","project_touched","active_project_changed"))
+                or r.get("submitted") is not False or r.get("executed") is not False
+                or r.get("writes_performed") != 0 or r.get("submit_count") != 0):
+            raise BridgeError("Modulation check did not confirm zero submissions. Do not replay.",
+                              outcome="unknown", request_id=r.get("id") if isinstance(r,dict) else None)
+        row["request_id"] = r.get("id")
+        accepted = (r.get("ok") is True and r.get("outcome")=="allowed_by_cubase"
+                    and r.get("host_result")==6 and r.get("host_result_meaning")=="allowed")
+        denied = (r.get("ok") is False and r.get("outcome")=="refused_by_cubase"
+                  and type(r.get("host_result")) is int and r["host_result"] in range(6))
+        if not (accepted or denied):
+            raise _no(f"Edit {i}: {r.get('error') or 'Cubase did not answer the connection check'}.",
+                      request_id=r.get("id"))
+        reason = r.get("host_result_meaning")
+        row.update(status="allowed" if accepted else "refused",checked_by_cubase=True,
+                   reason=reason,output=m.output if m.output is not None else p["source_tag"]-KEY_BIAS)
+        if reason==EXISTS:
+            row["hint"]="Use op='set' to edit the existing connection."
+        elif reason==ONLY_HERE:
+            row["hint"]="Use the destination channel's modulator or its parent Stack."
+    return {"status":"preview","preview":True,"project_id":s.project.id,"submitted":False,
+            "writes_performed":0,"edits":rows,
+            "scope":"Add checks each source and target in the current project, independently. Set/remove show current links. Depth, later batch edits and resulting sound are not predicted."}
 
 
 def edit(s, edits, priority_answer, checkpoint=None, mixer=None) -> dict:

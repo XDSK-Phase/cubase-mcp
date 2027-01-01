@@ -27,7 +27,9 @@ def _decode(raw, code, bits):
 def render_clip(path, temp, start, duration, gain_db):
     """Stream only the explicit window, in source channels and sample rate."""
     import numpy as np
-    hdr = parse_wav_header(Path(path))
+    import io
+    memory = isinstance(path, bytes)
+    hdr = parse_wav_header(path if memory else Path(path))
     if not hdr:
         raise ValueError("Clip preview needs a PCM or floating-point WAV. Omit clip options to play the source directly.")
     if not isfinite(start) or start < 0 or (duration is not None and (not isfinite(duration) or duration <= 0)):
@@ -53,7 +55,8 @@ def render_clip(path, temp, start, duration, gain_db):
     # Only soften cuts inside the source. Preserve natural transients at the original edges.
     ramp = min(round(0.003 * rate), count // 2)
     clipped = 0
-    with Path(path).open("rb") as fh, wave.open(str(temp), "wb") as out:
+    source = io.BytesIO(path) if memory else Path(path).open("rb")
+    with source as fh, wave.open(temp if isinstance(temp, io.BytesIO) else str(temp), "wb") as out:
         fh.seek(hdr["data_offset"] + first*align)
         out.setparams((channels, 2, rate, count, "NONE", "not compressed"))
         step = max(1, 262144 // align)

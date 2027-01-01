@@ -153,6 +153,93 @@ static bool stageMidiCurve(const mr::MRow& row, const wc::Curve& shape, uintptr_
     if (!modeIsZero(agg) || !rdv(agg + wf::kAggMacro, macro) || !macro) return fail("curve_native_macro_missing");
     return true;
 }
+// Initialize a curve only on the new private event, while its sole reference
+// still belongs to this insertion. Add remains the only history command.
+static bool initializeCurve458(const wc::Row& r, uintptr_t main, const setter_guard::Fresh& fresh,
+                               const MidiBoundary& boundary) {
+    namespace mt = midi_tick;
+    const uint8_t kind = insertedKind(r);
+    auto owns = [&]() {
+        return setter_guard::allowed(main, 0, 0, fresh) && isKind(main, kind) &&
+               beforeById.at(main + 0x20) < 0 && main != boundary.part.partEvent;
+    };
+    if (!boundary.current()) return false;
+    if (!r.inserting() || r.id || !r.hasCurve || !mr::canCurve(kind) || !owns())
+        return boundary.refuse("curve_requires_a_fresh_detached_insert");
+    const char* set = kind == mt::CC ? "d.cc.curveSet" : kind == mt::PitchBend ? "d.pitchBend.curveSet" :
+                      kind == mt::Pressure ? "d.pressure.curveSet" : "d.polyPressure.curveSet";
+    mr::MRow row{};
+    row.at = main; row.kind = kind;
+    if (mr::readCurveOwner(row, row.curveOwner, row.curve))
+        return boundary.refuse("detached_curve_initial_shape_unknown");
+    if (r.curve.same(row.curve)) return true;
+    const bool bezier = r.curve.shape == wc::Shape::Bezier;
+    const char* drop = bezier ? "w.curve.bezierRelease" : "w.curve.simpleRelease";
+    const uintptr_t make = midiFixed(midiCurveFns[0]);
+    const uintptr_t points = bezier ? midiFixed(midiCurveFns[1]) : 0;
+    if (!make || (bezier && !points) || !owns())
+        return boundary.refuse("detached_curve_factory_gate_refused");
+    uintptr_t raw = 0;
+    using Make = uintptr_t* (*)(uintptr_t*, int);
+    const uintptr_t* slot = reinterpret_cast<Make>(callAddress(make))(&raw, static_cast<int>(r.curve.shape));
+    wcall(); ++run.calls;
+    if (!raw) return boundary.refuse("detached_curve_factory_failed");
+    auto unknown = [&](const char* why) {
+        ++run.ledger.unreleasable; run.ledger.unreleasableWhy = why;
+        return boundary.refuse(why);
+    };
+    if (slot != &raw || raw == row.curveOwner || !wgate(raw, drop, true))
+        return unknown("detached_curve_factory_identity_unknown");
+    auto release = [&](const char* slotType, uintptr_t installed) {
+        const uintptr_t target = wtarget(raw, slotType);
+        if (!target) return unknown("detached_curve_release_unverified");
+        uint32_t refs = 0;
+        if (!rdv(raw + wf::kRefCountInPrimary, refs) || refs < (raw == installed ? 2u : 1u))
+            return unknown("detached_curve_slot_ownership_unverified");
+        reinterpret_cast<ReleaseFn>(callAddress(target))(reinterpret_cast<void*>(raw));
+        wcall(); ++run.calls;
+        return true;
+    };
+    auto abandon = [&](const char* why) {
+        if (!release(drop, 0)) return false;
+        return why ? boundary.refuse(why) : false;
+    };
+    if (bezier) {
+        uint32_t refs = 0;
+        if (!rdv(raw + wf::kRefCountInPrimary, refs) || refs != 1)
+            return abandon("detached_bezier_not_private");
+        reinterpret_cast<void (*)(void*, const float*)>(callAddress(points))(reinterpret_cast<void*>(raw), r.curve.xyw);
+        wcall(); ++run.calls;
+    }
+    wc::Curve made;
+    if (mr::curveSnapshot(raw, made) || !r.curve.same(made))
+        return abandon("detached_curve_factory_shape_mismatch");
+    if (!boundary.current()) return abandon(nullptr);
+    const uintptr_t target = wtarget(main + 0x98, set);
+    if (!target || !owns() || !mr::curveUnchanged(row)) return abandon("detached_curve_target_changed");
+    // Same writable strong-reference slot as MChangeCurveCommand's execute
+    // method. Its result is the slot after the call, never a return register.
+    // The original event's owner here is borrowed and never released by us.
+    const uintptr_t offered = raw;
+    using SetCurve = void (*)(void*, uintptr_t*);
+    reinterpret_cast<SetCurve>(callAddress(target))(reinterpret_cast<void*>(main + 0x98), &raw);
+    wcall(); ++run.calls;
+    uintptr_t installed = 0;
+    if (!owns() || !rdv(main + 0xa0, installed) ||
+        (raw && raw != offered && raw != row.curveOwner))
+        return unknown("detached_curve_slot_result_unknown");
+    if (raw) {
+        // Drop only the reference still held by our slot. An exchanged
+        // reference must pass its own class gate. A cleared slot owns none.
+        const char* slotType = raw == offered ? drop :
+            row.curve.shape == wc::Shape::Bezier ? "w.curve.bezierRelease" : "w.curve.simpleRelease";
+        if (!release(slotType, installed)) return false;
+    }
+    // Existing detachedSnapshot independently verifies the requested shape
+    // after dropping the factory reference. verify() matches the event's
+    // actual ID and curve following the one aggregate submission.
+    return installed == offered || boundary.refuse("detached_curve_not_installed");
+}
 #include "host16_midi_family16.inc"
 // A stored note in Cubase 16.0.5.174 queues an OffVelocity command whose
 // value is old_byte / 127 (P380/009), even for a different requested byte.
@@ -308,6 +395,7 @@ static bool detachedSnapshot(const wc::Row& r, uintptr_t main, const PartFrame& 
     mr::MRow want = actual; projectFields(r, want);
     if (actual.attrWhy || actual.curveWhy || actual.payloadWhy || actual.expression || (!sysex && actual.channel != (r.hasChannel ? r.channel : 0)) || actual.word != want.word ||
         actual.norm != want.norm || actual.sysexCount != want.sysexCount || actual.payloadHash != want.payloadHash || actual.muted != (r.hasMute && r.mute) ||
+        (r.hasCurve && !r.curve.same(actual.curve)) ||
         (r.hasRelease && (actual.releaseByte != r.release || actual.releaseNorm != wc::encode7(r.release))) ||
         std::fabs(actual.local - r.tick) > midi_time::noise ||
         (actual.hasLength && std::fabs(actual.length - r.length) > midi_time::noise)) {

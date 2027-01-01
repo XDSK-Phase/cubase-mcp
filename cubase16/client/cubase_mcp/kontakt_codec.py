@@ -1147,7 +1147,7 @@ def _pack_component(comp,b74,off74,sz74,new_raw6d):
     return _resize_containers(comp, rebuilt, off74, off74 + sz74)
 
 
-def route_programs(comp: bytes, requests: list[dict]):
+def route_programs(comp: bytes, requests: list[dict], *, _live460=None):
     """Build a single VST3 component edit from the native capture in this operation.
 
     No opaque payloads, instrument replacement, output creation or fallback drop.
@@ -1167,8 +1167,11 @@ def route_programs(comp: bytes, requests: list[dict]):
     if info.route_table_offset is None or not info.slot_list_complete:
         raise ValueError("Kontakt did not expose this rack's channel table.")
     buf = bytearray(payload)
-    changes,seen = [],set()
-    for spec in requests:
+    if _live460 is not None:
+        # Frozen row values, not the potentially large decompressed component.
+        _live460["rows"] = tuple(info.rack_slots)
+    changes,seen = [],{}
+    for index,spec in enumerate(requests):
         slot=spec["slot"]
         hits=[item for item in info.rack_slots if (
             _key(item.instrument_name)==_key(slot) if isinstance(slot,str) else item.slot_index+1==slot)]
@@ -1185,7 +1188,6 @@ def route_programs(comp: bytes, requests: list[dict]):
             if row.midi_channel is None:
                 raise ValueError("Use Kontakt to change a port not supplied by the host.")
             before["midi_channel"],after["midi_channel"]=row.midi_channel,ch
-            struct.pack_into("<H",buf,info.route_table_offset+sid*28,code)
         if spec.get("output") is not None:
             outputs = [p for p in info.main_outputs if _key(p["name"])==_key(spec["output"])]
             if row.output is None or row.output_offset is None or len(outputs)!=1:
@@ -1193,12 +1195,25 @@ def route_programs(comp: bytes, requests: list[dict]):
                                  + ", ".join(p["name"] for p in info.main_outputs))
             out,=outputs
             before["output"],after["output"]=row.output,out["name"]
-            struct.pack_into("<HH",buf,row.output_offset,out["ordinal"],out["channels"])
         if not after:
             raise ValueError("Specify a MIDI channel or an existing Kontakt output.")
-        if any((sid,field) in seen for field in after):
-            raise ValueError(f"Two requests target the same field on slot {sid+1}.")
-        seen.update((sid,key) for key in after)
+        for field,value in after.items():
+            key = sid,field
+            if key in seen:
+                if _live460 is None:
+                    raise ValueError(f"Two requests target the same field on slot {sid+1}.")
+                first,previous = seen[key]
+                if previous != value:
+                    _live460["conflict"] = dict(slot=sid+1,field=field,
+                        indices=[first,index],values=[previous,value])
+                    raise ValueError(f"routes[{first}] and routes[{index}] disagree on slot {sid+1} {field}.")
+                # Same physical slot by ID and by name. Keep both reply rows.
+                continue
+            seen[key] = index,value
+            if field == "midi_channel":
+                struct.pack_into("<H",buf,info.route_table_offset+sid*28,code)
+            elif field == "output":
+                struct.pack_into("<HH",buf,row.output_offset,out["ordinal"],out["channels"])
         changes.append(dict(slot=sid+1,title=row.instrument_name,before=before,requested=after))
     if buf==payload:
         return comp,changes

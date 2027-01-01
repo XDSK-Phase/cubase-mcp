@@ -31,6 +31,29 @@ def _binding(session):
     return binding_key(session, session.project)
 
 
+def _same_receipt_binding(old, binding):
+    """Status re-attachment advances the generation even on the same live host.
+
+    Only a native receipt is re-identifiable. The subsequent typed inspection
+    still matches PID, active root, operation, request and owned entry (or the
+    WAV anchor). A legacy local handle always requires its original generation.
+    """
+    if not old:
+        return True
+    previous = old.get("binding")
+    if previous == binding:
+        return True
+    if old.get("native_slot") is not True:
+        return False
+    if not (isinstance(previous,tuple) and isinstance(binding,tuple)
+            and len(previous)==len(binding)==4):
+        return False
+    return (previous[0] == binding[0] and previous[2:] == binding[2:]
+            and type(binding[0]) is int and type(binding[1]) is int
+            and type(previous[1]) is int and binding[1] > previous[1]
+            and bool(binding[2]) and bool(binding[3]))
+
+
 def _check_project(session):
     # Do not rely on Session16's per-turn cached root after a registry read or a level change.
     current = R.observe_project(session.real, session.only)
@@ -335,7 +358,7 @@ def control(session, request, checkpoint=None):
     with _reserve(key):
         old = A._OPEN.get(key)
         if old:
-            _require(old.get("binding") == _binding(session),
+            _require(_same_receipt_binding(old, _binding(session)),
                      "The selected Cubase host changed. Inspect its open receipt first.")
         names = _advertised(session)
         if not names:

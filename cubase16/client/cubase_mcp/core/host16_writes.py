@@ -431,10 +431,71 @@ def _score_changes305(reply, out):
             out["lyric_event_changes"]=details
 
 
+def _affected_after458(edit, reply, rows, out, before_ids):
+    """Projection for a successful, verified, owner-bound MIDI write only.
+
+    The bridge has already compared the whole Part. The tools consume changed
+    and inserted IDs, never the truncated Part as a new baseline. When a
+    cooperative turn needs the whole observed identity index, keep the full
+    read. Missing details fall back to the old read path, never another write.
+    """
+    frame = reply["part_after"]
+    prefix = frame.get("rows")
+    extra = frame.get("edited_rows_after_cap", [])
+    fresh = reply.get("new_event_ids")
+    # Only callers whose public result needs the written rows, never the full after-image.
+    if edit.tool not in ("midi_add_notes", "midi_edit_notes", "midi_delete_events", "midi_add_controls",
+                         "midi_edit_controls", "midi_add_lane_points", "midi_edit_lane_points", "midi_set_event_channels"):
+        return None
+    if (not isinstance(prefix, list)
+            or type(frame.get("rows_capped_at")) is not int or frame["rows_capped_at"] != len(prefix)
+            or type(frame.get("events")) is not int or frame["events"] <= len(prefix)
+            or reply.get("events_after") != frame["events"] or reply.get("events_before") != len(before_ids)
+            or not isinstance(extra, list) or not isinstance(fresh, list) or not _part_token(frame.get("token"))):
+        return None
+    turn = S.turns.coop.current()
+    if turn and (getattr(turn, "_note_keys16", None) or getattr(turn, "_lane_keys16", None)):
+        members = (out.get("shared_copy_before_submit") or {}).get("part_ids") or ()
+        if any(any(S.turns._frames298(turn, mid)) for mid in (edit.part_id, *members)):
+            return None
+    # Use ID equality, not a pitch, date or row-number match. Native new IDs
+    # follow the final event order, including simultaneous notes and CC.
+    changed, deleted = [], set()
+    for wire in rows:
+        op, _, args = wire.partition(",")
+        if op in ("n=", "c=", "f="):
+            changed.append(args.partition(",")[0])
+        elif op == "x":
+            deleted.add(args.partition(",")[0])
+        elif op not in ("n+", "c+", "f+"):
+            return None
+    # Legacy add+interpolate checks even those points already at the right
+    # shape. Its second request lists only the remaining edits, not all IDs.
+    if changed and edit.tool in ("midi_add_controls", "midi_add_lane_points"):
+        return None
+    if (len(fresh)+len(changed)+len(deleted) != len(rows)
+            or reply.get("changed") != len(changed) or reply.get("inserted") != len(fresh)
+            or reply.get("deleted") != len(deleted) or frame["events"] != len(before_ids)+len(fresh)-len(deleted)
+            or not all(isinstance(k, str) and k and k not in before_ids for k in fresh)
+            or not deleted.issubset(before_ids) or not all(k in before_ids and k not in deleted for k in changed)):
+        return None
+    observed = {}
+    for row in (*prefix, *extra):
+        key = row.get("event_id") if isinstance(row, dict) else None
+        if not isinstance(key, str) or not key or key in observed or key in deleted:
+            return None
+        observed[key] = row
+    keys = changed + fresh
+    if (len(set(keys)) != len(keys) or any(k not in observed for k in keys)
+            or any(not {"kind", "channel", "tick", "data1", "data2"} <= observed[k].keys() for k in keys)):
+        return None
+    return [observed[k] for k in keys]
+
+
 class _Edit:
     """One 16 MIDI edit of one part: target, time base, current rows, then plan -> rungs -> apply."""
 
-    def __init__(self, session, only: ReadChainOnly, part: str | None, tool: str, *, bound=None) -> None:
+    def __init__(self, session, only: ReadChainOnly, part: str | None, tool: str, *, bound=None, event_fields_only=False) -> None:
         self.session, self.only, self.tool = session, only, tool
         self._original_part = part
         target = None
@@ -452,9 +513,14 @@ class _Edit:
             self.project, self.ref, self.node, self.grid, self.tempo, self.why = bound
         self.ladder = Ladder(session, only, self.project)
         self.ladder.require_edits(tool)
-        if bound is None:
-            self.grid, self.tempo, self.why = time_base(session, self.project, only)
         self.guarded = G.modern(only)
+        # No position conversion or bar/second labels for these operations. Resolve
+        # the Part normally. The native plan and commit still bind both maps.
+        defer_clock = (bound is None and event_fields_only
+                       and isinstance(part, str) and part.strip().casefold() not in ("", "@selected")
+                       and self.guarded and only.status["read_chain"]["midi_features"].get("edit_context_v1") is True)
+        if bound is None and not defer_clock:
+            self.grid, self.tempo, self.why = time_base(session, self.project, only)
         self.stage = None
         if self.guarded and only.status["read_chain"]["midi_features"].get("edit_acquisition_confirmed") is not True:
             raise self.ladder.refuse(tool, "edit_object_acquisition_unconfirmed")
@@ -462,6 +528,11 @@ class _Edit:
         reply = read_parts(session, [self.ref], only, fields)
         self.entry, self.rows, self.origin = _part_entry(reply, self.ref, only)
         self.cohort = G.cohort(self.entry, self.ref) if self.guarded else None
+        self.event_fields_only = bool(defer_clock and self.cohort and len(self.cohort[1]) == 1)
+        if self.event_fields_only:
+            self.grid, self.tempo, self.why = None, None, {}
+        elif defer_clock:
+            self.grid, self.tempo, self.why = time_base(session, self.project, only)
         if self.guarded and self.entry.get("event_count") != len(self.rows):
             raise BridgeError("The MIDI Part was only partially read. No edit was submitted.", outcome="not_submitted")
         self.ppq = reply.get("ppq") if type(reply.get("ppq")) is int and reply.get("ppq") > 0 else 480
@@ -642,7 +713,11 @@ class _Edit:
             out.setdefault("shared_copy_after", reply["shared_copy_after"])
             if (told := G.shared_copies_after(self, reply)) is not None:
                 out["shared_copies_after_edit"] = told
-        if capped:   # the bridge's image is not complete: read the rows once more
+        if capped and guarded and self.features.get("expected_part") is True and "rows_capped_at" in after:
+            affected = _affected_after458(self, reply, rows, out, before_ids)
+            if affected is not None:
+                after_rows, capped = affected, False
+        if capped:   # only if current consumer still needs a full Part or a row was missing
             try:
                 with batch_scope.fresh_reads():
                     fresh = read_parts(self.session, [self.ref], self.only, _edit_fields303(self.only, guarded, self.tool))
@@ -747,7 +822,7 @@ class _Edit:
 
     def new_events(self, wanted, used):
         """Match one submitted batch, in request order. No lookups in the live project."""
-        planned, candidates, releases = {}, {}, {}
+        planned, candidates, releases, curves = {}, {}, {}, {}
         result = [None] * len(wanted)
         if not wanted:
             return result
@@ -769,6 +844,8 @@ class _Edit:
                 planned.setdefault(key, []).append((point, i))
                 if kind == "note" and row.get("release_byte") is not None:
                     releases[i] = row["release_byte"]
+                elif "_curve_match" in row:
+                    curves[i] = row["_curve_match"]
         inserted = self._inserted()
         for eid, row in inserted.items():
             if eid not in used and (pair := signature(row.get("kind"),row)):
@@ -776,7 +853,11 @@ class _Edit:
                 if key in planned:
                     candidates.setdefault(key, []).append((point,eid))
         for key, matches in planned.items():
-            for i,eid in _assign_events(matches, candidates.get(key, ()), releases, inserted):
+            constraints, identity = releases, None
+            if curves and key[0] != "note" and len(matches) > 1:
+                from .host16_midi_program import _seen_shape
+                constraints, identity = curves, _seen_shape
+            for i,eid in _assign_events(matches, candidates.get(key, ()), constraints, inserted, read_identity=identity):
                 used.add(eid)
                 result[i] = eid
         return result
@@ -787,7 +868,7 @@ _INSERT_DATA = {"note": ("channel", "data1", "data2"), "cc": ("channel", "data1"
                 "pressure": ("channel", "data2"), "poly_pressure": ("channel", "data1", "data2")}
 
 
-def _assign_events(matches, actual, releases=None, inserted=None):
+def _assign_events(matches, actual, releases=None, inserted=None, *, read_identity=None):
     """Prefer exact identities, then match within the native tick noise, once per event.
 
     Normal batches are linear. Sorting only the residual keeps matching stable for
@@ -803,16 +884,18 @@ def _assign_events(matches, actual, releases=None, inserted=None):
         return abs(a[0]-b[0]) <= noise and abs(a[1]-b[1]) <= noise
     request = dict((i,point) for point,i in matches)
     owner = {}
-    # Two coincident notes can be identical except for their release byte.
-    # First reserve exact constrained matches. Unspecified releases are wildcards.
+    # Coincident values can differ only in their release byte or curve.
+    # First reserve exact constrained matches. Unspecified values are wildcards.
+    if read_identity is None:
+        read_identity = _seen_release
     # The residual assignment can swap owners, so enforce this on every edge.
     constrained = releases and any(i in releases for _, i in matches)
     def accepts(i, eid):
-        return not constrained or i not in releases or _seen_release(inserted.get(eid)) == releases[i]
+        return not constrained or i not in releases or read_identity(inserted.get(eid)) == releases[i]
     if constrained:
         keyed = defaultdict(deque)
         for point, eid in actual:
-            keyed[point, _seen_release(inserted.get(eid))].append(eid)
+            keyed[point, read_identity(inserted.get(eid))].append(eid)
         pending = []
         for point, i in matches:
             if i in releases and (bucket := keyed.get((point, releases[i]))):
@@ -1015,67 +1098,81 @@ def add_notes(mailbox, only: ReadChainOnly, notes, *, part, default_channel: int
         ticks = [_Edit.tick(edit, c.position, "position") for c in controls] if controls else []
         if target is not None:
             edit = target.resolve(core_notes, control_ticks=ticks) if controls else target.resolve(core_notes)
-        rows, echo, releases = [], [], {}
-        for n in core_notes:
-            start = resolve_tick(n.start, edit.grid) if edit.grid is not None else n.start.project_tick
-            end = (float(start) + float(n.duration_ticks) if n.duration_ticks is not None
-                   else (resolve_tick(n.end, edit.grid) if edit.grid is not None else n.end.project_tick))
-            local = edit.local(start, f"note {n.pitch}")
-            length = _exact(float(end) - float(start))
-            if not isfinite(length) or length <= 0:
-                raise ValueError("Every note must end after its start.")
-            line = f"n+,{_wire_tick(local)},{_wire_tick(length)},{n.pitch},{n.velocity},{n.channel - 1}"
-            release = _note_release(getattr(n, "release_velocity", None), getattr(edit, "extended", ()))
-            if release is not None:
-                releases[len(echo)] = release
-                line += f",rel={release}"
-            rows.append(line)
-            echo.append({"pitch": n.pitch, "velocity": n.velocity, "channel": n.channel,
-                         "start": {"project_tick": int(start) if float(start).is_integer() else start},
-                         "duration_ticks": length, "_local": local})
-        interpolation = None
-        if controls:
-            if any(getattr(c,"curve",None) for c in controls):
-                from . import host16_midi_program as lanes
-                interpolation = [(c,"cc",t,c.channel or default_channel,c.controller,c.value)
-                                 for c,t in zip(controls,ticks,strict=True)]
-                lanes.check_new_rows(edit, interpolation)
-            cc_rows, cc_echo = _control_rows(edit, controls, ticks, default_channel)
-            rows.extend(cc_rows)
-        reply = edit.apply(rows, checkpoint)
-        res = edit.result(reply, rows)
-        added = []
-        if res["status"] == "applied":
-            used: set = set()
-            wanted=[("note", {"data1": e["pitch"], "data2": e["velocity"], "tick": e["_local"],
-                               "length_tick": e["duration_ticks"],"channel": e["channel"] - 1}) for e in echo]
-            for i, value in releases.items():
-                wanted[i][1]["release_byte"] = value
-            for e,eid in zip(echo,edit.new_events(wanted,used),strict=True):
-                local = e.pop("_local")
-                item = {**e, "id": eid}
-                tick, length = edit.stored_ticks(eid, local, e["duration_ticks"])
-                if tick is not None:
-                    item["start"] = {"project_tick": tick}
-                if length is not None:
-                    item["duration_ticks"] = length
-                added.append(item)
-        out = _shape(res, "added", added)
-        if controls:
-            observed = _added_controls(edit, cc_echo, used) if res["status"] == "applied" else []
-            out.update(controls_added=observed, controls_added_count=len(observed),
-                       note_rows_requested=len(echo), control_rows_requested=len(controls),
-                       controls_use_explicit_positions=True)
-        if target is not None:
-            out["part_used"] = target.used
-        _check_assigned(out)
-        if releases and res["status"] == "applied":
-            _release_result(out, added, releases, edit._inserted())
-        if interpolation and out["status"]=="applied":
-            out["insert_status"]="applied"
-            lanes.finish_curves(edit,out,reply,interpolation,checkpoint,key="controls_added")
-        _outside(edit, out, [r.get("id") for k in ("added", "controls_added") for r in out.get(k) or ()])
-        return out, edit.grid, groups, edit.ppq
+            if edit is None:
+                from .host16_phrase482 import create_and_insert
+                return create_and_insert(target, core_notes, controls, ticks, default_channel, groups, checkpoint)
+        return _insert_phrase(edit, core_notes, controls, ticks, default_channel, target, groups, checkpoint)
+
+
+def _insert_phrase(edit, core_notes, controls, ticks, default_channel, target, groups, checkpoint):
+    from .music import resolve_tick
+    # The CCs and creation range are already expressed in ticks. Keep their common
+    # musical origin for the note positions too. Use current Part rows for the additive edit.
+    phrase_grid = target.grid if target is not None else edit.grid
+    rows, echo, releases = [], [], {}
+    for n in core_notes:
+        start = resolve_tick(n.start, phrase_grid) if phrase_grid is not None else n.start.project_tick
+        end = (float(start) + float(n.duration_ticks) if n.duration_ticks is not None
+               else (resolve_tick(n.end, phrase_grid) if phrase_grid is not None else n.end.project_tick))
+        local = edit.local(start, f"note {n.pitch}")
+        length = _exact(float(end) - float(start))
+        if not isfinite(length) or length <= 0:
+            raise ValueError("Every note must end after its start.")
+        line = f"n+,{_wire_tick(local)},{_wire_tick(length)},{n.pitch},{n.velocity},{n.channel - 1}"
+        release = _note_release(getattr(n, "release_velocity", None), getattr(edit, "extended", ()))
+        if release is not None:
+            releases[len(echo)] = release
+            line += f",rel={release}"
+        rows.append(line)
+        echo.append({"pitch": n.pitch, "velocity": n.velocity, "channel": n.channel,
+                     "start": {"project_tick": int(start) if float(start).is_integer() else start},
+                     "duration_ticks": length, "_local": local})
+    interpolation = None
+    if controls:
+        if any(getattr(c,"curve",None) for c in controls):
+            from . import host16_midi_program as lanes
+            interpolation = [(c,"cc",t,c.channel or default_channel,c.controller,c.value)
+                             for c,t in zip(controls,ticks,strict=True)]
+            lanes.check_new_rows(edit, interpolation)
+        cc_rows, cc_echo = _control_rows(edit, controls, ticks, default_channel)
+        if interpolation and lanes._inline_curve(edit):
+            for i, (point, *_) in enumerate(interpolation):
+                cc_rows[i] += lanes._wire_shape(edit, point, cc_echo[i])
+        rows.extend(cc_rows)
+    reply = edit.apply(rows, checkpoint)
+    res = edit.result(reply, rows)
+    added = []
+    if res["status"] == "applied":
+        used: set = set()
+        wanted=[("note", {"data1": e["pitch"], "data2": e["velocity"], "tick": e["_local"],
+                           "length_tick": e["duration_ticks"],"channel": e["channel"] - 1}) for e in echo]
+        for i, value in releases.items():
+            wanted[i][1]["release_byte"] = value
+        for e,eid in zip(echo,edit.new_events(wanted,used),strict=True):
+            local = e.pop("_local")
+            item = {**e, "id": eid}
+            tick, length = edit.stored_ticks(eid, local, e["duration_ticks"])
+            if tick is not None:
+                item["start"] = {"project_tick": tick}
+            if length is not None:
+                item["duration_ticks"] = length
+            added.append(item)
+    out = _shape(res, "added", added)
+    if controls:
+        observed = _added_controls(edit, cc_echo, used) if res["status"] == "applied" else []
+        out.update(controls_added=observed, controls_added_count=len(observed),
+                   note_rows_requested=len(echo), control_rows_requested=len(controls),
+                   controls_use_explicit_positions=True)
+    if target is not None:
+        out["part_used"] = target.used
+    _check_assigned(out)
+    if releases and res["status"] == "applied":
+        _release_result(out, added, releases, edit._inserted())
+    if interpolation and out["status"]=="applied":
+        out["insert_status"]="applied"
+        lanes.finish_curves(edit,out,reply,interpolation,checkpoint,key="controls_added",inline=lanes._inline_curve(edit))
+    _outside(edit, out, [r.get("id") for k in ("added", "controls_added") for r in out.get(k) or ()])
+    return out, edit.grid, groups, edit.ppq
 
 
 def delete_events(mailbox, only: ReadChainOnly, event_ids: list[str], *, part, checkpoint=None) -> dict:
@@ -1083,7 +1180,7 @@ def delete_events(mailbox, only: ReadChainOnly, event_ids: list[str], *, part, c
     if not event_ids:
         raise ValueError("Provide at least one event ID.")
     with mailbox.session() as session, batch_scope.fresh_reads():
-        edit = _Edit(session, only, part, "midi_delete_events")
+        edit = _Edit(session, only, part, "midi_delete_events", event_fields_only=True)
         known = {r["event_id"]: r["kind"] for r in edit.rows}
         rows = []
         for i in event_ids:
@@ -1184,7 +1281,9 @@ def edit_notes(mailbox, only: ReadChainOnly, edits, *, part, parse_pitch, durati
     with mailbox.session() as session, batch_scope.fresh_reads():
         from .display_resolution import refresh_notes16
         refresh_notes16(session, only, edits, part)
-        edit = _Edit(session, only, part, "midi_edit_notes")
+        fields_only = all(e.start is None and e.end is None and e.duration is None
+                          and e.duration_ticks is None and e.duration_beats is None for e in edits)
+        edit = _Edit(session, only, part, "midi_edit_notes", event_fields_only=fields_only)
         if "mute" not in edit.extended and any(e.muted is not None for e in edits):
             raise edit.ladder.refuse("midi_edit_notes(muted=...)", "note mute is not an edit row of the 16 bridge "
                                      "(rows: pitch, velocity, start, length)",
@@ -1267,8 +1366,8 @@ class TransformEngine:
     """The reads and the one edit request of adapters/midi_transform.py on 16: the whole transform is one request, so
     one undo step (the strum of Cubase 16's own command is a separate feature; here it is moved and resized notes)."""
 
-    def __init__(self, session, only: ReadChainOnly, part: str | None, tool: str) -> None:
-        self.edit = _Edit(session, only, part, tool)
+    def __init__(self, session, only: ReadChainOnly, part: str | None, tool: str, *, event_fields_only=False) -> None:
+        self.edit = _Edit(session, only, part, tool, event_fields_only=event_fields_only)
 
     def note_snapshot(self, _session, _part) -> dict:
         from .midi_read_fast import decode7
@@ -1443,6 +1542,9 @@ def _added_controls(edit, echo, used):
     observed = edit._inserted()
     wanted=[("cc", {"data1": e["controller"], "data2": e["value"], "tick": e["_local"],
                     "channel": e["channel"] - 1}) for e in echo]
+    for entry, (_, fields) in zip(echo, wanted, strict=True):
+        if "_curve_match" in entry:
+            fields["_curve_match"] = entry.pop("_curve_match")
     for e,eid in zip(echo, edit.new_events(wanted,used),strict=True):
         e.pop("_local")
         fresh = observed.get(eid, {})
@@ -1459,7 +1561,12 @@ def add_controls(mailbox, only: ReadChainOnly, controls, *, part, default_channe
     """midi_add_controls on 16: ControlPoint rows (controller, value, channel 1..16, position) in project ticks."""
     _require_writes(only)
     with mailbox.session() as session, batch_scope.fresh_reads():
-        edit = _Edit(session, only, part, "midi_add_controls")
+        from .host16_midi_scope import PointGap483
+        try:
+            edit = _Edit(session, only, part, "midi_add_controls")
+        except PointGap483 as gap:
+            from .host16_midi_program import fill_points483
+            return fill_points483(gap.target, controls, default_channel, "midi_add_controls", checkpoint, None)
         rows, echo = _control_rows(edit, controls, None, default_channel)
         res = edit.result(edit.apply(rows, checkpoint), rows)
         added = _added_controls(edit, echo, set()) if res["status"] == "applied" else []
@@ -1555,7 +1662,11 @@ def edit_controls(mailbox, only: ReadChainOnly, edits, *, part, checkpoint=None)
     _require_writes(only)
     from .midi_read_fast import decode7
     with mailbox.session() as session, batch_scope.fresh_reads():
-        edit = _Edit(session, only, part, "midi_edit_controls")
+        # Exact previous tick/value checks consume this Part's own event rows.
+        # The pure value reply also uses those ticks, with no map conversion.
+        fields_only = bool(edits) and all(e.value is not None and e.position is None
+                                          and e.curve is None and e.bezier_xyw is None for e in edits)
+        edit = _Edit(session, only, part, "midi_edit_controls", event_fields_only=fields_only)
         if "curve" not in edit.extended and any(e.curve is not None for e in edits):
             raise edit.ladder.refuse("midi_edit_controls(curve=...)", "controller curve shapes are not an edit row "
                                      "of the 16 bridge (rows: value, position)",
@@ -1669,6 +1780,19 @@ def known_receipt(request_id) -> bool:
     return str(request_id) in _RECEIPTS
 
 
+def _same_midi_pin_after_refresh(saved, current, only):
+    # cubase_status releases the pin even when the very same host answers.
+    # Permit only the same client pin, a later generation and an unchanged
+    # process/thread/project/build. The live owner still has to match below.
+    from . import host16_project as doc
+    return (isinstance(saved, tuple) and len(saved) == 4 and
+            type(saved[0]) is int and type(current[0]) is int and saved[0] == current[0] and
+            type(saved[1]) is int and type(current[1]) is int and 0 <= saved[1] < current[1] and
+            saved[2:] == current[2:] and
+            doc.features(only).get("registered_history_owner_v1") is True and
+            doc.available(only, "history_tops", doc.TOPS))
+
+
 def undo_midi_batch(mailbox, only: ReadChainOnly, request_id: str, checkpoint=None) -> dict:
     """Only the native receipt route verifies ownership, the top entry and the exact part after-image.
 
@@ -1684,7 +1808,10 @@ def undo_midi_batch(mailbox, only: ReadChainOnly, request_id: str, checkpoint=No
     with mailbox.session() as session, batch_scope.fresh_reads():
         project = observe_project(session, only)
         from .host16_session import binding_key
-        if (entry.get("binding") != binding_key(session, project)
+        current = binding_key(session, project)
+        saved = entry.get("binding")
+        refreshed = saved != current
+        if ((refreshed and not _same_midi_pin_after_refresh(saved, current, only))
                 or (entry["root"], entry["pid"]) != (project.root, project.pid)
                 or entry.get("thread", project.thread) != project.thread
                 or entry.get("build", project.build_id) != project.build_id):
@@ -1703,11 +1830,23 @@ def undo_midi_batch(mailbox, only: ReadChainOnly, request_id: str, checkpoint=No
         # Undo may only spend the grant of the original edit. Never climb after a drop.
         if stage in (3, 4):
             require_grant(ladder.table())
-        history = ladder.read_history(allow_raise=stage not in (3, 4))
-        top = history.get("top") if isinstance(history.get("top"), dict) else {}
-        if (not entry["label"] or top.get("label") != entry["label"] or history.get("busy") is True
-                or history.get("group_open") is True or top.get("label_truncated") is True):
-            raise BridgeError(NOT_THE_TOP)
+        if refreshed:
+            # Replace the label-only read, do not add a second history request.
+            # Dedicated entries cannot use generic registered project Undo.
+            # opUndoEdit rechecks serial, scope, top, part owners and after-image.
+            from .host16_project import history as live_history
+            head = live_history(session, project)
+            top = head["undo_top"]
+            if (head.get("undo_available") is not True or top.get("registered") is not True
+                    or top.get("registration") != "dedicated" or top.get("owner_request_id") != key
+                    or not entry["label"] or top.get("step_label") != entry["label"]):
+                raise BridgeError(NOT_THE_TOP, outcome="not_submitted")
+        else:
+            history = ladder.read_history(allow_raise=stage not in (3, 4))
+            top = history.get("top") if isinstance(history.get("top"), dict) else {}
+            if (not entry["label"] or top.get("label") != entry["label"] or history.get("busy") is True
+                    or history.get("group_open") is True or top.get("label_truncated") is True):
+                raise BridgeError(NOT_THE_TOP)
         table = ladder.table(fresh=True)
         if not table.edit_reachable:
             raise ladder.refuse("undo_edit(scope='midi_batch')", table.edit_refusal or "MIDI receipt undo unavailable")
@@ -1717,6 +1856,8 @@ def undo_midi_batch(mailbox, only: ReadChainOnly, request_id: str, checkpoint=No
                 O.retire(_RECEIPTS, key)
                 raise BridgeError("This older Cubase 16 bridge no longer holds this MIDI receipt. No command was sent.")
         require_grant(table)
+        if binding_key(session, project) != current:
+            raise BridgeError(NOT_THIS_SESSION, outcome="not_submitted")
         with O.claim(_RECEIPTS, key, entry):
             reply = (ladder.send(wire, writes=True, checkpoint=checkpoint, allow_raise=False) if stage in (3, 4)
                      else ladder.run(wire, writes=True, checkpoint=checkpoint))

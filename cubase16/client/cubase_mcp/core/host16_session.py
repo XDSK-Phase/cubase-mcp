@@ -160,6 +160,8 @@ class Turn:
                                         "Do not repeat the edit or issue a compensating Undo.")
         if getattr(self, "priority_refresh", None) and isinstance(out, dict):
             out = {**out, "priority_refresh": self.priority_refresh}
+        if getattr(self, "parameter_pages454", None) and isinstance(out, dict):
+            out = {**out, "native_parameter_pages": self.parameter_pages454}
         if self.parameter_receipts and isinstance(out, dict):
             out["native_parameter_receipts"] = self.parameter_receipts
             from .host16_param_receipt import annotate
@@ -256,6 +258,7 @@ def project16(session, only, extra=()):
 class Session16:
     """See the module text. `real` is the mailbox session; everything not defined here is the real session's."""
 
+    parameter_page454 = True
     part_content16 = True              # core/part_duplicate.py reads and writes a Part's content through host16_part_fill
 
     def __init__(self, real, only, turn: Turn) -> None:
@@ -472,6 +475,14 @@ class Session16:
             if not uncertain and (receipt.get("outcome") == "not_submitted" or
                     (answer.get("ok") is False and answer.get("queued") is not True and
                      answer.get("dispatch_attempted") is not True)):
+                # Select None is disabled when the range store is empty. No
+                # edit was sent. Cubase will check the actual object selection
+                # when we select clips. Never ignore a failed or uncertain edit.
+                if ((category,command)==("Edit","Select None")
+                        and (receipt.get("error") or answer.get("error")) == "command_not_enabled"
+                        and not any(data.get("dispatch_attempted") or data.get("recovered_from_archive")
+                                    for data in (answer, receipt))):
+                    return
                 if ui_mutated:
                     self.turn.hold("dispatch_command", dict(answer, result_unknown=True))
                     raise BridgeError(f"Earlier tool/selection change ran, then {label} was refused. No clip command sent.",
@@ -578,6 +589,12 @@ class Session16:
         if reply.get("error") == "host_busy" and not C.executed(reply):
             raise self.refused(op, busy(reply, self.only), writes)
         if C.cause_of(reply) is not None:
+            if not writes and op == "inspect_master_loudness_h3" and self.turn.tool == "mixer_meters_read":
+                # The generic "unconfirmed" capability test drops the original
+                # refusal. Keep only this precise frame for the meter parser.
+                from .host16_loudness import _denied_controller459
+                if _denied_controller459(reply, self.project):
+                    return reply
             if not writes and op == R.LANE and self.turn.tool in ("mixer_edit", "mixer_send_edit"):
                 from .host16_mixer import _stock_lane_gap204
                 if _stock_lane_gap204(reply):
@@ -781,6 +798,7 @@ class Session16:
             rows.append({"id": ref, "path": entry["part_path"],
                          "start": times["start"].get("seconds"), "end": times["end"].get("seconds"),
                          "origin": origin.get("seconds") if isinstance(origin, dict) else None,
+                         "origin_tick": origin.get("tick") if isinstance(origin, dict) else None,
                          "start_tick": ticks["project_start_tick"], "end_tick": ticks["project_end_tick"],
                          "time_base": base.get("value") if isinstance(base, dict) else None})
         return {**reply, "parts": rows}

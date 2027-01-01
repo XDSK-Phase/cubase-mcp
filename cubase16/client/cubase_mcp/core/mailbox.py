@@ -747,12 +747,24 @@ class MailboxSession:
                               outcome="unknown" if writes else "not_submitted", request_id=request_id)
         except BridgeError as exc:
             exchange_outcome = getattr(exc, "outcome", None)
+            if published and verified is None and command.startswith("prepare_master_loudness:"):
+                exchange_outcome = "unknown"
+                err = BridgeError("Meter startup reply was lost. Do not repeat the request.",
+                                  outcome="unknown", request_id=request_id)
+                err.no_rerun = True
+                raise err from exc
             if writes and exchange_outcome == "unknown":
                 open_uncertain = command.startswith("open_native_project:")
                 cooperation.unresolved(getattr(exc, "request_id", None))
             raise
         except (OSError, MemoryError) as exc:
             why = "Insufficient memory. " if isinstance(exc, MemoryError) else ""
+            if published and verified is None and command.startswith("prepare_master_loudness:"):
+                exchange_outcome = "unknown"
+                err = BridgeError("Meter startup reply was lost. Do not repeat the request.",
+                                  outcome="unknown", request_id=request_id)
+                err.no_rerun = True
+                raise err from exc
             if published and writes:
                 open_uncertain = command.startswith("open_native_project:")
                 cooperation.unresolved(request_id)

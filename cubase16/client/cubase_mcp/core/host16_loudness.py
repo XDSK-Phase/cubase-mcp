@@ -10,8 +10,7 @@ from .host16_p4 import _bad, _checked, _main_range_hint, _main_reference217, _ma
 H3 = "inspect_master_loudness_h3"
 AUDIT = "inspect_master_loudness"
 MISSING = ("VU_channel_absent", "big_meter_not_initialized", "big_meter_has_no_effect")
-START = ("To initialize the native meter, show Meter / Loudness in Cubase's right zone. "
-         "Read again with samples=2 during playback to check movement. No layout was changed.")
+START = "This bridge can only observe an existing meter. No playback, panel or meter setting was changed."
 ORIGIN = ("Cubase's existing Loudness Meter. Its selected input is not verified as Main. "
           "Integrated, range, maxima and true peak are meter history, not an interval or current peak.")
 # Observed catalog, unit strings, step/flag/unit ids and endpoints on Cubase 16.
@@ -141,7 +140,12 @@ def _frame(s, raw):
     present = any(out[k] is not None for k in LEVELS[:2])
     history = any(out[k] is not None for k in LEVELS[2:] if k != "loudness_range_lu")
     out.update(availability="stale", history_present=history, momentary_signal=out["momentary_lufs"] is not None)
-    if not present:
+    if not present and not history and out.get("loudness_range_lu") == 0:
+        out["native_diagnostics"]["unmeasured_range_lu"] = out["loudness_range_lu"]
+        out["loudness_range_lu"] = None
+    if not present and not history and playing:
+        out.update(measurement_state="awaiting_sample", availability_reason="no_valid_current_sample_yet")
+    elif not present:
         out.update(measurement_state="no_signal", availability_reason=(
             "no_current_loudness_history_retained" if history else "no_current_loudness"))
     elif not playing:
@@ -152,9 +156,9 @@ def _frame(s, raw):
     return out
 
 
-def _missing_meter(raw, p):
+def _missing_meter(raw, p, *, reasons=MISSING):
     """Accept the two native read refusals, never a fault, handoff or ambiguous operation."""
-    if not isinstance(raw, dict) or raw.get("ok") is not False or raw.get("error") not in MISSING:
+    if not isinstance(raw, dict) or raw.get("ok") is not False or raw.get("error") not in reasons:
         return False
     from .host16_contract import executed
     from .host16_outcomes import uncertain
@@ -181,10 +185,112 @@ def _missing_meter(raw, p):
             and not executed(raw) and not uncertain(raw))
 
 
-def observe(s, *, passive=True):
+_NO_CONTROLLER459 = ("big_meter_effect_not_internal", "big_meter_controller_chain_unconfirmed",
+                     "big_meter_controller_gate_refused")
+
+
+def _denied_controller459(raw, project):
+    # Only pre-controller resolve217 refusals. An unknown, pending, stale or
+    # faulted result must follow the original failure path, including in "both".
+    return (_missing_meter(raw, project, reasons=_NO_CONTROLLER459)
+            and not any(raw.get(k) for k in ("pending_batch", "receipt_pending", "recovered_from_archive",
+                                             "active_project_changed", "host_fault", "faulted", "handed_back")))
+
+
+PREPARE483 = "prepare_master_loudness"
+PREVIOUS_METER = True
+
+
+def _fresh483(row):
+    from .host16_outcomes import uncertain
+    return (isinstance(row, dict) and not uncertain(row)
+            and not any(row.get(k) for k in (
+                "pending_batch", "receipt_pending", "pending_receipt", "recovered_from_archive",
+                "active_project_changed", "session_changed", "host_fault", "faulted", "handed_back",
+                "busy", "latched", "plugin_fault", "pending"))
+            and all(row.get(k, True) is True for k in (
+                "active_root_unchanged", "active_project_unchanged", "same_project_verified")))
+
+
+def _prepare483(s, observed, *, with_channels, check_level):
+    """Only after a scoped, fresh cold observation. No re-entry from the post-prepare read."""
+    from .mailbox import BridgeError
+    from .host16_ladder import _check_scope
+    p = s.project
+    if check_level:
+        # The turn's status may predate another controller read. Ask the existing
+        # side ladder for the live level, never lower a newer PP2 to PP1.
+        s.ladder.ensure_side("plugin_parameter_level", 1, how="read level 3")
+    r = s.native(f"{PREPARE483}:{p.wire}")
+    _check_scope(p, r, sent=True, project=True)
+    def unknown():
+        error = BridgeError("Meter startup was not confirmed. Do not repeat the request.",
+                            outcome="unknown", request_id=r.get("id") if isinstance(r, dict) else None)
+        error.no_rerun = True
+        raise error
+    if not _fresh483(r) or r.get("build_id", p.build_id) != p.build_id:
+        unknown()
+    count = r.get("host_calls_this_request")
+    if (type(count) is not int or r.get("project_touched") is not False or
+            type(r.get("writes_performed")) is not int or r["writes_performed"] != 0 or
+            r.get("reset_called", False) is not False or r.get("setter_called", False) is not False):
+        unknown()
+    info = {k:r[k] for k in ("meter_created", "meter_present", "controller_matched",
+                             "host_calls_this_request", "error") if k in r}
+    if r.get("id") is not None:
+        info["request_id"] = str(r["id"])
+    if r.get("ok") is not True:
+        if (r.get("ok") is not False or count or r.get("meter_created")
+                or r.get("submitted") or r.get("executed") or r.get("mutation_submitted")):
+            unknown()
+        if r.get("error") not in ("provider_absent", "meter_provider_not_invoked",
+                                   "VU_channel_absent", "previous_meter_prepare_unconfirmed"):
+            raise BridgeError(r.get("error") or "The current meter is unavailable.",
+                              outcome="not_submitted", request_id=r.get("id"))
+        out = observed() if callable(observed) else dict(observed)
+        out.pop("hint", None)
+        out["availability_reason"] = r["error"]
+        out["meter_startup"] = info
+        return out
+    if (r.get("operation") != PREPARE483 or r.get("expected_pid") != p.pid
+            or r.get("active_root") != p.root or r.get("same_project_verified") is not True
+            or r.get("runtime_only") is not True or r.get("meter_present") is not True
+            or r.get("reset_called") is not False or r.get("setter_called") is not False
+            or not ((count == 1 and r.get("meter_created") is True and r.get("controller_matched") is True)
+                    or (count == 0 and r.get("meter_created") is False and r.get("controller_matched") is None))):
+        unknown()
+    # Measurements come from the separate existing-meter path. A missing
+    # effect or a late first sample cannot authorize another preparation.
+    out = _observe483(s, passive=True, with_channels=with_channels, pp_ready=True)
+    out.pop("hint", None)
+    out["meter_startup"] = info
+    if out.get("availability_reason") in MISSING:
+        out["hint"] = "The meter was present at startup. Current measurement data are unavailable."
+    return out
+
+
+def observe(s, *, passive=True, with_channels=False, previous_meter=None):
+    """A sample series may initialize at its first observation only."""
+    chain = (getattr(getattr(s, "only", None), "status", None) or {}).get("read_chain") or {}
+    pp = chain.get("plugin_parameters") or {}
+    enabled = (passive and supported(getattr(s, "only", None))
+               and (chain.get("project_features") or {}).get("native_meter_start_v1") is True
+               and pp.get("compiled") is not False and not pp.get("faulted"))
+    pp_ready = (isinstance(previous_meter, dict) and previous_meter.get("source") == "cubase_big_meter"
+                and previous_meter.get("project_id") == s.project.id)
+    out = _observe483(s, passive=passive, with_channels=with_channels, pp_ready=pp_ready,
+                      may_prepare=enabled and previous_meter is None)
+    if enabled and "meter_startup" not in out:
+        out.pop("hint", None)
+    return out
+
+
+def _observe483(s, *, passive=True, with_channels=False, pp_ready=False, may_prepare=False):
     p = s.project
     def audit():
+        nonlocal may_prepare
         r = _checked(s, s.native(f"{AUDIT}:{p.wire}:audit=1"), AUDIT)
+        may_prepare = may_prepare and _fresh483(r)
         out = _master_audit(r, p)
         if passive and supported(getattr(s, "only", None)) and r["availability_reason"] in MISSING:
             out["hint"] = START
@@ -193,16 +299,33 @@ def observe(s, *, passive=True):
         return audit()
     pp = (s.only.status["read_chain"].get("plugin_parameters") or {})
     level = pp.get("plugin_parameter_level")
-    if type(level) is not int or level < 1 or pp.get("faulted") or pp.get("compiled") is False:
+    if (not pp_ready and (type(level) is not int or level < 1)) or pp.get("faulted") or pp.get("compiled") is False:
         # No implicit UI work and no need for a controller grant on a missing meter.
         current = audit()
+        if (may_prepare and current.get("availability_reason") == "big_meter_not_initialized"
+                and current.get("vu_present") is True and current.get("big_meter_present") is False
+                and current.get("effect_present") is False):
+            return _prepare483(s, current, with_channels=with_channels, check_level=True)
         if not current["effect_present"] or not current["native_diagnostics"].get("controller_chain_present"):
             return current
         if pp.get("faulted") or pp.get("compiled") is False:
             return dict(current, availability_reason="meter_controller_read_unavailable")
     # The standard parameter ladder handles a PP1 refusal before any controller call.
     raw = s.native(f"{H3}:{p.wire}")
+    if with_channels and _denied_controller459(raw, p):
+        # Keep the refusal as an unavailable measurement. No fallback render,
+        # controller retry, signal inference or extra observation.
+        refusal = {k: raw[k] for k in ("ok", "error", "read_only", "project_touched", "host_calls_this_request",
+                                      "writes_performed", "latched", "executed", "mutation_submitted") if k in raw}
+        if raw.get("id") is not None:
+            refusal["request_id"] = str(raw["id"])
+        return dict(project_id=p.id, read_only=True, availability="unavailable",
+                    availability_reason=raw["error"], measurement_state="unavailable",
+                    native_meter_refusal=refusal, silent=None, explicit_measurement=_main_range_hint(),
+                    **dict.fromkeys(LEVELS))
     if _missing_meter(raw, p):
+        if may_prepare and raw["error"] == "big_meter_not_initialized" and _fresh483(raw):
+            return _prepare483(s, audit, with_channels=with_channels, check_level=False)
         # Preserve the refusal as well as the independently scoped audit.
         # The second read does not call a controller, retry H3 or create a meter.
         out = audit()
@@ -222,7 +345,7 @@ def finish(out, frames, interval):
     if not prior:
         return
     moved = delta = None
-    if (last.get("measurement_state") == "snapshot" and prior.get("measurement_state") in ("snapshot", "no_signal")
+    if (last.get("measurement_state") == "snapshot" and prior.get("measurement_state") in ("snapshot", "no_signal", "awaiting_sample")
             and prior.get("transport_playing") is True and prior.get("request_id") != last.get("request_id")
             and all(prior.get(k) == last.get(k) for k in
                     ("project_id", "source_token", "meter_token", "source_attribution", "transport_recording", "hold_on_stop"))
@@ -238,6 +361,8 @@ def finish(out, frames, interval):
         if prior["momentary_lufs"] is not None and last["momentary_lufs"] is not None:
             delta = last["momentary_lufs"] - prior["momentary_lufs"]
     out["master_loudness"] = dict(last, samples_observed=len(frames))
+    if "meter_startup" in frames[0]:
+        out["master_loudness"]["meter_startup"] = frames[0]["meter_startup"]
     out["witness"] = dict(sample_count=len(frames), sample_interval_ms=interval,
                           live_movement_confirmed=moved is True, channel_meter_moved=None,
                           master_loudness_moved=moved, momentary_lufs_delta=delta)
@@ -250,7 +375,7 @@ def compact(answer, master):
         "meter_source_verified", "selected_channel_verified", "source_attribution", "source_note",
         "measurement_state", "measurement_enabled", "momentary_signal", "history_present",
         "hold_on_stop", "scale_display", "gate_state", "request_id", "sample_timestamp_ms", "timestamp_basis",
-        "hint", "native_meter_refusal") if k in master})
+        "hint", "native_meter_refusal", "meter_startup") if k in master})
     if master.get("source"):
         for k in LEVELS:
             main[k] = round(master[k], 2) if master.get(k) is not None else None

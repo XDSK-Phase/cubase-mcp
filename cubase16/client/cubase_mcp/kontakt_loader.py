@@ -596,13 +596,18 @@ def verify_nks_against_host_params(
     if not expected:
         return {"verification": "state_changed_only", "matched_nks_labels": []}
     try:
-        rows=[]
-        for start in sorted({pid//200*200 for pid in expected}):
-            stop=min(200,max(expected)-start+1)
-            page=studio.plugin_parameters_read(plugin_id=plugin_id,offset=start,limit=stop)
-            if page.get('plugin_id',plugin_id)!=plugin_id:
-                return {"verification":"state_changed_only","matched_nks_labels":[]}
-            rows.extend(page.get("parameters")or[])
+        rows=None
+        if hasattr(type(studio), "_rack_read16"):
+            from .core.host16_kontakt import _published454
+            rows = _published454(studio, plugin_id, expected)
+        if rows is None:
+            rows=[]
+            for start in sorted({pid//200*200 for pid in expected}):
+                stop=min(200,max(expected)-start+1)
+                page=studio.plugin_parameters_read(plugin_id=plugin_id,offset=start,limit=stop)
+                if page.get('plugin_id',plugin_id)!=plugin_id:
+                    return {"verification":"state_changed_only","matched_nks_labels":[]}
+                rows.extend(page.get("parameters")or[])
     except Exception:
         return {"verification": "state_changed_only", "matched_nks_labels": []}
 

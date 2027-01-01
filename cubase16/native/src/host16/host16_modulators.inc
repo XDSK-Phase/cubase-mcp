@@ -169,6 +169,12 @@ static bool shownName(uintptr_t node, mx::MixName& n) {
         value == state.base + mp::kStringValueVt && mx::readFStringAt(node + mp::kDisplayNameValue + mp::kStringValueText, n) && n.text[0]) return true;
     return mx::readName(node, n);
 }
+// Only already confirmed names. Label absence never invalidates a MIDI destination.
+static void modulatorLabel482(uintptr_t node, std::string& out) {
+    if (!confirm().pluginName) return;
+    static mx::MixName label;
+    if (shownName(node,label) && label.ok && !label.truncated && label.text[0]) out=label.text;
+}
 struct Place { int64_t id; unsigned serial; uint8_t section; int slot; uintptr_t node; mutable ModClass mod; };
 // The array must not run C++ startup code in other hosts. Reset on *each*
 // addPlace, including when the same address gets a different plug-in.
@@ -415,6 +421,25 @@ static void opTrackModulators(FILE* f, const char* op) {
             }
             mx::bprintf(",\"modulators\":{\"available\":true,\"complete\":%s,\"slot_count\":%u,\"slot_count_source\":\"live_Modulators_folder_child_count\",\"folder_member_matches\":", allRead?"true":"false", sk.count);
             if (c.folderMember || audit) mx::bput(memberRead ? (member == folder ? "true" : "false") : "null"); else mx::bput("null");
+            if(audit && sk.count>0) {
+                namespace im483=host16_insert_move;
+                uintptr_t vt483=0,other483=0,message483=0;
+                unsigned ni483=0;const uintptr_t inserts483=folderNamed(ch,"Inserts",ni483);
+                const bool known483=rdv(folder,vt483) && vt483 && ni483==1 && inserts483 && rdv(inserts483,other483);
+                const bool same483=known483 && vt483==other483;
+                const bool receives483=known483 && rdv(vt483+8ull*im483::kFolderMessageSlot,message483)
+                                    && message483==state.base+im483::kFolderMessageRva;
+                bool owned483=true,ordinal483=true,restricted483=false;
+                for(unsigned i=0;i<sk.count;++i) {
+                    uintptr_t parent=0;uint32_t index=~0u,flags=0;
+                    const auto unit=mx::childAt(sk,i);
+                    if(!readable[i] || !rdv(unit+im483::kFolderInSlot,parent) || parent!=folder) owned483=false;
+                    if(!readable[i] || !rdv(unit+im483::kOrdinalInSlot,index) || index!=i) ordinal483=false;
+                    if(!readable[i] || !rdv(unit+im483::kFlagsInSlot,flags) || (flags&im483::kRestricted)) restricted483=true;
+                }
+                mx::bprintf(",\"order_checks\":{\"same_class\":%s,\"same_handler\":%s,\"owner\":%s,\"ordinal\":%s,\"restricted\":%s}",
+                            jb(same483),jb(receives483),jb(owned483),jb(ordinal483),jb(restricted483));
+            }
             mx::bput(",\"slots\":[");
             for (unsigned s = 0; s < sk.count; ++s) {
                 const bool ps = readable[s]; const uintptr_t node = observedNodes[s];
@@ -744,9 +769,71 @@ static const mc::Routing* storedRouting(const mc::WriteRequest& q) {
 // successful Add is supposed to change this ONE connection.
 static struct { int64_t channel = 0, devices[256] = {}; unsigned n = 0; uintptr_t node = 0; } ownStep;   // the channel of our last edit and its devices
 static bool isOwnTarget(int64_t device);
+// Only consider delayed Add completion with an unchanged, completely known set
+// of unrelated channels AND one new step for the original target channel.
+// Input is the existing census + openScopes for this walk, never an extra host call.
+struct Parallel461 {
+    struct Peer { int64_t channel; uintptr_t node; unsigned serial; };
+    Peer peers[32]{};
+    unsigned count = 0, targetSerial = 0;
+    int64_t channel = 0;
+    uint64_t epoch = 0;
+    bool verified = false;
+
+    static bool complete(int open) {
+        if (open <= 0 || open > 32 || scopeRowCount != static_cast<unsigned>(open)
+            || placesOverflow || mx::mismatch) return false;
+        for (unsigned i=0; i<scopeRowCount; ++i) {
+            const auto& row=scopeRows[i];
+            const auto* place=findPlace(row.channel);
+            if (!row.channel || !row.node || !place || place->section!=kChannel || !place->serial) return false;
+            for (unsigned j=0; j<i; ++j)
+                if (scopeRows[j].node==row.node || scopeRows[j].channel==row.channel) return false;
+        }
+        return true;
+    }
+    void capture(const mc::WriteRequest& q, int open) {
+        if (open>=32 || !q.targetAt || !complete(open)) return;
+        const auto* target=findPlace(q.target.device);
+        if (!target || !target->serial) return;
+        targetSerial=target->serial;
+        for (unsigned i=0; i<placeCount; ++i) {
+            const auto& p=places[i];
+            if (p.serial!=targetSerial || p.section!=kChannel) continue;
+            if (channel || !p.id || findPlace(p.id)!=&p) return;
+            channel=p.id;
+        }
+        if (!channel) return;
+        for (unsigned i=0; i<scopeRowCount; ++i) {
+            const auto& row=scopeRows[i];
+            const auto* peer=findPlace(row.channel);
+            if (!peer || peer->serial==targetSerial || row.channel==channel) return;
+            peers[i]={row.channel,row.node,peer->serial};
+        }
+        epoch=state.scopeEpoch;
+        count=scopeRowCount;
+    }
+    bool matches(const mc::WriteRequest& q, int open, bool after) const {
+        if (!count || epoch!=state.scopeEpoch || !complete(open) || scopeRowCount!=count+(after?1u:0u)) return false;
+        const auto* target=findPlace(q.target.device);
+        const auto* ch=findPlace(channel);
+        if (!target || !ch || ch->section!=kChannel || ch->serial!=targetSerial || target->serial!=targetSerial) return false;
+        for (unsigned i=0; i<count; ++i) {
+            const auto& peer=peers[i];
+            const auto* p=findPlace(peer.channel);
+            if (!p || p->serial!=peer.serial) return false;
+            bool found=false;
+            for (unsigned j=0; j<scopeRowCount; ++j)
+                if (scopeRows[j].channel==peer.channel && scopeRows[j].node==peer.node) found=true;
+            if (!found) return false;
+        }
+        return !after || (ownStep.channel==channel && ownStep.node && isOwnTarget(q.target.device));
+    }
+};
 struct AddCheck206 {
     const RegistrySignature sig;
     int atConnect = -1;
+    Parallel461* unrelated461 = nullptr;
     uintptr_t joinedNode = 0;
     int64_t joinedChannel = 0;
     const char* issue = nullptr;
@@ -792,6 +879,18 @@ struct AddCheck206 {
         }
         if (const char* changed = placesChanged(q)) return changed;
         if (mx::mismatch) return mx::mismatchWhy ? mx::mismatchWhy : "modulation_endpoint_identity_changed";
+        if (!submitted && unrelated461) {
+            unrelated461->verified=unrelated461->matches(q,atConnect,false);
+            if (!unrelated461->verified && atConnect>0) {
+                // A peer may have closed during the check. Use the current channel list
+                // to tell that case from an intervening edit on this very destination.
+                Parallel461 current{};
+                current.capture(q,atConnect);
+                if (!current.count) { busy=true; return "modulation_step_opened_during_the_check"; }
+                *unrelated461=current;
+                unrelated461->verified=true;
+            }
+        }
         return sameSignature(sig, readSignature()) ? nullptr : "project_changed_during_modulation_add";
     }
 };
@@ -842,7 +941,7 @@ static const char* invoke(const char* op, const mc::WriteRequest& q, const mc::R
 // So such a request is not accepted yet: its file stays, the next tick looks again, and Cubase's own loop runs in between. Never a refusal.
 // At most kStepWaitMs per request, because every other request of this lane is behind it (a person who goes on turning a knob keeps the step open):
 // then it runs as if there were no wait, and its reply says so.
-// An edit marked :continue=1 (the same tool call, the same target channel) goes into the step its predecessor opened and does not wait; every other one does,
+// An edit marked :continue=1 (the same tool call, the same target channel) goes into the step its predecessor opened and does not wait; other requests on that channel do,
 // also on the same channel: one request, one step. A hand edit on that channel while the step is open joins it; Cubase offers no way to prevent that.
 // An unknown number of open steps makes nothing wait; the reply says that it is unknown. A request that this build refuses anyway is not held.
 static constexpr unsigned long long kStepWaitMs = 2500;   // Cubase closes a step about 2 s after its last change
@@ -875,15 +974,33 @@ static bool isOwnTarget(int64_t device) {
 struct PendingAdd250 {
     uint64_t id = 0, root = 0;
     mc::WriteRequest ask{};
+    uint64_t projectEpoch=0, issued=0, busyToken=0;
+    unsigned grant=0;
+    int64_t channel=0;
+    uintptr_t step=0;
+    bool same461(const mc::WriteRequest& q, uint64_t active) const {
+        return id && q.finishAdd==id && active==root && projectEpoch==state.scopeEpoch &&
+            grant==rung.usedCount && rung.level && channel && step &&
+            channel==ownStep.channel && step==ownStep.node && isOwnTarget(q.target.device) &&
+            q.joins && q.hasDepth && q.token && q.hasSourceAt && q.hasTargetAt &&
+            sameKey(ask.source,q.source) && sameKey(ask.target,q.target) &&
+            ask.sourceAt==q.sourceAt && ask.targetAt==q.targetAt &&
+            ask.depth==q.depth && ask.hasPolarity==q.hasPolarity && ask.polarity==q.polarity &&
+            ask.hasActive==q.hasActive && ask.active==q.active;
+    }
     bool permits(const mc::WriteRequest& q, uint64_t active, const mc::Routing* base) const {
-        // The first publication belongs to the actual source. Its exact token is
-        // already compared in this tick, before checking the original Add and open step.
-        return id && q.finishAdd == id && active == root && isOwnTarget(q.target.device)
-            && sameKey(ask.source, q.source) && sameKey(ask.target, q.target)
-            && ask.sourceAt == q.sourceAt && ask.targetAt == q.targetAt
-            && ask.depth == q.depth && ask.hasPolarity == q.hasPolarity && ask.polarity == q.polarity
-            && ask.hasActive == q.hasActive && ask.active == q.active
-            && base && base->configRead;
+        // The raw connection token was just re-read and compared in this tick.
+        // A deferred ticket also pins the first request's exact token. Busy never renews its clock.
+        return same461(q,active) && base && base->configRead &&
+            (!busyToken || (q.token==busyToken && nowMs()-issued<=kStepWaitMs));
+    }
+    bool defer461(const mc::WriteRequest& q, const char* busy) const {
+        // No grants for project transitions, shutdown, unavailable GUI state or unknown results.
+        if (!busy || (strcmp(busy,"host_in_menu_mode") && strcmp(busy,"host_in_popup_menu") &&
+            strcmp(busy,"host_in_system_menu") && strcmp(busy,"host_in_move_size_loop") &&
+            strcmp(busy,"host_modal_state_disabled_window") && strcmp(busy,"serving_inside_a_sent_message"))) return false;
+        return !state.shuttingDown && !state.hostFault && !state.latched && !state.processLatched &&
+            same461(q,mx::handlesRoot) && (!busyToken || q.token==busyToken) && nowMs()-issued<=kStepWaitMs;
     }
 };
 static PendingAdd250 pendingAdd250;
@@ -917,6 +1034,16 @@ static bool stepWaits(const char* op) {   // would this request open a MixConsol
     const mc::WriteRequest q = mc::parseWrite(rest);
     if (q.error || q.testOnly) return false;
     if (q.finishAdd || (q.joins && isOwnTarget(q.target.device))) return false;  // finishAdd checks ownership again before Update
+    // Scheduling only. On another channel Cubase can keep a separate modulation step open.
+    // Compare IDs from the existing inventory, never use cached nodes for a call. The normal
+    // request still resolves both endpoints and their tokens and checks pending Add publication.
+    if (!q.token && q.targetAt && ownStep.n && !isOwnTarget(q.target.device) &&
+            n == sizeof("add_modulation_routing")-1 && !memcmp(op,"add_modulation_routing",n) &&
+            isOwnTarget(ownStep.channel)) {
+        Parallel461 separate{};
+        separate.capture(q,open);
+        if (separate.count) return false;
+    }
     return true;
 }
 static bool holds(unsigned long long id, const char* op) {   // called once per tick before a request is accepted
@@ -960,7 +1087,14 @@ static void writeBusy(FILE* f, const char* why, unsigned long long calls) {
 // One request = one connection. The caller's token is compared in the same tick as the call.
 static void opRoutingWrite(FILE* f, const char* op, const mc::WriteRequest& q) {
     const PendingAdd250 claim = pendingAdd250;
-    if (q.finishAdd && q.finishAdd == claim.id) pendingAdd250.id = 0; // consume before any return
+    if (q.finishAdd && q.finishAdd == claim.id) pendingAdd250.id = 0;
+    // Keep the old consume-first ordering. Only restore on known pre-call UI busy.
+    auto deferred461 = [&](const char* busy) {
+        if (!q.finishAdd || pendingAdd250.id || !claim.defer461(q,busy)) return false;
+        pendingAdd250=claim;
+        pendingAdd250.busyToken=q.token;
+        return true;
+    };
     auto refuse = [&](const char* why) { fputs("\"ok\":false,\"executed\":false,\"submitted\":false,\"error\":", f); js(f, why); fprintf(f, ",\"modulation_write_level\":%d,\"submit_count\":0,\"host_calls_this_request\":0,\"writes_performed\":0}", rung.level ? 1 : 0); };
     mc::rungIdle(rung, nowMs());
     if (!rung.level) return refuse("modulation_write_level_1_required(inspect_modulation_write_targets, then set_modulation_write_level)");
@@ -969,8 +1103,18 @@ static void opRoutingWrite(FILE* f, const char* op, const mc::WriteRequest& q) {
         return refuse("modulation_set_is_closed(until it is open a new connection takes only depth 0.25, switched on, without a polarity)");
     if (!q.hasSourceAt || !q.hasTargetAt) return refuse("source_at_and_target_at_required(the \"at\" of both places in inspect_modulation_routings:places=1)");
     static Registry g; RegistrySignature sig;
-    if (const char* busy = state.sigTicks >= 2 ? hostBusyReason() : hostUiBusyReason()) return writeBusy(f, busy, 0);   // the check of mx::begin, in the words of a write
-    if (!mx::begin(f, g, sig)) return;
+    if (const char* busy = state.sigTicks >= 2 ? hostBusyReason() : hostUiBusyReason()) {
+        if (q.finishAdd) fprintf(f,"\"finish_add_preserved\":%s,",jb(deferred461(busy)));
+        return writeBusy(f,busy,0);
+    }
+    // mx::begin has its own immediate GUI check. Its ordinary read refusal, registry
+    // error and identity mismatch must never restore a ticket.
+    const auto deferrals461=state.busyDeferrals;
+    if (!mx::begin(f,g,sig)) {
+        if (state.busyDeferrals!=deferrals461) deferred461(state.lastBusy);
+        return;
+    }
+    Parallel461 parallel461{};
     const char* error = nullptr; unsigned n = 0; bool change = false; int openBefore = 0;
     bool joined = false;
     auto body = [&] {
@@ -982,6 +1126,8 @@ static void opRoutingWrite(FILE* f, const char* op, const mc::WriteRequest& q) {
         int64_t channel = 0; if (!error && (change || q.finishAdd) && !q.testOnly && (openBefore = openScopes(channel)) < 0) error = kStepsUnread;
         if (!error && (change || q.finishAdd) && !q.testOnly) {
             joined = q.joins && openBefore > 0 && isOwnTarget(q.target.device);
+            if (openBefore>0 && !joined && !q.token && !strcmp(op,"add_modulation_routing"))
+                parallel461.capture(q,openBefore);
             if (q.finishAdd && (!joined || !claim.permits(q, g.activeRoot, storedRouting(q))))
                 error = "new_modulation_connection_or_open_step_changed";
         }   // the guard on this bridge's own addresses
@@ -1001,6 +1147,7 @@ static void opRoutingWrite(FILE* f, const char* op, const mc::WriteRequest& q) {
     for (unsigned i = 0; i < n; ++i) if (sameKey(wanted[i].source, q.source) && sameKey(wanted[i].target, q.target)) x = &wanted[i];
     if (x && !q.hasPolarity && !strcmp(op, "add_modulation_routing")) x->polarity = 0;
     AddCheck206 checkAdd{sig}; checkAdd.openBefore = openBefore;
+    if (parallel461.count) checkAdd.unrelated461=&parallel461;
     if (!q.testOnly && !q.finishAdd) pendingAdd250.id = 0; // no replay even if Update is interrupted
     auto call = [&] { notCalled = invoke(op, q, x, checkAdd); };
     const bool returned = H16_GUARD(call, "host16_modulation_write_call");
@@ -1031,7 +1178,16 @@ static void opRoutingWrite(FILE* f, const char* op, const mc::WriteRequest& q) {
     int open = -1;
     // verify already walked the publication twice on a missing link.
     // Keep precisely that snapshot, and remember the open step also in this case.
-    auto after = [&] { NativeRegionCacheScope regions; if (!checkAdd.pending) readStore(store); open = rememberScope(q.target.device); };
+    bool freshStep461=false, immediateStep485=false;
+    auto after = [&] {
+        NativeRegionCacheScope regions;
+        if (!checkAdd.pending) readStore(store);
+        open=rememberScope(q.target.device);
+        if (checkAdd.pending && parallel461.verified)
+            freshStep461=parallel461.matches(q,open,true);
+        else if (!checkAdd.pending && parallel461.verified)
+            immediateStep485=parallel461.matches(q,open,true);
+    };
     const bool read = returned && !checkAdd.issue && H16_GUARD(after, "host16_read_chain_modulation_after_write") && store.ok;
     // What Cubase stores is the result: another depth than the one sent is reported, not called a failure. The old depth means that nothing happened.
     const bool unsent = returned && checkAdd.update == 1;   // connected, and the requested values were not sent: what Cubase made is the result, all three values
@@ -1056,10 +1212,17 @@ static void opRoutingWrite(FILE* f, const char* op, const mc::WriteRequest& q) {
     }
     const uint64_t observedLink = read ? mc::connectionToken(storedRouting(q)) : 0;
     const bool applied = sameProject && !checkAdd.pending && !showsSeed && (store.token == goal || store.token == goal2);
+    freshStep461=freshStep461 && sameProject && checkAdd.pending && !had && checkAdd.submitted &&
+        hostResult==mcalls::kAllowed && !checkAdd.update && x && before==store.token;
     if (checkAdd.submitted) {
         joined = joined && checkAdd.joinedNode && ownStep.n && ownStep.node == checkAdd.joinedNode &&
             ownStep.channel == checkAdd.joinedChannel && isOwnTarget(q.target.device);
-        if (checkAdd.atConnect != 0 && !joined) ownStep.n = 0;
+        // Keep the new channel step only for an observed, completed Add. This
+        // neither marks the first Add joined nor issues a delayed completion ticket.
+        const bool confirmed485 = immediateStep485 && applied && !had && kept && x &&
+            hostResult == mcalls::kAllowed && (checkAdd.update == 0 || checkAdd.update == 3) &&
+            observedLink && (observedLink == oneGoal || observedLink == altGoal);
+        if (checkAdd.atConnect != 0 && !joined && !freshStep461 && !confirmed485) ownStep.n = 0;
     }
     const bool newPending = sameProject && checkAdd.pending && !had && checkAdd.submitted &&
         hostResult == mcalls::kAllowed && !checkAdd.update && x && before == store.token;
@@ -1094,8 +1257,14 @@ static void opRoutingWrite(FILE* f, const char* op, const mc::WriteRequest& q) {
         fputs(",\"connection_absent_before\":true,\"awaiting_publication\":true", f);
         // Never borrow an existing manual step. The original tick, current
         // binding, connection token and open step must agree before Update.
-        if (wr::requestIdNow && open > 0 && (checkAdd.atConnect == 0 || joined) && isOwnTarget(q.target.device) && liveSeen("set_modulation_routing")) {
+        if (wr::requestIdNow && open > 0 && (checkAdd.atConnect == 0 || joined || freshStep461) && isOwnTarget(q.target.device) && liveSeen("set_modulation_routing")) {
             pendingAdd250 = {wr::requestIdNow, g.activeRoot, q};
+            pendingAdd250.projectEpoch=state.scopeEpoch;
+            pendingAdd250.grant=rung.usedCount;
+            pendingAdd250.issued=nowMs();
+            pendingAdd250.channel=ownStep.channel;
+            pendingAdd250.step=ownStep.node;
+            if (freshStep461) fputs(",\"new_target_step_with_stable_peers\":true",f);
             fprintf(f, ",\"finish_add\":\"%016llx\"", wr::requestIdNow);
         }
     }

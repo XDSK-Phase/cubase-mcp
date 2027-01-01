@@ -110,6 +110,53 @@ def routed16(name: str, *, first: bool = False):
                 return _compact_midi_routes(result) if detail == "summary" else result
             only = None
             native_receipt = False
+            if name == "plugin_slot_control" and (args[0] if args else kwargs.get("action")) in ("inspect_curve", "set_curve", "inspect_script", "set_script"):
+                only = _census16(self)
+                if only is None:
+                    raise BridgeError("Shaper and ModScripter require Cubase 16.", outcome="not_submitted")
+                kwargs.setdefault("section", "Modulators")
+            if name == "plugin_parameters_set" and "step_values" in kwargs:
+                if kwargs["step_values"] is None:
+                    kwargs.pop("step_values")
+                else:
+                    only = _census16(self)
+                    if only is None:
+                        raise BridgeError("Step Modulator step_values needs Cubase 16.", outcome="not_submitted")
+            if name == "midi_transform_notes" and "preview" in kwargs:
+                preview = kwargs.pop("preview")
+                if type(preview) is not bool:
+                    raise ValueError("preview must be true or false.")
+                if preview:
+                    if (args[0] if args else kwargs.get("action")) != "strum":
+                        raise ValueError("Use preview only with action='strum'. No edit sent.")
+                    only = _census16(self)
+                    if only is None:
+                        raise BridgeError("Cannot identify the Cubase 16 project. No edit sent.", outcome="not_submitted")
+                    kwargs["preview"] = True
+            if name == "midi_transform_notes":
+                action = args[0] if args else kwargs.get("action")
+                begin = kwargs.pop("start_strength_pct", None)
+                tail = kwargs.pop("end_strength_pct", None)
+                if action == "native_strum_settings":
+                    if len(args) > 1 or (args and "action" in kwargs):
+                        raise TypeError("Pass one action, then named settings.")
+                    unused = [k for k, v in kwargs.items() if k not in ("action", "part", "event_ids", "checkpoint") and v is not None]
+                    if unused:
+                        raise ValueError(f"native_strum_settings does not take {', '.join(unused)}. No edit sent.")
+                    for key, value in (("start_strength_pct", begin), ("end_strength_pct", tail)):
+                        if value is not None and (type(value) not in (int, float) or not -100 <= value <= 100):
+                            raise ValueError(f"Use {key} as a number from -100 to 100 percent.")
+                    only = _census16(self)
+                    chain = only.status.get("read_chain") if only is not None else None
+                    midi = chain.get("midi_features") if isinstance(chain, dict) else None
+                    if not isinstance(midi, dict) or midi.get("native_strum_settings_v1") is not True:
+                        raise BridgeError("This bridge has not reported native Strum panel settings. "
+                                          "No edit sent.", outcome="not_submitted")
+                    from .core.host16_strum_settings import run
+                    return run(self, only, part=kwargs.get("part"), event_ids=kwargs.get("event_ids"),
+                               start_strength_pct=begin, end_strength_pct=tail, checkpoint=kwargs.get("checkpoint"))
+                if begin is not None or tail is not None:
+                    raise ValueError("Strength percentages require action='native_strum_settings'. No edit sent.")
             if name == "markers_edit" and kwargs.get("marker_type")=="arranger_chain":
                 only=_census16(self)
                 if not only:
@@ -235,6 +282,15 @@ def routed16(name: str, *, first: bool = False):
                             return fn(self, *args, **kwargs)
                         raise BridgeError("Could not verify the bound Cubase 16 host. Nothing was sent.",
                                           outcome="not_submitted")
+            # Channel-change previews on 15 belong to restoration. A 16 modulation
+            # request must reach the modulation route before that validation runs.
+            if (name == "mixer_edit" and only is None and kwargs.get("preview")
+                    and kwargs.get("restore_token") is None and not getattr(self, "_view_of_16", False)):
+                rows = args[0] if args else kwargs.get("edits")
+                if any(getattr(item, "modulation", None) is not None for item in rows or ()):
+                    only = _census16(self)
+                    if only is None:
+                        raise ValueError("Track modulation preview requires Cubase 16.")
             if name == "mixer_edit" and only is None and kwargs.get("restore_token") is not None and not getattr(self, "_view_of_16", False):
                 # 15 handles a failed initial census itself. Decide 16 first so a
                 # 16 ticket never reaches 15's own restore command on that refusal.
@@ -256,6 +312,30 @@ def routed16(name: str, *, first: bool = False):
                     only=_census16(self)
                     if only is None:
                         raise BridgeError("Direct lyric editing needs Cubase 16.", outcome="not_submitted")
+            if name == "project_copy_paste":
+                only = _census16(self)
+                if only is None:
+                    raise BridgeError("project_copy_paste requires Cubase 16. Nothing was sent.",
+                                      outcome="not_submitted")
+            if (name == "part_duplicate" and only is None and kwargs.get("repeat") is None
+                    and (args[1] if len(args) > 1 else kwargs.get("start")) is None):
+                only = _census16(self)
+                if only is None:
+                    raise ValueError("part_duplicate needs start (or repeat).")
+            if (name == "audio_event_edit" and only is None and kwargs.get("target_track") is not None):
+                only = _census16(self)
+                if only is None:
+                    raise BridgeError("Cross-track audio event duplication requires Cubase 16. Nothing was sent.",
+                                      outcome="not_submitted")
+            if name=="audio_event_edit":
+                replacing_clip = (args[1] if len(args)>1 else kwargs.get("action")) == "replace_clip"
+                if not replacing_clip and (kwargs.get("source_path") is not None or kwargs.get("scope") is not None):
+                    raise ValueError("Use source_path and scope with action='replace_clip'.")
+                if replacing_clip and only is None:
+                    only = _census16(self)
+                    if only is None:
+                        raise BridgeError("Replacing audio clips requires Cubase 16. Nothing was sent.",
+                                          outcome="not_submitted")
             if (name=="audio_event_edit" and only is None and
                     (args[1] if len(args)>1 else kwargs.get("action")) in ("transpose_up","transpose_down", "close_gaps","time_pitch")):
                 only=_census16(self)
@@ -324,13 +404,35 @@ def routed16(name: str, *, first: bool = False):
             if lane is not None:
                 return lane(name, self, only, args, kwargs)
             return ROUTES[name](self, only, *args, **kwargs)
+        if name == "plugin_slot_control":
+            from inspect import Parameter, signature
+            sig = signature(fn)
+            params = [Parameter(k, Parameter.KEYWORD_ONLY, default=None)
+                      for k in ("curve", "script") if k not in sig.parameters]
+            method.__signature__ = sig.replace(parameters=[*sig.parameters.values(), *params])
         if name == "audio_event_edit":
             from inspect import Parameter, signature
             sig = signature(fn)
             if not any(p.kind == Parameter.VAR_KEYWORD for p in sig.parameters.values()):
                 params = [Parameter(k, Parameter.KEYWORD_ONLY, default=None)
-                          for k in ("total_cents","transpose","fine_tune","duration_seconds","stretch_factor") if k not in sig.parameters]
+                          for k in ("total_cents","transpose","fine_tune","duration_seconds","stretch_factor","source_path","scope") if k not in sig.parameters]
                 method.__signature__ = sig.replace(parameters=[*sig.parameters.values(), *params])
+        if name == "plugin_parameters_set":
+            from inspect import Parameter, signature
+            sig = signature(fn)
+            params = [p.replace(default=None) if p.name == "parameters" else p for p in sig.parameters.values()]
+            values = Parameter("step_values", Parameter.KEYWORD_ONLY, default=None, annotation=list[float | None] | None)
+            method.__signature__ = sig.replace(parameters=[*params, values])
+        if name == "midi_transform_notes":
+            # preview475: named_positions binds this wrapper before 16 dispatch.
+            # Keep the keyword intact even when a marker rewrites start/end.
+            from inspect import Parameter, signature
+            sig = signature(fn)
+            if "preview" not in sig.parameters and all(p.kind != Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                flag = Parameter("preview", Parameter.KEYWORD_ONLY, default=False, annotation=bool)
+                strengths = [Parameter(k, Parameter.KEYWORD_ONLY, default=None, annotation=float | None)
+                             for k in ("start_strength_pct", "end_strength_pct")]
+                method.__signature__ = sig.replace(parameters=[*sig.parameters.values(), flag, *strengths])
         if name == "midi_add_notes":
             # @wraps would present 15's unextended, note-only signature to
             # named_positions even though this wrapper handles controls.
@@ -688,6 +790,43 @@ def midi_add_notes(studio, only, notes, *, part=None, track=None, default_channe
     return out
 
 
+def _single_part(part, ids):
+    """Only infer from fully qualified IDs belonging to one Part. Keep all explicit targeting."""
+    if part is not None or not ids:
+        return part
+    import re
+    target=None
+    for key in ids:
+        if not isinstance(key,str):
+            return part
+        owner,_,short=key.lower().rpartition('.')
+        if (not re.fullmatch(r'[1-9][0-9]*\.[1-9][0-9]*\.[0-9a-f]+\.[0-9a-f]+',owner)
+                or not re.fullmatch(r'[1-9a-f][0-9a-f]{0,15}',short)
+                or target is not None and owner!=target):
+            return part
+        target=owner
+    return target
+
+
+def _note_args(name, args):
+    """Carry an explicit note owner to cooperation as well as the normal resolver."""
+    if not isinstance(args,dict) or any(args.get(k) is not None for k in ("track","part_at","part")):
+        return args
+    if name=="midi_edit_notes":
+        items=args.get("edits")
+        if not isinstance(items,(list,tuple)):
+            return args
+        ids=[e.get("id") if isinstance(e,dict) else getattr(e,"id",None) for e in items]
+    elif name=="midi_transform_notes" and not str(args.get("action")).startswith("native_strum_"):
+        ids=args.get("event_ids")
+        if not isinstance(ids,(list,tuple)):
+            return args
+    else:
+        return args
+    part=_single_part(None,ids)
+    return dict(args,part=part) if part else args
+
+
 def midi_edit_notes(studio, only, edits, *, part=None, checkpoint=None):
     from .core import host16_lyrics
     lyric_rows = host16_lyrics.lyric_rows(edits) if edits else None
@@ -710,6 +849,8 @@ def midi_edit_notes(studio, only, edits, *, part=None, checkpoint=None):
             return F._note_duration_ticks(e.duration, start, F.TimeAxis(grid, tempo))
         return F.duration_beats_to_ticks(e.duration_beats, grid)
 
+    if part is None and isinstance(edits,(list,tuple)):
+        part=_single_part(part,[e.get("id") if isinstance(e,dict) else getattr(e,"id",None) for e in edits])
     out = _w().edit_notes(studio.mailbox, only, edits, part=part, parse_pitch=F.parse_pitch,
                           duration_ticks_fn=duration_ticks, checkpoint=checkpoint)
     for row in (out.get("planned_edit") or {}).get("changed") or []:
@@ -719,18 +860,27 @@ def midi_edit_notes(studio, only, edits, *, part=None, checkpoint=None):
 
 
 def midi_transform_notes(studio, only, action, *, part=None, event_ids=None, start=None, end=None, anchor=None,
-                         checkpoint=None, **params):
+                         checkpoint=None, preview=False, **params):
+    if type(preview) is not bool or preview and action != "strum":
+        raise ValueError("Use preview only with action='strum'. No edit sent.")
     from types import SimpleNamespace
     if action in ("native_strum_reset", "native_strum_apply"):
         from .core.host16_strum_trial import run
         return run(studio, only, action, part, event_ids, start, end, anchor, checkpoint, params)
+    if part is None and isinstance(event_ids,(list,tuple)):
+        part=_single_part(part,event_ids)
     from .adapters.midi_transform import NoteTransformParams, transform_midi_notes
     from .core import batch_scope
     _w()._require_writes(only)
     with studio.mailbox.session() as session, batch_scope.fresh_reads():
-        engine = _w().TransformEngine(session, only, part, "midi_transform_notes")
+        # These plans use only the verified pitches, velocities and existing
+        # project ticks. In particular, a velocity ramp uses relative onsets.
+        fields_only = (action in ("transpose", "velocity_scale", "velocity_ramp")
+                       and start is None and end is None and anchor is None
+                       and params.get("duration_beats") is None and not params.get("include_controllers"))
+        engine = _w().TransformEngine(session, only, part, "midi_transform_notes", event_fields_only=fields_only)
         edit = engine.edit
-        if edit.grid is None:
+        if edit.grid is None and not (fields_only and edit.event_fields_only):
             raise edit.ladder.refuse("midi_transform_notes", f"the meter map is not readable now ({edit.why.get('bbt')})",
                                      extra="midi_edit_notes takes explicit tick:<n> positions and duration_ticks.")
 
@@ -745,7 +895,10 @@ def midi_transform_notes(studio, only, action, *, part=None, event_ids=None, sta
         out = dict(transform_midi_notes(
             SimpleNamespace(transform_engine=engine), SimpleNamespace(id=edit.part_id, project=edit.project), edit.grid,
             NoteTransformParams(action=action, anchor=anchor, **params), event_ids=wanted,
-            start_tick=tick(start, "start"), end_tick=tick(end, "end"), checkpoint=checkpoint))
+            start_tick=tick(start, "start"), end_tick=tick(end, "end"), checkpoint=checkpoint,
+            **({"preview_strum":True} if preview else {})))
+    if preview:
+        return out
     # The shared transform planner only projects 15 fields. The per-call engine retains the actual 16 receipt.
     receipt = getattr(engine, "readback", {})
     out.update({k: receipt[k] for k in ("pending_receipt", "stored_ticks_exact", "part_verification",
@@ -1650,8 +1803,10 @@ def mixer_edit(studio, only, edits=None, *, action=None, temporary=False, restor
     from .core import host16_mix
     if any(getattr(item, "modulation", None) is not None for item in edits or []):
         from .core import host16_modulation as modulation
-        if temporary or restore_token is not None or preview or action is not None:
-            raise ValueError("Send modulation in an ordinary mixer_edit, without temporary, restore_token, preview or action.")
+        if temporary or restore_token is not None or action is not None:
+            raise ValueError("Send modulation without temporary, restore_token or action.")
+        if preview:
+            return _with_session(studio, only, "mixer_edit", lambda s: modulation.preview461(s, edits, checkpoint))
         return _with_session(studio, only, "mixer_edit", lambda s: host16_mix.watched(
             studio, s, lambda mixer: modulation.edit(s, edits, F._automation_priority_answer, checkpoint, mixer)))
     if temporary or restore_token is not None or preview or action is not None:
@@ -1687,7 +1842,8 @@ def mixer_send_edit(studio, only, channel, send_number, *, destination=None, ena
         if (not isinstance(routing_res, dict) or routing_res.get("status") not in ("applied", "no_change")
                 or routing_res.get("result_unknown") or routing_res.get("error")):
             return routing_res if isinstance(routing_res, dict) else {"status": "incomplete", "routing": routing_res}
-        channel_for_send = routing_res.get("channel_id") or channel
+        # Preserve the original track binding too when a track owns the send.
+        channel_for_send = routing_res.get("source_track_id") or routing_res.get("channel_id") or channel
         if enabled is None and level_db is None and pre_fader is None and pan is None:
             return {"status": routing_res["status"], "send_number": send_number, "routing": routing_res,
                     **({"project_id": routing_res["project_id"]} if routing_res.get("project_id") else {}),
@@ -1696,7 +1852,8 @@ def mixer_send_edit(studio, only, channel, send_number, *, destination=None, ena
     try:
         out = _with_session(studio, only, "mixer_send_edit", lambda s: M.send_edit(
             s, channel_for_send, send_number, enabled=enabled, level_db=level_db, pre_fader=pre_fader, pan=pan,
-            priority_answer=F._automation_priority_answer, checkpoint=checkpoint))
+            priority_answer=F._automation_priority_answer, checkpoint=checkpoint,
+            **({"routing": routing_res} if routing_res else {})))
     except (BridgeError, ValueError) as exc:
         if routing_res is not None:
             is_unk = isinstance(exc, BridgeError) and exc.outcome == "unknown"
@@ -1718,11 +1875,14 @@ def mixer_send_edit(studio, only, channel, send_number, *, destination=None, ena
         out = {**out, "routing": routing_res}
         if routing_res.get("status") == "applied":
             if out.get("status") not in ("applied", "no_change"):
-                is_unk = bool(out.get("result_unknown") or out.get("outcome") == "unknown")
+                is_unk = bool(out.get("result_unknown") or out.get("outcome") == "unknown"
+                              or out.get("failed_outcome") == "unknown")
+                if is_unk:
+                    out["result_unknown"] = True
                 out["send_controls_status"] = out.get("status")
                 if isinstance(out.get("message"), str):
                     out["send_controls_message"] = out["message"]
-                    out["message"] = f"Send destination routing was applied, but send controls were not written: {out['send_controls_message']}"
+                    out["message"] = "Routing was applied. Send controls did not complete. See send_controls_message and the control readbacks."
                 out.update(status="incomplete", written=True, routing_already_applied=True,
                            outcome="unknown" if is_unk else "partial",
                            do_not_replay=True, automatic_retry_allowed=False)
@@ -1764,9 +1924,13 @@ def _summarize_midi_track_row(row):
             return p
         out = {}
         for k in ("display_name", "name", "destination_kind", "instrument_track_id",
-                  "instrument_track_name", "plugin_id", "port_ref"):
+                  "instrument_track_name", "plugin_id", "port_ref", "modulator_slot_index", "insert_slot_index"):
             if p.get(k) is not None:
                 out[k] = p[k]
+        if type(p.get("modulator_slot_index")) is int:
+            out["slot_index"] = p["modulator_slot_index"]
+            if p.get("plugin_name"):
+                out["plugin_name"] = p["plugin_name"]
         inner = p.get("port")
         nsn = p.get("native_stored_name")
         if "name" not in out and isinstance(nsn, dict) and isinstance(nsn.get("label"), str) and nsn["label"]:
@@ -1987,8 +2151,179 @@ def plugins_read_slots(studio, only, *, channel=None, kind="both"):
     return _with_session(studio, only, "plugins_read_slots", read)
 
 
+# Same-version 16.0.5.174 controller IDs, also seen in mod252a and mod252b.
+# A class match nominates the ID. The bound controller must report a binary Bypass.
+_MOD_BYPASS461 = {
+    "10A2D66DDD605245A821F29A91CF3B71": ("LFO", 50),
+    "FA926116218E9D4EB7A6521FD796780B": ("Shaper", 50),
+    "F3E819643B00034B8EBE4D7A6EA2253D": ("Step Modulator", 298),
+    "55162173B5B74EB98C6B42CF7E03B6F5": ("Macro Knob", 3),
+    "99E97C464B60431E8CD41256A4BE9956": ("Envelope Follower", 5),
+}
+
+
+# Catalog identities in field251a/026 and check445b/010. No assumed parameter ID.
+_MOD_SCRIPT461 = {
+    "CF4F4D5649064C91B238A34F0A49E6B6": "Attack Decay",
+    "7D4A55F8DFF34EC7AD76CE978CF226B8": "Crossfader",
+    "419414D4DA3E5BD98F699EDA551B7DEE": "ModScripter",
+    "20DD60F1B2854733AA28D0EBDEB0D486": "Morph LFO",
+    "6C7882ADC3344CB3983E96A8B9E8E797": "Random",
+    "B754A2D90E87429582EA5F13A9A99BA1": "Sample & Hold",
+    "BA4FCC8442AF498F98995F8C68833519": "Wavefold LFO",
+}
+
+
+def _script_bypass461(s, plugin):
+    # One existing SDK page, no search across calls or speculative setter.
+    from .core import host16_param_selection as selection, host16_values as values, param_display
+    s.turn.plugin_id = plugin
+    packet = values.read(s, param_display._head(s.project, plugin) + ":ids=all:offset=0:limit=256")
+    selection.check_read(packet)
+    rows = packet["parameters"]
+    n = packet["parameter_count"]
+    if (packet.get("table_complete") is not True or packet.get("metadata_rows_scanned") != n or len(rows) != n
+            or packet.get("skipped_rows") or packet.get("unreadable_parameter_rows")
+            or any(r.get("known") is not True or not isinstance(r.get("title"), str)
+                   or type(r.get("flags")) is not int for r in rows)):
+        return None, "Incomplete SDK parameter table. A unique Bypass cannot be identified."
+    titled = [r for r in rows if r["title"].strip().casefold() == "bypass"]
+    flagged = [r for r in rows if r["flags"] & (1 << 16)]
+    if len(titled) != 1 or len(flagged) != 1 or titled[0] is not flagged[0]:
+        return None, "Expected exactly one Bypass title and the SDK bypass flag on that same control."
+    raw = titled[0]
+    if raw.get("data") or not 0 <= raw["id"] <= 0xffffffff:
+        return None, "The controller did not expose a numeric Bypass parameter."
+    return selection._row(raw, n, True), None
+
+
+def _mod_power461(s, channel, slot_index):
+    from .core import host16_plugin_load as load, host16_mixer as mixer_io
+    from .core.host16_plugin_lane import features
+    from .core.host16_outcomes import uncertain
+    if type(slot_index) is not int or not 0<=slot_index<=15:
+        raise ValueError("Modulator slot_index is 0..15.")
+    if not features(s.only).get("modulator_slots_v1"):
+        raise ValueError("This bridge does not expose Modulators slots.")
+    m=mixer_io.Mixer(s)
+    ch=m.resolve(channel)
+    t=load.Target(s,ch,m.native(ch),"modulator",slot_index)
+    r,slot=t.read()
+    if (uncertain(r) or r.get("verdict")!="modulator_slot_binding_only"
+            or r.get("memory_only") is not True or r.get("read_only") is not True
+            or r.get("switches_anything_on") is not False or r.get("project_touched") is not False
+            or slot.get("mode")!=2 or slot.get("category")!=10):
+        raise BridgeError("This reply does not identify the requested Modulators slot.",outcome="not_submitted",request_id=r.get("id"))
+    is_empty=slot["empty"]
+    value=slot.get("slot_power_on")
+    power=value if type(value) is bool and not is_empty else None
+    out={"project_id":s.project.id,"channel_id":ch,"slot_index":slot_index,"section":t.section,
+         "action":"inspect_power","observed_state":"empty" if is_empty else "loaded",
+         "status":"read" if power is not None or is_empty else "unknown","read_only":True,
+         "read_request_id":str(r["id"]) if r.get("id") is not None else None,
+         "slot_power_on":power,"host_on":power,"power":power,"processing_active":None,
+         "activation_verified":False,"plugin_id":None if is_empty else t.plugin_id(slot),"class_id":slot.get("class_id")}
+    if power is None:
+        out["power_why"]="empty_slot" if is_empty else "no_power_readback"
+    return out
+
+
+def _mod_controls461(s, channel, index):
+    from .core import host16_param_selection as selection, host16_presets as presets
+    from .core.host16_plugin_lane import features
+    # Resolve the occupied slot once, without reading preset bytes or enumerating routes.
+    bound = presets._modulator_state(s, channel, index, binding_only=True)
+    out = dict(bound, action="inspect_controls", bypassed=None, power=None,
+               power_why="Use inspect_power for slot On. Bypass affects the module. "
+                         "To disable one connection use mixer_edit with modulation.op='set', active=false.")
+    if bound["observed_state"] != "loaded":
+        return out
+    out.update(status="read", bypass_writable=False)
+    profile = _MOD_BYPASS461.get(bound.get("class_id"))
+    script = _MOD_SCRIPT461.get(bound.get("class_id"))
+    if not profile and not script:
+        return dict(out, bypass_why="No confirmed Bypass ID for this modulator class. "
+                                    "Use plugin_parameters_read with the current plugin_id to inspect its controls.")
+    out.update(plugin_name=script or profile[0])
+    flags = features(s.only)
+    writable = flags.get("modulator_parameters_v1") is True
+    if not writable and flags.get("modulator_parameters_read_v1") is not True:
+        return dict(out, bypass_why="This bridge cannot read modulator parameters.")
+    if script:
+        row, why = _script_bypass461(s, bound["plugin_id"])
+        if row is None:
+            return dict(out, status="unknown", bypass_why=why)
+        pid = row["parameter_id"]
+        out.update(bypass_id_source="current_controller_title_and_flag")
+    else:
+        pid = profile[1]
+        page = selection.by_id(s, bound["plugin_id"], [pid], include_hidden=True, limit=1, display=True)
+        rows = page.get("parameters") or []
+        row = rows[0] if len(rows) == 1 and page.get("plugin_id") == bound["plugin_id"] else {}
+    out.update(bypass_parameter_id=pid)
+    value = row.get("normalized")
+    if (row.get("parameter_id") != pid
+            or type(row.get("flags")) is not int or not (row["flags"] & (1 << 16))
+            or row.get("step_count") != 1 or type(value) not in (int, float) or value not in (0, 1)):
+        return dict(out, status="unknown", bypass_why="The bound controller did not confirm the expected binary Bypass.")
+    out.update(bypassed=bool(value))
+    if row.get("read_only") is not False or row.get("hidden") is not False:
+        return dict(out, bypass_why="Bypass is hidden or read-only on this controller.")
+    if not writable:
+        return dict(out, bypass_why="This bridge serves modulator parameter reads only.")
+    return dict(out, bypass_writable=True)
+
+
+def _mod_switch461(studio, only, action, channel, slot_index, *, bypassed=None, checkpoint=None, **kw):
+    from .facade import AgentPluginParamInput
+    write = action == "set_bypass"
+    if any(v is not None for v in kw.values()) or (not write and bypassed is not None):
+        raise ValueError("For Modulators use inspect_controls without edit fields, or set_bypass with bypassed only.")
+    if write and type(bypassed) is not bool:
+        raise ValueError("set_bypass requires a boolean bypassed.")
+    before = _with_session(studio, only, "plugin_parameters_read",
+                           lambda s: _mod_controls461(s, channel, slot_index))
+    if not write:
+        return before
+    if not before.get("bypass_writable"):
+        why = before.get("bypass_why") or before.get("unavailable_reason") or before.get("note") or before["observed_state"]
+        raise BridgeError(f"Modulator slot {slot_index}: {why} No bypass submitted.", outcome="not_submitted")
+    pid = before["bypass_parameter_id"]
+    base = {k: before[k] for k in ("project_id", "channel_id", "section", "slot_index", "class_id",
+                                    "plugin_id", "plugin_name", "bypass_parameter_id")}
+    base.update(action=action, before=before, requested_bypassed=bypassed)
+    if before["bypassed"] is bypassed:
+        return dict(base, status="no_change", submitted=False, setter_calls=0, bypassed=bypassed, after=before)
+    # This path checks automation, the active project, slot, node and controller.
+    # Preserve every native failure, uncertain outcome and receipt. Never retry.
+    change = AgentPluginParamInput(parameter_id=pid, normalized=float(bypassed))
+    answer = plugin_parameters_set(studio, only, before["plugin_id"], [change], checkpoint=checkpoint)
+    result = {**base, **answer}
+    if (answer.get("status") not in ("applied", "no_change") or any(answer.get(k) for k in
+            ("error", "result_unknown", "pending_batch", "receipt_pending", "do_not_replay"))):
+        return result
+    rows = answer.get("parameters") or []
+    row = rows[0] if len(rows) == 1 and isinstance(rows[0], dict) else {}
+    if (answer.get("plugin_id") != before["plugin_id"] or row.get("parameter_id") != pid
+            or row.get("confirmed") is not True or type(row.get("normalized")) not in (int, float)
+            or row["normalized"] != float(bypassed)):
+        return dict(result, status="incomplete", do_not_replay=True,
+                    error="Bypass was not confirmed on this instance. Read inspect_controls before deciding what to do.")
+    actual = bool(row["normalized"])
+    return dict(result, bypassed=actual, after={"plugin_id": before["plugin_id"], "bypassed": actual,
+                 "bypass_parameter_id": pid}, verification_scope="controller_readback", audio_verified=False)
+
+
 def plugin_slot_control(studio, only, action, channel, slot_index, *, section="Inserts", **kw):
     from .core import host16_slot_control as switches
+    if action in ("inspect_curve", "set_curve", "inspect_script", "set_script"):
+        if section != "Modulators":
+            raise ValueError("Use section='Modulators' for a curve or music script.")
+        from .core import host16_shape
+        return _with_session(studio, only, "plugin_slot_control",
+                             lambda s: host16_shape.run(s, channel, slot_index, action, **kw))
+    if "script" in kw or "curve" in kw:
+        raise ValueError("Use set_curve with curve or set_script with script.")
     scoped = (section == "Inserts" and action in ("inspect_power", "inspect_controls", "set_bypass", "set_power")
               or section == "Instrument" and action in ("inspect_power", "set_power"))
     if scoped and switches.available(only):
@@ -1996,6 +2331,19 @@ def plugin_slot_control(studio, only, action, channel, slot_index, *, section="I
                              lambda s: switches.run(s, action, channel, slot_index, section=section, **kw))
     if section == "Modulators":
         from .core import host16_presets as presets
+        if action=="set_power":
+            if not switches.mod_power461(only):
+                raise ValueError("This bridge reads slot power only. For module bypass use set_bypass.")
+            if any(v is not None for k,v in kw.items() if k not in ("power","checkpoint")):
+                raise ValueError("set_power takes channel, section, slot_index and power.")
+            return _with_session(studio,only,"plugin_slot_control",
+                lambda s:switches.run(s,action,channel,slot_index,section=section,power=kw.get("power"),checkpoint=kw.get("checkpoint")))
+        if action=="inspect_power":
+            if any(v is not None for k,v in kw.items() if k!="checkpoint"):
+                raise ValueError("inspect_power takes channel, section and slot_index only.")
+            return _with_session(studio,only,"plugin_slot_control",lambda s:_mod_power461(s,channel,slot_index))
+        if action in ("inspect_controls", "set_bypass"):
+            return _mod_switch461(studio, only, action, channel, slot_index, **kw)
         if action == "apply_preset":
             from .core import host16_insert_apply as insert_apply
             if not insert_apply.modulator_enabled(only):
@@ -2004,8 +2352,9 @@ def plugin_slot_control(studio, only, action, channel, slot_index, *, section="I
             return _with_session(studio, only, "plugin_slot_control",
                                  lambda s: insert_apply.run(s, channel, slot_index, section=section, **kw))
         if action not in ("inspect_preset", "save_snapshot"):
-            raise ValueError("section='Modulators' takes inspect_preset, save_snapshot or apply_preset. "
-                             "where cubase_status.modulators shows them open, its settings go with plugin_parameters_set and its connections with mixer_edit. Nothing was sent.")
+            raise ValueError("section='Modulators' takes inspect_controls, set_bypass (bypassed=true/false for "
+                             "verified controls, including ModScripter-family instances with one SDK Bypass), inspect_preset, save_snapshot "
+                             "or apply_preset. Use inspect_power for slot power, set_power where supported. Use mixer_edit for individual connections. Nothing was sent.")
         path = kw.get("preset_path")
         if any(v is not None for k, v in kw.items() if k not in ("preset_path", "checkpoint")):
             raise ValueError(f"{action} is read-only in Cubase. Omit edit fields.")
@@ -2075,7 +2424,10 @@ def plugin_parameters_read(studio, only, plugin_id, **kw):
     return out
 
 
-def plugin_parameters_set(studio, only, plugin_id, parameters, *, checkpoint=None):
+def plugin_parameters_set(studio, only, plugin_id, parameters=None, *, checkpoint=None, step_values=None):
+    if step_values is not None:
+        from .facade import _step_values482
+        parameters = _step_values482(plugin_id, parameters, step_values)
     from .core.host16_session import NO_TEXTS
     from .facade import _PLUGIN_ID_RE
     parsed = _PLUGIN_ID_RE.fullmatch(plugin_id or "")

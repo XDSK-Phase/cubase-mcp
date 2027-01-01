@@ -153,7 +153,7 @@ def studio_observation(studio, project_id: str | None, status_token: str | None,
             if stopping:
                 return missed
             return {"status": "unknown", "busy": None, "in_flight_cancel_supported": False,
-                    "failure": "no_unique_active_export_in_this_session",
+                    "failure": "no_unique_active_export_in_this_session", "ambiguous": len(candidates) > 1,
                     "next": "Use the exact project_id and status_token or mixdown_poll with the returned job_id."}
         project_id, status_token = candidates[0]
     observed = observe_mixdown_status(project_id, status_token)

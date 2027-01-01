@@ -878,7 +878,7 @@ def search_modulators(query: str = "", offset: int = 0, limit: int = 32) -> dict
     exact = [row for row in rows if catalog_key(row["name"]) == needle or len(rows) == 1]
     hints = modulator_hints()
     if len(exact) == 1 and (known := (hints.get("modulators") or {}).get(exact[0]["class_id"])):
-        out["settings_of"] = {**known, "source": hints.get("source")}
+        out["settings_of"] = {"source": hints.get("source"), **known}
     return out
 
 

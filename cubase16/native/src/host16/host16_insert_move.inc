@@ -34,8 +34,10 @@ struct Rack {
     bool named[16]{};
     Frame devices{};
     bool restricted=false;
-    bool same(const Rack& b) const {return channel==b.channel && folder==b.folder && folderVt==b.folderVt && !memcmp(slots,b.slots,sizeof(slots)) && devices==b.devices && restricted==b.restricted;}
-    bool sameSlots(const Rack& b) const {return channel==b.channel && folder==b.folder && !memcmp(slots,b.slots,sizeof(slots));}
+    bool modulators=false;
+    int width=16;
+    bool same(const Rack& b) const {return modulators==b.modulators && width==b.width && channel==b.channel && folder==b.folder && folderVt==b.folderVt && !memcmp(slots,b.slots,sizeof(slots)) && devices==b.devices && restricted==b.restricted;}
+    bool sameSlots(const Rack& b) const {return modulators==b.modulators && width==b.width && channel==b.channel && folder==b.folder && !memcmp(slots,b.slots,sizeof(slots));}
 };
 struct Receipt {   // valid while im::receiptOpen
     iw::Request request;
@@ -60,24 +62,43 @@ static bool owns(lc::Text name) {
 }
 
 // ── the rack, from memory ──
-static const char* readRack(unsigned serial,Rack& r) {
-    r=Rack{};
+static const char* readRack(unsigned serial,Rack& r,bool mod) {
+    r=Rack{}; r.modulators=mod;
     const char* why=nullptr;
     if(!(r.channel=select::channelOf(serial,why))) return why;
     static mw::Target t; rc::resetInPlace(t); t.channel=r.channel;
-    const uintptr_t first=mw::insertSlotOf(t,0);
+    // Both groups store APluginSlots. Use the existing modulator role check, including category 10.
+    const uintptr_t first=mw::insertSlotOf(t,mod ? ::host16_slot_kind::kModulatorBase : 0);
     if(!first) return t.why?t.why:"missing_live_insert_slot";
     if(!rdv(first+im::kFolderInSlot,r.folder) || mx::classOf(r.folder)<0 || !rdv(r.folder,r.folderVt)) return "insert_move_slot_owner_or_ordinal_unverified";
     uintptr_t handler=0;
     if(!rdv(r.folderVt+im::kFolderMessageSlot*sizeof(uintptr_t),handler) || handler!=state.base+im::kFolderMessageRva) return "insert_folder_message_handler_differs";
+    if(mod) {
+        // Same channel and same concrete folder implementation as Inserts. Do not apply SetFx.
+        static mw::Target ins; rc::resetInPlace(ins); ins.channel=r.channel;
+        const uintptr_t is=mw::insertSlotOf(ins,0);
+        uintptr_t parent=0,vt=0,group=0;
+        if(!rdv(r.channel+::host16::modulators::kChannelModulatorsFolder,group) || group!=r.folder)
+            return "modulator_folder_binding_changed";
+        if(!is || !rdv(is+im::kFolderInSlot,parent) || !parent || parent==r.folder ||
+           !rdv(parent,vt) || vt!=r.folderVt || !mx::nameIs(r.folder,"Modulators"))
+            return "modulator_order_folder_differs";
+    }
     const mx::MixKids k=mx::kids(r.folder);
-    if(!k.ok || k.count!=16) return "insert_folder_does_not_hold_16_slots";
-    for(unsigned i=0;i<16;++i) {
+    if(!k.ok || (mod ? k.count<1 || k.count>16 || k.count!=t.liveSlots : k.count!=16))
+        return mod ? "modulator_order_width_unavailable" : "insert_folder_does_not_hold_16_slots";
+    r.width=static_cast<int>(k.count);
+    for(unsigned i=0;i<k.count;++i) {
         const uintptr_t slot=mx::childAt(k,i);
         uintptr_t vt=0,folder=0,effect=0; uint32_t ordinal=~0u,flags=0;
         if(!slot || (!i && slot!=first) || mx::classOf(slot)<0 || !rdv(slot,vt) || vt!=state.base+mf::kPluginSlotVt0 ||
            !rdv(slot+im::kFolderInSlot,folder) || folder!=r.folder || !rdv(slot+im::kOrdinalInSlot,ordinal) || ordinal!=i ||
            !rdv(slot+im::kFlagsInSlot,flags) || !rdv(slot+mf::kSlotEffect,effect)) return "insert_move_slot_owner_or_ordinal_unverified";
+        if(mod) {
+            uint32_t role=0,category=0;
+            if(!rdv(slot+mf::kSlotMode,role) || !rdv(slot+::host16_slot_kind::kCategoryInSlot,category) ||
+               !::host16_slot_kind::modulator(role,category)) return "modulator_slot_role_changed";
+        }
         const mx::MixKids inner=mx::kids(slot);
         if(!inner.ok || inner.count!=(effect?1u:0u) || (effect && (mx::childAt(inner,0)!=effect || mx::classOf(effect)<0))) return "insert_slot_child_is_not_the_bound_effect";
         for(unsigned j=0;effect && j<i;++j) if(r.devices[j]==effect) return "insert_slot_child_is_not_the_bound_effect";
@@ -86,12 +107,12 @@ static const char* readRack(unsigned serial,Rack& r) {
     }
     return nullptr;
 }
-static bool stableRack(unsigned serial,Rack& r,const char*& why) {   // two complete walks that agree
+static bool stableRack(unsigned serial,Rack& r,const char*& why,bool mod) {   // two complete walks that agree
     static Rack again;
     auto body=[&]{
         NativeRegionCacheScope regions;
-        why=readRack(serial,r);
-        if(!why) why=readRack(serial,again);
+        why=readRack(serial,r,mod);
+        if(!why) why=readRack(serial,again,mod);
         if(!why && !r.same(again)) why="insert_move_mixer_owner_changed_during_readback";
     };
     if(!H16_GUARD(body,"host16_insert_move_rack")) why="read_chain_guarded_read_fault";
@@ -119,7 +140,7 @@ static bool tablesOk() {
 
 // ── one request ──
 static select::Frame& frame() {static select::Frame* p; if(!p) p=new select::Frame(); return *p;}
-static bool open(FILE* f,unsigned pid,uintptr_t root,uint64_t epoch,unsigned serial,Rack& rack) {
+static bool open(FILE* f,unsigned pid,uintptr_t root,uint64_t epoch,unsigned serial,Rack& rack,bool mod) {
     select::Frame& x=frame();
     if(const char* why=hostCallRefusal()) {mw::mrefuse(f,why); return false;}
     gateLogReset();
@@ -133,7 +154,7 @@ static bool open(FILE* f,unsigned pid,uintptr_t root,uint64_t epoch,unsigned ser
     }
     x.epoch=state.scopeEpoch;
     const char* why=nullptr;
-    const bool stable=stableRack(serial,rack,why);
+    const bool stable=stableRack(serial,rack,why,mod);
     if(mx::mismatch) {
         why=mx::mismatchWhy?mx::mismatchWhy:"mixer_read_identity_mismatch";
         latch("insert_move",why); mw::mdrop("mixer_identity_mismatch"); mw::mrefuse(f,why); return false;
@@ -158,7 +179,7 @@ static const char* unchanged(const iw::Request& q,const Rack& rack) {
     mw::mcheck();
     if(mw::ms.level<1 || frame().epoch!=state.scopeEpoch || mw::ms.grantEpoch!=state.scopeEpoch || hostCallRefusal()) return "write_permission_changed_before_submit";
     if(!eligible(q.root)) return "finish_pending_mixer_edits_before_insert_move";
-    if(!wr::freshProject(q.root,frame().epoch) || mx::handlesRoot!=q.root || mx::epoch!=q.epoch || readRack(q.serial,b) || !b.same(rack)) return "insert_move_context_changed_after_journal_no_native_call";
+    if(!wr::freshProject(q.root,frame().epoch) || mx::handlesRoot!=q.root || mx::epoch!=q.epoch || readRack(q.serial,b,q.modulators) || !b.same(rack)) return "insert_move_context_changed_after_journal_no_native_call";
     return nullptr;
 }
 struct Trace {unsigned started=0,returned=0; bool submitted=false,back=false,destroyed=false; const char* why=nullptr;};
@@ -170,6 +191,8 @@ static void submit(const iw::Request& q,const Rack& rack,int from,int to,Trace& 
 #ifdef HOST16_READ_CHAIN_TEST_STEP
     HOST16_READ_CHAIN_TEST_STEP("insert_move_before_calls");
 #endif
+    if((q.modulators && rack.restricted) || q.modulators!=rack.modulators || from<0 || from>=rack.width || to<0 || to>=rack.width ||
+       !rack.slots[from] || !rack.slots[to]) {t.why="move_outside_bound_slots";return;}
     if((t.why=unchanged(q,rack))!=nullptr) return;
     memset(message,0,sizeof(message));
     const uintptr_t view=reinterpret_cast<uintptr_t>(message)+im::kMessageView;
@@ -200,6 +223,7 @@ static void emitFrame(FILE* f,const Frame* s) {
     fputc(']',f);
 }
 static void scopeText(FILE* f,const iw::Request& r) {
+    if(r.modulators) fputs("section=Modulators:",f);
     fprintf(f,"expected_pid=%u:expected_root=%llx:track_id=%llx-%u:from_slot=%d:to_slot=%d:expected_instances=",r.pid,static_cast<unsigned long long>(r.root),
             static_cast<unsigned long long>(r.epoch),r.serial,r.from,r.to);
     for(size_t i=0;i<16;++i) fprintf(f,"%s%llx",i?",":"",static_cast<unsigned long long>(r.expected[i]));
@@ -220,6 +244,7 @@ struct Reply {
     const char* disposition=nullptr; const char* error=nullptr; const Rack* after=nullptr; Trace trace;
 };
 static void emit(FILE* f,const iw::Request& r,Action action,const Reply& o) {
+    if(r.modulators) fputs("\"section\":\"Modulators\",",f);
     if(takeRunning) fputs("\"recording\":true,",f);
     fprintf(f,"\"ok\":%s,\"operation\":\"%s\",\"read_only\":%s,\"from_slot\":%d,\"to_slot\":%d,\"submitted\":%s,\"mutation_submitted\":%s,\"effect_verified\":%s,"
               "\"receipt_released\":%s,\"result_unknown\":%s,\"receipt_id\":%llu,\"native_history_owned\":false,\"native_mixconsole_undo_called\":false,",
@@ -249,7 +274,7 @@ static bool gesture(const iw::Request& q,const Rack& rack,int from,int to,Reply&
     if(!o.trace.submitted) return true;
     ++mw::ms.writes;
     const char* why=nullptr;
-    readable=wr::freshProject(q.root,frame().epoch) && mx::handlesRoot==q.root && mx::epoch==q.epoch && stableRack(q.serial,after,why) && after.sameSlots(rack);
+    readable=wr::freshProject(q.root,frame().epoch) && mx::handlesRoot==q.root && mx::epoch==q.epoch && stableRack(q.serial,after,why,q.modulators) && after.sameSlots(rack);
     return true;
 }
 static void forward(FILE* f,const iw::Request& q,Action action,Reply& o,Rack& now) {
@@ -259,7 +284,7 @@ static void forward(FILE* f,const iw::Request& q,Action action,Reply& o,Rack& no
     // Where an occupied target makes room depends on the target slot's kind (15 asks the host and predicts one order). Both orders are
     // what the host does for this one gesture, so the read-back accepts either; the 15 client sends only moves where they are equal.
     Frame plain,anchored;
-    if(!iw::project(now.devices,q.from,q.to,action==Action::Reorder,false,plain) || !iw::project(now.devices,q.from,q.to,action==Action::Reorder,true,anchored))
+    if(!iw::project(now.devices,q.from,q.to,action==Action::Reorder,false,plain,now.width) || !iw::project(now.devices,q.from,q.to,action==Action::Reorder,true,anchored,now.width))
         return refuse("wrong_insert_source_target_occupancy_or_no_empty_slot_for_reorder");
     if(!journal(q,o.id,o.id,"forward_before",&now.devices,&plain,&now.devices,0)) return refuse("insert_move_write_ahead_failed_no_native_call");
     Receipt& r=owned(); r=Receipt{}; r.request=q; r.id=o.id; r.before=now; r.expected=plain; r.last=now.devices; r.unknown=true;
@@ -298,11 +323,11 @@ static void resolve(FILE* f,const iw::Request& q,Action action,Reply& o,Rack& no
     std::vector<p0_insert_move_permutation::Step> steps;
     // RC8: the original and inverse gestures on a full rack each free the
     // source slot. Both placement modes must reconstruct exactly the same order.
-    const bool full=std::find(now.devices.begin(),now.devices.end(),uintptr_t(0))==now.devices.end();
+    const bool full=std::find(now.devices.begin(),now.devices.begin()+now.width,uintptr_t(0))==now.devices.begin()+now.width;
     if(full) {
         Frame plain,anchored;
-        if(!iw::project(now.devices,q.to,q.from,true,false,plain) ||
-           !iw::project(now.devices,q.to,q.from,true,true,anchored) ||
+        if(!iw::project(now.devices,q.to,q.from,true,false,plain,now.width) ||
+           !iw::project(now.devices,q.to,q.from,true,true,anchored,now.width) ||
            plain!=r.before.devices || anchored!=plain) return refuse("full_rack_inverse_not_exact");
         steps.push_back({q.to,q.from});
     } else if(!p0_insert_move_permutation::plan(now.devices,r.before.devices,steps) || steps.empty()) {
@@ -312,7 +337,7 @@ static void resolve(FILE* f,const iw::Request& q,Action action,Reply& o,Rack& no
     static Rack current,after; current=now;
     for(const auto& s:steps) {
         Frame next;
-        if(!iw::project(current.devices,s.from,s.to,full,false,next) || (full && next!=r.before.devices)) {
+        if(!iw::project(current.devices,s.from,s.to,full,false,next,current.width) || (full && next!=r.before.devices)) {
             o.unknown=o.submitted; return refuse("insert_move_compensation_order_changed");
         }
         if(!journal(q,o.id,r.id,"compensate_before",&r.before.devices,&next,&current.devices,o.stepsVerified)) {o.unknown=o.submitted; return refuse("insert_move_compensation_write_ahead_failed");}
@@ -330,13 +355,15 @@ static void resolve(FILE* f,const iw::Request& q,Action action,Reply& o,Rack& no
     o.after=&current; o.ok=o.verified=o.released=true; o.disposition="compensated"; mw::muse(); settle(); emit(f,q,action,o);
 }
 static void inspect(FILE* f,lc::Text text) {
+    const bool mod=select::take(text,"section=Modulators:");
     unsigned pid=0,serial=0; uintptr_t root=0,epoch=0; lc::Text v;
     const auto bad=[&]{mw::mrefuse(f,"invalid_or_stale_scoped_insert_move_request","inspect_mixer_channel_state gives the track_id of each channel");};
     if(!iw::field(text,"expected_pid=",v) || !iw::number(v,pid,10) || !iw::field(text,"expected_root=",v) || !iw::number(v,root,16) || !iw::field(text,"track_id=",v,true)) return bad();
     const auto dash=v.find('-');
     if(dash==v.npos || !iw::number(v.substr(0,dash),epoch,16) || !iw::number(v.substr(dash+1),serial,10)) return bad();
     static Rack rack;
-    if(!open(f,pid,root,epoch,serial,rack)) return;
+    if(!open(f,pid,root,epoch,serial,rack,mod)) return;
+    if (mod) fprintf(f,"\"section\":\"Modulators\",\"slot_count\":%d,",rack.width);
     const bool tables=tablesOk();
     fprintf(f,"\"ok\":true,\"operation\":\"%s\",\"read_only\":true,\"active_root\":\"%llx\",\"track_id\":\"%llx-%u\",\"instances\":",kInspect,static_cast<unsigned long long>(root),static_cast<unsigned long long>(epoch),serial);
     emitFrame(f,&rack.devices); fputs(",\"class_ids\":[",f);
@@ -358,10 +385,12 @@ static void dispatch(FILE* f,const char* op,size_t n) {
     const bool settling=iw::resolution(action),edits=!settling || action==Action::Undo;
     if(edits && !mw::needMixerLevel(f)) return;
     static Rack now;
-    if(!open(f,q.pid,q.root,q.epoch,q.serial,now)) return;
+    if(!open(f,q.pid,q.root,q.epoch,q.serial,now,q.modulators)) return;
+    if (q.modulators && (q.from<0 || q.to<0 || q.from>=now.width || q.to>=now.width))
+        return mw::mrefuse(f,"modulator_slot_beyond_live_slot_count");
     noteTake(q.root);
     static Reply o; o=Reply{};
-    if(settling && (!im::receiptOpen || owned().id!=q.receipt || !iw::sameScope(owned().request,q))) return mw::mrefuse(f,"exact_pending_insert_move_scope_and_receipt_required");
+    if(settling && (!im::receiptOpen || owned().id!=q.receipt || (q.modulators && !owned().before.sameSlots(now)) || !iw::sameScope(owned().request,q))) return mw::mrefuse(f,"exact_pending_insert_move_scope_and_receipt_required");
     if(edits) {
         if((!settling && im::receiptOpen) || !eligible(q.root)) return mw::mrefuse(f,"finish_pending_mixer_edits_before_insert_move");
         if(!tablesOk()) {   // nothing is obtained or built; 15 only refuses this request (p0_insert_move_native.inc:106)

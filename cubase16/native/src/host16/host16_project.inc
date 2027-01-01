@@ -1536,7 +1536,429 @@ namespace harmony { static void handle(FILE*, const char*, bool); }
 namespace lyrics426 { static void handle(FILE*,const char*); }
 namespace ranges420 { static void handle(FILE*,const char*,bool); }
 namespace chain424 { static void handle(FILE*,const char*); }
-static constexpr const char* kWiredOps[] = {"inspect_project_chords","edit_project_chords","edit_midi_lyrics","inspect_arranger_sections","edit_arranger_sections","edit_arranger_chain","inspect_project_prompts", "answer_project_prompt", "open_project", "inspect_project_windows", "inspect_native_project_path", "inspect_project_history_tops",
+namespace strumBindings {
+using Frame=mr::piano::Binding;
+using M=mr::piano::Memory;
+struct Class {
+    const char* name; uintptr_t primary,controller,slot,entry;
+};
+constexpr Class key{".?AVMKeyEditController@Steinberg@@",0x4419b30,0x4419ed0,6,0x23ed2a0};
+constexpr Class midi{".?AVPMidiEditInspectorController@Steinberg@@",0x43b2c50,0x43b2d20,6,0x21945b0};
+constexpr Class strum{".?AVMidiStrumController@Steinberg@@",0x43a69d8,0x43a6aa8,4,0x17c6220};
+constexpr Class level{".?AVFloatDefValue@Binding@Steinberg@@",0x4274c70,0x4274ed8,0,0};
+struct Session{
+    Frame b{};
+    uint64_t epoch=0;
+    uintptr_t root=0,inspector=0,panel=0,start=0,end=0;
+    float a=0,bv=0;
+    uint32_t da=0,db=0;
+    int calls=0;
+};
+static bool role(uintptr_t p, uintptr_t type,const char* name,unsigned adjustment) {
+    M m; const char* why=nullptr;
+    return p && m.object(p) && m.same(p+adjustment,state.base+type) &&
+           rc::rttiIs(state.report.image,state.base+type,name,adjustment,Reader{},&why);
+}
+static bool pair(uintptr_t p, const Class& c) {
+    return role(p,c.primary,c.name,0) && role(p,c.controller,c.name,16);
+}
+static bool matchSlot(uintptr_t v,uintptr_t slot,uintptr_t expected) {
+    M m;
+    return m.same(state.base+v+sizeof(uintptr_t)*slot,state.base+expected) &&
+        rc::imageClass(state.report.image,state.base+expected)==rc::AddressClass::ImageCode;
+}
+static bool current(const Session& s) {
+    if(!freshProject(s.root,s.epoch) || hostCallRefusal())return false;
+    Frame check;
+    return !mr::piano::capture(mr::dir,check) && check.same(s.b) && pair(s.b.unit,key);
+}
+static const char* child(Session& s, uintptr_t p, const Class& type, const char* name,uintptr_t& result) {
+    result=0;
+    if(!current(s) || !pair(p,type) || !matchSlot(type.controller,type.slot,type.entry))return "named_owner_changed";
+    using Get=void*(__fastcall*)(void*,const char*);
+    suspendNativeRegionCache();
+    ++s.calls; wcall();
+    result=reinterpret_cast<uintptr_t>(reinterpret_cast<Get>(state.base+type.entry)(reinterpret_cast<void*>(p+16),name));
+    if(!current(s) || !pair(p,type))return "owner_changed_during_lookup";
+    return nullptr;
+}
+static bool linkedPanel(const M& m,uintptr_t p,const Class& type,uintptr_t& result) {
+    if(p<32 || (p&7) || !m.object(p))return false;
+    uintptr_t vt=0;
+    if(!m.word(p,vt))return false;
+    const auto object=vt==state.base+type.primary ? p :
+                      vt==state.base+type.controller ? p-16 : 0;
+    if(!object || !pair(object,type) || !m.same(p,vt))return false;
+    result=object;
+    return true;
+}
+
+// Insert inside pr::strumBindings. No UI, dispatch, control or history calls.
+struct Args {
+    unsigned pid=0;
+    uintptr_t root=0,part=0;
+    bool write=false,anyEvents=false,setStart=false,setEnd=false;
+    double start=0,end=0;
+    std::vector<uintptr_t> ids;
+};
+struct Selection { uintptr_t part=0; std::vector<uintptr_t> ids;
+    std::vector<std::pair<uintptr_t,std::vector<uintptr_t>>> extra;
+};
+static bool parse(const char* wire,bool write,Args& a) {
+    a=Args{};
+    tr::Run r{};
+    if (!wire || !tr::parseScope(wire,r)) return false;
+    a.pid=r.pid; a.root=r.root; a.write=write;
+    using V=std::string_view;
+    V s(wire),part,events,start,end;
+    auto field=[&](V key,V& v) {
+        if (s.substr(0,key.size())!=key) return false;
+        s.remove_prefix(key.size());
+        v=s.substr(0,s.find(':')); s.remove_prefix(v.size());
+        return !v.empty();
+    };
+    auto id=[](V v,uintptr_t& out) {
+        uint64_t n=0;
+        if (v.empty() || v.front()=='0' || !wc::parseHex64(v.data(),v.size(),n) || !n) return false;
+        out=static_cast<uintptr_t>(n); return true;
+    };
+    auto value=[](V v,bool& set,double& number) {
+        if (v=="keep") return true;
+        set=true;
+        const auto z=std::from_chars(v.data(),v.data()+v.size(),number);
+        return z.ec==std::errc{} && z.ptr==v.data()+v.size() && number>=-100 && number<=100;
+    };
+    if (!field(":part=",part) || !field(":events=",events) || (part!="current" && !id(part,a.part))) return false;
+    if (write && (!field(":start=",start) || !field(":end=",end) ||
+        !value(start,a.setStart,a.start) || !value(end,a.setEnd,a.end) || (!a.setStart && !a.setEnd))) return false;
+    if (!s.empty()) return false;
+    a.anyEvents=events=="current";
+    if (a.anyEvents || events=="none") return true;
+    try {
+        for (;;) {
+            const auto comma=events.find(',');
+            uintptr_t n=0;
+            if (!id(events.substr(0,comma),n)) return false;
+            a.ids.push_back(n);
+            if (comma==V::npos) break;
+            events.remove_prefix(comma+1);
+        }
+        std::sort(a.ids.begin(),a.ids.end());
+        return std::adjacent_find(a.ids.begin(),a.ids.end())==a.ids.end();
+    } catch (...) { return false; }
+}
+static bool match(const Args& a,uintptr_t part,const mr::Rows& rows,unsigned count,Selection& x) {
+    x.part=0; x.ids.clear();
+    if (!part || (a.part && a.part!=part) || count>rows.size()) return false;
+    try {
+        for (unsigned i=0;i<count;++i) {
+            const auto& row=rows[i];
+            if (!row.selected || row.kind!=mr::mt::Note) continue;
+            if (!row.id) return false;
+            x.ids.push_back(row.id);
+        }
+        std::sort(x.ids.begin(),x.ids.end());
+        if (std::adjacent_find(x.ids.begin(),x.ids.end())!=x.ids.end() || (!a.anyEvents && a.ids!=x.ids)) return false;
+        x.part=part; return true;
+    } catch (...) { return false; }
+}
+static bool sameSelection(const Selection& x,const Selection& y) {
+    return x.part && x.part==y.part && x.ids==y.ids && x.extra==y.extra;
+}
+static void emitFailure(FILE* f,const char* why,bool submitted=false) {
+    fprintf(f,"\"ok\":false,\"submitted\":%s,\"result_unknown\":%s,\"outcome\":\"%s\",\"error\":",
+        jb(submitted),jb(submitted),submitted?"unknown":"not_submitted");
+    js(f,why?why:"strum_unavailable"); fputc('}',f);
+}
+// Only pass sensed strengths from the native model on the same bound editor and selection.
+static void emitSettings(FILE* f,const Args& a,const Selection& x,double bs,double be,double as,double ae,
+                         bool submitted,bool targetVerified=false) {
+    const bool changed=bs!=as || be!=ae;
+    if (!x.part || !a.root || (a.part && a.part!=x.part) || (!a.anyEvents && a.ids!=x.ids) ||
+        (!a.write && submitted) || (changed && !submitted))
+        return emitFailure(f,"strum_receipt_conflict",submitted || changed);
+    char nums[4][48]={};
+    const double vals[]={bs,be,as,ae};
+    for (int i=0;i<4;++i) {
+        if (!(vals[i]>=-100 && vals[i]<=100)) return emitFailure(f,"strum_value_unavailable",submitted);
+        auto n=std::to_chars(nums[i],nums[i]+47,vals[i]);
+        if (n.ec!=std::errc{}) return emitFailure(f,"strum_value_unavailable",submitted);
+        *n.ptr=0;
+    }
+    const bool hit=(a.setStart || bs==as) && (a.setEnd || be==ae) &&
+        (targetVerified || ((!a.setStart || a.start==as) && (!a.setEnd || a.end==ae)));
+    fprintf(f,"\"ok\":%s,\"operation\":\"%s\",\"project_root\":\"%llx\",\"part_id\":\"%llx\","
+        "\"selected_count\":%zu,\"selected_note_ids\":[",jb(hit),a.write?"edit_strum_strength":"inspect_strum_strength",
+        static_cast<unsigned long long>(a.root),static_cast<unsigned long long>(x.part),x.ids.size());
+    bool comma=false;
+    for (auto v:x.ids) { fprintf(f,"%s\"%llx\"",comma?",":"",static_cast<unsigned long long>(v)); comma=true; }
+    if(!x.extra.empty()){
+        fputs("],\"other_selected_parts\":[",f);
+        bool sep=false;
+        for(const auto& p:x.extra){
+            fprintf(f,"%s{\"part_id\":\"%llx\",\"selected_note_ids\":[",sep?",":"",static_cast<unsigned long long>(p.first));
+            sep=true;
+            bool next=false;
+            for(const auto id:p.second){
+                fprintf(f,"%s\"%llx\"",next?",":"",static_cast<unsigned long long>(id));next=true;
+            }
+            fputs("]}",f);
+        }
+    }
+    fprintf(f,"],\"selection_verified\":true,\"settings_source\":\"native_strum_model\",\"submitted\":%s,"
+        "\"changed\":%s,\"before\":{\"start_strength_pct\":%s,\"end_strength_pct\":%s},"
+        "\"after\":{\"start_strength_pct\":%s,\"end_strength_pct\":%s}",jb(submitted),jb(changed),nums[0],nums[1],nums[2],nums[3]);
+    if (a.write) fprintf(f,",\"target_verified\":%s",jb(hit));
+    if (!hit) fputs(",\"result_unknown\":true,\"error\":\"strum_target_unconfirmed\"",f);
+    fputc('}',f);
+}
+// Parameter interface for the two witnessed FloatDefValue members of MidiStrumController.
+// Same generic notification methods as the .174 binding family. Always match their own RTTI.
+constexpr calls::CallTarget valueEntry(unsigned slot, const char* name) {
+    for(auto row:host16::mixer_write_profile::kTargets) {
+        if(row.thisOffset==16 && row.vtableRva==0x4550710 && row.slot==slot) {
+            row.id=name;row.rttiClass=level.name;row.vtableRva=level.controller;
+            row.body15Rva=0;row.match15="native_174_strum";
+            return row;
+        }
+    }
+    return {};
+}
+constexpr calls::CallTarget targets[]={
+    valueEntry(15,"strum.strength.edit"),valueEntry(29,"strum.strength.set")
+};
+static_assert(targets[0].targetRva==0x3a91f80 && targets[1].targetRva==0x3a92100 &&
+              targets[0].callable && targets[1].callable,"check shared setter");
+constexpr GateTable family{targets,2,nullptr,0};
+static bool validValue(uintptr_t owner,uintptr_t ptr,uint32_t tag,float& plain,uint32_t& depth) {
+    M m;
+    uint32_t actual=0;
+    float low=0,high=0;
+    return ptr && pair(ptr,level) && pair(owner,strum) &&
+        rdv(ptr+0x24,actual) && actual==tag && m.same(ptr+0x28,owner) && rdv(ptr+0x38,depth) &&
+        rdv(ptr+0x54,low) && low==-100.0f && rdv(ptr+0x58,high) && high==100.0f &&
+        rdv(ptr+0x50,plain) && plain>=low && plain<=high && m.same(ptr+0x28,owner) &&
+        matchSlot(level.controller,28,0x3aac590);
+}
+static bool gestureProtocol() {
+    return matchSlot(level.primary,34,0x1660830) && matchSlot(level.primary,44,0x29f4480) &&
+           matchSlot(level.primary,45,0x3a90ca0) && matchSlot(level.primary,46,0x3a91180) &&
+           matchSlot(level.primary,71,0x3aacdc0) && matchSlot(level.primary,72,0x3aac160);
+}
+static bool sameOwner(const Session& s) {
+    M m;
+    return current(s) && role(s.b.unit,0x4419ff8,key.name,392) &&
+           m.same(s.b.unit+mr::piano::unitOwner,s.b.controller) &&
+           m.same(s.b.controller+host16_lifecycle::currentAt,s.b.unit);
+}
+static bool attached(const Session& s) {
+    uintptr_t inspector=0;M m;
+    return sameOwner(s) && m.same(s.b.unit+632,s.inspector) && linkedPanel(m,s.inspector,midi,inspector) &&
+        pair(s.panel,strum);
+}
+static const char* resolve(Session& s) {
+    M m;
+    uintptr_t ref=0,ins=0,panel=0;
+    if(!sameOwner(s) || !m.word(s.b.unit+632,ref) || !linkedPanel(m,ref,midi,ins))
+        return "open_the_key_editor_inspector_for_this_part";
+    if(auto why=child(s,ins,midi,"strumController",panel))return why;
+    if(!m.same(s.b.unit+632,ref) || panel<=16 || !pair(panel-16,strum))return "native_strum_panel_unavailable";
+    s.inspector=ref;
+    s.panel=panel-16;
+    if(auto why=child(s,s.panel,strum,"startStrength",s.start))return why;
+    if(auto why=child(s,s.panel,strum,"endStrength",s.end))return why;
+    if(!m.same(s.b.unit+632,ref) || s.start==s.end ||
+       !validValue(s.panel,s.start,1,s.a,s.da) || !validValue(s.panel,s.end,5,s.bv,s.db))
+        return "strum_strength_binding_changed";
+    return nullptr;
+}
+struct NativeState {
+    Session editor;
+    Selection selected;
+};
+// The public "current" target follows the actual editor. The bound Part is
+// the primary reference, but other loaded contexts can also contain selected
+// notes. Do not reject the mere presence of unrelated, unselected Parts.
+static const char* additionalSelection(const Args& a,const Session& s,uintptr_t primaryData,Selection& x){
+    x.extra.clear();
+    if(s.b.contexts==1)return nullptr;
+    using namespace mr;
+    static piano::Owned contexts;
+    piano::Memory mem;
+    if(s.b.contexts<1 || !contexts.read(mem,s.b.unit+piano::unitContexts) || contexts.count!=s.b.contexts ||
+       s.b.index<0 || s.b.index>=contexts.count || contexts.items[s.b.index].object!=s.b.ctx)
+        return "strum_editor_context_changed";
+    try {
+        std::vector<uintptr_t> parts;
+        for(int i=0;i<contexts.count;++i){
+            const auto c=contexts.items[i].object;
+            uintptr_t pe=0;
+            if(!mem.is(c,piano::context) || !mem.word(c+piano::held,pe) || !pe || pe>UINTPTR_MAX-32)
+                return "strum_editor_context_unavailable";
+            if(pe!=s.b.primary)parts.push_back(pe);
+        }
+        std::sort(parts.begin(),parts.end());
+        parts.erase(std::unique(parts.begin(),parts.end()),parts.end());
+        unsigned seen=0;
+        std::vector<unsigned> sources;
+        for(unsigned k=0;k<dir.partCount;++k){
+            const auto& dp=dir.parts[k];
+            if(!std::binary_search(parts.begin(),parts.end(),dp.pe))continue;
+            ++seen;
+            if(!dp.data)return "strum_other_part_unavailable";
+            if(dp.data!=primaryData)sources.push_back(k);
+        }
+        if(seen!=parts.size())return "strum_editor_part_list_changed";
+        std::sort(sources.begin(),sources.end(),[](unsigned i,unsigned j) {
+            const auto& u=dir.parts[i]; const auto& v=dir.parts[j];
+            return u.data==v.data ? u.pe<v.pe : u.data<v.data;
+        });
+        uintptr_t lastData=0;
+        for(auto k:sources){
+            const auto& dp=dir.parts[k];
+            if(dp.data==lastData)continue;
+            lastData=dp.data; // shared aliases represent one note set, use its lowest Part ID
+            static PartRead r;
+            rc::resetInPlace(r);r.id=dp.pe+32;
+            const auto savedRows=rowCount;
+            ReadScope scope{};scope.editor=true;
+            readEvents(r,dp,k,scope);
+            rowCount=savedRows;
+            if(r.error || identityMismatch || r.firstRow!=savedRows ||
+                r.firstRow>midiRows().size() || r.count>midiRows().size()-r.firstRow)
+                return "strum_other_part_selection_unavailable";
+            std::vector<uintptr_t> ids;
+            for(unsigned i=0;i<r.count;++i){
+                const auto& row=midiRows()[r.firstRow+i];
+                if(row.kind==mt::Note && row.selected)ids.push_back(row.id);
+            }
+            if(ids.empty())continue;
+            if(a.write && (a.part || !a.anyEvents))return "also_selected_in_another_part";
+            std::sort(ids.begin(),ids.end());
+            x.extra.emplace_back(dp.pe+32,std::move(ids));
+        }
+        std::sort(x.extra.begin(),x.extra.end());
+    }catch(...){return "strum_selection_unavailable";}
+    return attached(s)?nullptr:"strum_editor_changed";
+}
+static const char* observe(const Args& a,NativeState& st) {
+    static Registry reg;
+    static PartFrame frame;
+    static mr::Rows rows;
+    auto& s=st.editor;
+    s=Session{};
+    s.epoch=ws.scopeEpoch;s.root=a.root;
+    if(!guardedRegistry(reg) || reg.activeRoot!=s.root)return "active_project_changed";
+
+    uintptr_t part=a.part;
+    {
+        mr::readDirectory(mr::dir,reg);
+        if(!mr::dir.ok)return "no_current_part_directory";
+        if(auto why=mr::piano::capture(mr::dir,s.b))return why;
+        if(!s.b.primary || s.b.primary>UINTPTR_MAX-32)return "current_part_unavailable";
+        if(!part)part=s.b.primary+32;
+    }
+    if(!s.b.primary || s.b.primary+32!=part || !sameOwner(s))return "strum_target_is_not_current_editor_part";
+    if(auto why=resolve(s))return why;
+    // Named access can pump. Sample the actual note selection only after the last lookup.
+    if(!guardedRegistry(reg) || reg.activeRoot!=s.root || !guardedPart(frame,rows,part,reg,false,false) ||
+       frame.partId!=part || frame.partEvent!=s.b.primary || !attached(s))
+        return "strum_part_unavailable";
+    if(!match(a,part,rows,frame.count,st.selected))return "strum_note_selection_changed";
+    return additionalSelection(a,s,frame.data,st.selected);
+}
+static bool same(const NativeState& x,const NativeState& y) {
+    const auto& a=x.editor;const auto& b=y.editor;
+    return a.b.same(b.b) && a.epoch==b.epoch && a.root==b.root && a.inspector==b.inspector &&
+           a.panel==b.panel && a.start==b.start && a.end==b.end && sameSelection(x.selected,y.selected);
+}
+static float normalized(double pct){return static_cast<float>((pct+100.0)/200.0);}
+static bool atTarget(double pct,float actual) {
+    const auto n=normalized(pct);
+    const float plain=n*200.0f-100.0f;
+    return actual==plain || actual==static_cast<float>(pct) ||
+        actual==static_cast<float>(static_cast<double>(n)*200.0-100.0);
+}
+static const char* update(const Args& a,const NativeState& prev,NativeState& result,
+                          bool first,double wanted,bool& submitted) {
+    const auto& s=prev.editor;
+    const uintptr_t v=first?s.start:s.end;
+    const auto before=first?s.a:s.bv;
+    if(s.da || s.db)return "the_strum_control_is_being_edited";
+    if(!gestureProtocol())return "native_strength_gesture_unavailable";
+    const auto iface=v+16;
+    const auto edit=ftarget(family,iface,targets[0].id);
+    const auto set=ftarget(family,iface,targets[1].id);
+    if(!edit || !set)return "strum_strength_protocol_changed";
+    using Edit=void(*)(void*,bool);
+    using Set=void(*)(void*,float,bool);
+    auto gesture=[&](bool down){
+        suspendNativeRegionCache();wcall();
+        reinterpret_cast<Edit>(callAddress(edit))(reinterpret_cast<void*>(iface),down);
+    };
+    auto held=[&](){
+        float value=0;uint32_t depth=0;
+        return attached(s) && validValue(s.panel,v,first?1:5,value,depth) && depth==1 && ftarget(family,iface,targets[0].id)==edit;
+    };
+    auto exact=[&](bool active) {
+        float va=0,vb=0;uint32_t da=0,db=0;
+        return attached(s) && validValue(s.panel,s.start,1,va,da) && validValue(s.panel,s.end,5,vb,db) &&
+            va==s.a && vb==s.bv && da==unsigned(active&&first) && db==unsigned(active&&!first);
+    };
+    if(!exact(false))return "strum_editor_changed_before_edit";
+    submitted=true;
+    gesture(true);
+    if(!held())return "strum_begin_unconfirmed";
+    const auto why=observe(a,result);
+    if(why || !same(prev,result) || (first?result.editor.a:result.editor.bv)!=before ||
+        result.editor.a!=s.a || result.editor.bv!=s.bv ||
+        ftarget(family,iface,targets[1].id)!=set || !exact(true) || !held()){
+        if(held())gesture(false);
+        return why?why:"strum_target_changed_during_begin";
+    }
+    suspendNativeRegionCache();wcall();
+    reinterpret_cast<Set>(callAddress(set))(reinterpret_cast<void*>(iface),normalized(wanted),true);
+    if(!held())return "strum_could_not_confirm_original_control";
+    gesture(false);
+    if(auto err=observe(a,result))return err;
+    if(!same(prev,result) || result.editor.da || result.editor.db)return "strum_edit_context_changed";
+    return nullptr;
+}
+static void handle(FILE* f,const char* wire,bool write) {
+    Args a;
+    if(!parse(wire,write,a))return emitFailure(f,"invalid_strum_request");
+    if(!needLevel(f,pc::kTransportRung))return;
+    if(auto why=hostCallRefusal())return emitFailure(f,why);
+    const char* error=nullptr;
+    bool submitted=false;
+    NativeState states[3];
+    auto& orig=states[0];
+    unsigned last=0;
+    auto body=[&] {
+        if((error=observe(a,orig)))return;
+        if(!a.write)return;
+        for(unsigned i=0;i<2;++i){
+            if(!(i==0?a.setStart:a.setEnd))continue;
+            const auto wanted=i==0?a.start:a.end;
+            const auto& p=states[last].editor;
+            if(atTarget(wanted,i==0?p.a:p.bv))continue;
+            error=update(a,states[last],states[last+1],i==0,wanted,submitted);
+            if(error)return;
+            ++last;
+            const auto& b=states[last].editor;
+            if(!atTarget(wanted,i==0?b.a:b.bv) || (i==0?p.bv!=b.bv:p.a!=b.a))break;
+        }
+    };
+    if(!H16_GUARD(body,"strum_percentages"))error="strum_access_fault";
+    if(error)return emitFailure(f,error,submitted);
+    const auto& after=states[last].editor;
+    const bool confirmed=(!a.setStart || atTarget(a.start,after.a)) && (!a.setEnd || atTarget(a.end,after.bv));
+    emitSettings(f,a,orig.selected,orig.editor.a,orig.editor.bv,after.a,after.bv,submitted,confirmed);
+}
+
+}
+
+static constexpr const char* kWiredOps[] = {"inspect_strum_strength", "edit_strum_strength", "inspect_project_chords","edit_project_chords","edit_midi_lyrics","inspect_arranger_sections","edit_arranger_sections","edit_arranger_chain","inspect_project_prompts", "answer_project_prompt", "open_project", "inspect_project_windows", "inspect_native_project_path", "inspect_project_history_tops",
     "set_transport_position", "transport_stop", "transport_return_to_zero", "save_project_copy",
                                             "transport_play", "set_transport_playback", "inspect_transport_playback", "transport_phrase_begin",   // R18-F: + 4
                                             "save_native_project"};   // R18-F: W16 (set_transport_locators: NOT owned here, R18-B tracks lane)
@@ -1558,6 +1980,8 @@ static void dispatch(FILE* f, const char* op, size_t n) {
     if (is("inspect_arranger_sections")) return ranges420::handle(f,wire,false);
     if (is("edit_arranger_sections")) return ranges420::handle(f,wire,true);
     if (is("edit_arranger_chain")) return chain424::handle(f,wire);
+    if (is("inspect_strum_strength")) return strumBindings::handle(f,wire,false);
+    if (is("edit_strum_strength")) return strumBindings::handle(f,wire,true);
     if (is("open_project")) return opn::open(f, op);
     if (is("inspect_native_project_path") || is("inspect_project_history_tops")) return doc16::read(f,wire,is("inspect_native_project_path"));
     if (is("set_transport_position")) return opTransportWrite(f, wire);

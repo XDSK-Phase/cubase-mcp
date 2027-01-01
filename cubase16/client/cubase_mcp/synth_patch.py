@@ -1871,7 +1871,14 @@ def run(studio, jobs, checkpoint=None):
     results = []
     from .facade import BridgeError, ModalDialogUp
 
+    readback_stop = None
     for i, j in enumerate(jobs):
+        if readback_stop is not None:
+            # No reordering. The first host, editor or file-changing job
+            # retains the original stop. No selection is resolved for it.
+            from .core.cooperation import _offline_query458
+            if not isinstance(j, dict) or "editor_take" in j or not _offline_query458("synth_patch", {"jobs": j}):
+                return readback_stop
         if checkpoint:
             checkpoint()
         try:
@@ -1977,7 +1984,19 @@ def run(studio, jobs, checkpoint=None):
                 return _halt([*results, r], r, "dialog_during_batch", r)
             except BridgeError as exc:
                 if r.get("native") and not _unsettled(r["native"]):
-                    return _halt_readback(results, r, exc)
+                    stopped = _halt_readback(results, r, exc)
+                    # The write and the captured state are recorded. Only an
+                    # optional SDK read was refused locally before dispatch.
+                    # Preserve that failure and its write IDs at both levels.
+                    if (stopped.get("readback_issue") != "sdk_read_not_dispatched_after_confirmed_write"
+                            or index + 1 < len(ts) or not isinstance(jobs, list) or i + 1 == len(jobs)):
+                        return stopped
+                    from .core.aci_errors import receipt
+                    if receipt(r["native"]).hold or receipt(stopped).hold:
+                        return stopped
+                    readback_stop = stopped
+                    results = stopped["results"]
+                    continue
                 r.update(
                     status="incomplete",
                     error=str(exc),
@@ -2024,6 +2043,8 @@ def run(studio, jobs, checkpoint=None):
             row["host_write_attempted"] = row["attempted"]
             if row.get("output") and row.get("status") == "saved":
                 row["file_saved"] = True
+    if readback_stop is not None:
+        return dict(readback_stop, stopped=False)
     all_ok = all(r["status"] in ("ok", "saved", "applied", "no_change") for r in results)
     reply = dict(status="ok" if all_ok else "incomplete", results=results)
     if not all_ok and any(r.get("attempted") or r.get("status") == "saved" for r in results):

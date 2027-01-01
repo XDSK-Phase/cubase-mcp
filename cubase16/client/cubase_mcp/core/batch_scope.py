@@ -31,7 +31,7 @@ _STRUCTURE = ("track", "insert_plugin", "load_instrument", "remove_plugin", "reo
 _PLUGIN_BINDINGS = _STRUCTURE + ("plugin", "instrument", "preset", "drop_file")
 _AUTOMATION = ("automation", "plugin", "instrument", "insert", "parameter", "strip", "channel", "track", "mixer",
                "volume", "pan", "load", "clear_") + _TEMPO
-_AUDIO_GEOM_MUTATORS = ("audio_event_geometry", "audio_event_properties", "duplicate_audio_event", "split_audio_event",
+_AUDIO_GEOM_MUTATORS = ("replace_audio_clip", "audio_event_geometry", "audio_event_properties", "duplicate_audio_event", "split_audio_event",
                         "delete_audio_events", "crossfade", "import", "render_in_place", "track",
                         "tempo", "time_signature", "project", "undo_", "redo_", "history") + _ANY
 CACHEABLE: dict[str, tuple[str, ...] | None] = {

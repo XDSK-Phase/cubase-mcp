@@ -59,9 +59,12 @@ def _original365(cap,directory,receipt):
     return frame
 
 
-def prepare_routes(cap, directory, receipt, specs):
+def prepare_routes(cap, directory, receipt, specs, *, _live460=None):
     frame=_original365(cap,directory,receipt)
-    updated, changes = route_programs(frame.component, specs)
+    if _live460 is None:
+        updated, changes = route_programs(frame.component, specs)
+    else:
+        updated, changes = route_programs(frame.component, specs, _live460=_live460)
     if updated == frame.component:
         return None, changes
     return build_vstpreset(frame.processor_fuid, updated, frame.controller), changes
@@ -80,7 +83,31 @@ def _owned_component(directory, receipt, digest):
             return
 
 
-def observe(changes, component):
+def _side_routes460(before, rows, changes):
+    """Only compare named, observable settings of the current rack, by physical slot."""
+    requested = {(x["slot"],k) for x in changes for k in x["requested"]}
+    old = {x.slot_index+1:x for x in before}
+    changed, lost = [], []
+    for slot in sorted(old.keys() | rows.keys()):
+        a,b = old.get(slot),rows.get(slot)
+        if not a or not b or a.instrument_name != b.instrument_name:
+            changed.append(dict(slot=slot,field="instrument_name",
+                                before=a.instrument_name if a else None,actual=b.instrument_name if b else None))
+            continue
+        for field in ("midi_channel","output","low_key","high_key"):
+            if (slot,field) in requested:
+                continue
+            x,y = getattr(a,field,None),getattr(b,field,None)
+            if x is None or x == y:
+                continue
+            if y is None:
+                lost.append(dict(slot=slot,field=field))
+            else:
+                changed.append(dict(slot=slot,field=field,before=x,actual=y))
+    return changed,lost
+
+
+def observe(changes, component, *, _live460=None):
     info = inspect_kontakt_bytes(component, ext="", decompress_payload=True)
     if not info.slot_list_complete or info.encrypted is not False:
         raise ValueError("The current routing table is not readable.")
@@ -92,6 +119,8 @@ def observe(changes, component):
         item.update(actual=actual, confirmed=actual == item["requested"])
         if not match:
             item["observed_title"] = target.instrument_name if target else None
+    if _live460 is not None and "rows" in _live460:
+        _live460["changed"],_live460["lost"] = _side_routes460(_live460["rows"], rows, changes)
     return all(item["confirmed"] for item in changes)
 def require_instance(session, project, plugin_id):
     """One targeted, current identity page. Never retarget by class or name."""
@@ -121,10 +150,14 @@ def apply_routes(studio, project_id, tinfo, specs, checkpoint=None, *, saved=Non
         return dict(base, status="incomplete", outcome="not_submitted",
                     error="Current Kontakt instance unavailable. No routing submitted.")
     context = {}
+    live460 = {} if rack16 and saved is None else None
 
     def transform(cap, directory, receipt):
         if saved is None:
-            data, changes = prepare_routes(cap, directory, receipt, specs)
+            if live460 is None:
+                data, changes = prepare_routes(cap, directory, receipt, specs)
+            else:
+                data, changes = prepare_routes(cap, directory, receipt, specs, _live460=live460)
         else:
             original=_original365(cap,directory,receipt)
             if saved["only_empty"]:
@@ -159,7 +192,7 @@ def apply_routes(studio, project_id, tinfo, specs, checkpoint=None, *, saved=Non
             raw = studio._on_session(lambda s: state.load(
                 s, tinfo["track_id"], Path(tmp)/"rack.vstpreset", checkpoint, expected_instance=plugin_id,
                 expected_state=dict(class_id=KONTAKT_CLASS_ID,kontakt_plugin_id=plugin_id),
-                from_capture=transform))
+                from_capture=transform, _rack_studio=studio._studio))
         if "occupied_slots" in context:
             if raw.get("receipt_pending") is False and raw.get("outcome")=="not_submitted" and not raw.get("result_unknown"):
                 return dict(raw,status="mode_required",mode=None,occupied_slots=context["occupied_slots"])
@@ -180,6 +213,12 @@ def apply_routes(studio, project_id, tinfo, specs, checkpoint=None, *, saved=Non
     changes = context.get("changes", [])
     out = dict(base, routes=changes)
     out.update(raw)
+    if live460 and "conflict" in live460:
+        out["route_conflict"] = live460["conflict"]
+        if (raw["status"] == "unavailable" and raw.get("outcome") == "not_submitted"
+                and raw.get("receipt_pending") is False and not raw.get("result_unknown")):
+            return dict(out,status="incomplete",reason="conflicting_slot_routes",
+                        route_write_submitted=False,written=False)
     if raw["status"] == "unavailable":
         out.update(status="ui_required", ui_continuation={
             "action":"set_slot_routing", "track":base["track"], "routes":specs, "why_ui_only":raw["error"]})
@@ -226,7 +265,15 @@ def apply_routes(studio, project_id, tinfo, specs, checkpoint=None, *, saved=Non
             out["readback"] = "fresh_slot_table"
         else:
             out["readback"] = "native_inspect_matching_frame"
-        out["slot_routing_applied"] = observe(changes, component)
+        if live460 is None:
+            out["slot_routing_applied"] = observe(changes, component)
+        else:
+            out["slot_routing_applied"] = observe(changes, component, _live460=live460)
+        if live460 and live460.get("lost"):
+            out["unobserved_route_fields"] = live460["lost"]
+        if live460 and live460.get("changed"):
+            out.update(status="incomplete", automatic_retry_allowed=False, unexpected_routes=live460["changed"],
+                       error="Additional Kontakt slot settings differ from the captured rack. See unexpected_routes. Do not replay.")
         if not out["slot_routing_applied"]:
             out.update(status="incomplete", automatic_retry_allowed=False,
                        error="At least one Kontakt route differs from the request. See routes[].actual. Do not replay.")

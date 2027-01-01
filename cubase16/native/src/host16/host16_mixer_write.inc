@@ -27,6 +27,7 @@
 //   * Yield: host busy, mouse button down, caret, transport recording, history busy, and a user gesture on THIS control
 //     (edit depth > 0) -> host_busy, no call. Stale CAS (raw differs from expected_raw) -> refused, current raw reported.
 namespace md {
+static void modulatorLabel482(uintptr_t node, std::string& out);
 // frame_raw is an observation, never a caller-supplied precondition. Only the
 // channel dB command can carry it. Resolve a route lazily on actual movement.
 struct FaderMotion279 {
@@ -163,6 +164,13 @@ static void num(FILE* f, float v) { if (std::isfinite(v)) fprintf(f, "%.9g", sta
 // Insert rows (not 15 mixer fields; the 15 insert ops address them by slot):
 static constexpr mp::Field kInsertOnField = {"insert_power", "inserts:slot%d:on", mp::Owner::Channel, 0x348, mp::kClassValue, 0, 0u, 0, mp::Kind::Switch,
                                              mp::Path::Proxy, 0, 0, mp::kClassProxy, 0x1002, false};
+// Dedicated descriptor and section. Use the same checked On proxy, never a bypass value.
+static constexpr mp::Field kModulatorOnField=[] {
+    auto v=kInsertOnField;
+    v.name="modulator_power";
+    v.key="modulators:slot%d:on";
+    return v;
+}();
 static constexpr mp::Field kInsertBypassField = {"insert_bypass", "inserts:slot%d:bypass", mp::Owner::Channel, 0x398, mp::kClassValue, 0, 0u, 0, mp::Kind::Switch,
                                                  mp::Path::Proxy, 0, 0, mp::kClassProxy, 0x1006, false};
 static_assert(kInsertOnField.offset == mf::kSlotOn && kInsertOnField.memberTag == mf::kSlotOnTag && kInsertBypassField.offset == mf::kSlotBypass &&
@@ -183,7 +191,7 @@ static bool stripPresetOpen() {
     return host16::strip::kPresetObserved;
 #endif
 }
-static bool isInsert(const mp::Field* d) { return d == &kInsertOnField || d == &kInsertBypassField || d == &kInstrumentOnField; }
+static bool isInsert(const mp::Field* d) { return d == &kModulatorOnField || d == &kInsertOnField || d == &kInsertBypassField || d == &kInstrumentOnField; }
 
 struct Target {
     uintptr_t channel = 0, send = 0, holder = 0, member = 0, value = 0, slotNode = 0, effect = 0;
@@ -194,6 +202,7 @@ struct Target {
     const mp::ValueClass* mc = nullptr;   // the member's class (the calls)
     const mp::ValueClass* vc = nullptr;   // the final value's class (the readback)
     const char* why = nullptr; const char* resolver = nullptr; bool mismatch = false, unavailable = false;
+    bool modulator = false;
     bool strip = false;   // found in the folder "Strips"
     bool boundByTarget = false;   // a slot switch whose owner or tag is not the expected one: only its target proves it
     uintptr_t memberOwner = 0;
@@ -346,6 +355,10 @@ static uintptr_t insertSlotOf(Target& t, int index) {
     return slot;
 }
 static bool resolveInsert(const mp::Field* def, int index, Target& t) {
+    t.modulator=def==&kModulatorOnField;
+    if (t.modulator!=::host16_slot_kind::isModulator(index)) {
+        t.why="modulator_slot_descriptor_mismatch"; t.unavailable=true; return false;
+    }
     uintptr_t slot=0;
     if (def==&kInstrumentOnField) {
         if (index!=0 || (t.why=getInstrumentSlot(t.channel,slot))!=nullptr) {t.unavailable=true;return false;}
@@ -370,8 +383,16 @@ static bool resolveInsert(const mp::Field* def, int index, Target& t) {
     if ((!external && !internal) || (!eq && mx::classOf(effect) < 0)) { t.why = "insert_effect_class_not_profiled_for_writes"; t.unavailable = true; return false; }
     t.effect = effect;
     const unsigned valueOnly = 1u << mp::kClassValue, valueOrParam = valueOnly | (1u << mp::kClassParam);
-    if (def == &kInsertOnField || def == &kInstrumentOnField) {
+    if (def == &kModulatorOnField || def == &kInsertOnField || def == &kInstrumentOnField) {
         if (!bindMember(t, slot, def, valueOnly)) return false;
+        if (t.modulator) {
+            uint32_t tag461=0;
+            if (!internal || external || t.proxyCount || t.value!=effect+mf::kEffectOnValue ||
+                t.valueOwner!=effect || t.valueOwnerClass<0 || !rdv(t.value+mf::kTag,tag461) ||
+                tag461!=mf::kSlotOnTag) {
+                t.why="modulator_on_value_binding_unverified"; t.unavailable=true; return false;
+            }
+        }
         // the host binds +0x348 to effect@0[59](0x1002) = VstCtrlEffect +0x2e0 (descriptor 0x5516420[0]): pointer equality
         if (t.proxyCount || t.value != effect + mf::kEffectOnValue) { t.why = "insert_power_target_is_not_the_effect_on_value"; t.unavailable = true; return false; }
         t.why = t.resolver = nullptr; return true;
@@ -678,6 +699,7 @@ static bool performWrite(FILE* f, Spec& sp, unsigned long long requestId) {
     // set_channel_parameter there, which does not ask.
     if (r.definition == &kInsertBypassField) sp.pendingWhy = "finish_pending_edits_before_insert_bypass";
     else if (r.definition == &kInsertOnField) sp.pendingWhy = "finish_pending_edits_before_Insert_power";
+    else if (r.definition==&kModulatorOnField) sp.pendingWhy="finish_pending_edits_before_modulator_power";
     if (isInsert(r.definition) && sp.pendingWhy && wr::moves11::peerPending()) { mrefuse(f, sp.pendingWhy, nullptr, ",\"why\":\"finish_pending_receipts_first\""); return false; }
     auto refuse = [&](FILE* to, const char* why, const char* resolver = nullptr, const char* extra = nullptr) {
         const char* name = sp.soloFrame ? soloRefusal(why) : why;
@@ -731,6 +753,7 @@ static bool performWrite(FILE* f, Spec& sp, unsigned long long requestId) {
         if (t.mismatch) { latch("mixer_write", t.why); mdrop("mixer_identity_mismatch"); }
         char extra[96] = {};
         if (t.liveSends) snprintf(extra, sizeof(extra), ",\"live_send_slot_count\":%u", t.liveSends);
+        else if (t.modulator && t.liveSlots) snprintf(extra,sizeof(extra),",\"live_modulator_slot_count\":%u",t.liveSlots);
         else if (t.liveSlots) snprintf(extra, sizeof(extra), ",\"live_insert_slot_count\":%u", t.liveSlots);
         refuse(f, t.why ? t.why : "mixer_field_project_or_channel_unavailable", t.resolver, extra[0] ? extra : nullptr); return false;
     }
@@ -739,6 +762,11 @@ static bool performWrite(FILE* f, Spec& sp, unsigned long long requestId) {
     if (!observed) { refuse(f, "fresh_scoped_mixer_field_observation_unavailable"); return false; }
     const bool insert = isInsert(r.definition);
     if (before.depth != 0) { mbusy(f, "user_editing_this_control(edit_depth_above_0)"); return false; }
+    if (r.definition==&kModulatorOnField && (!t.modulator || !sp.cas || !sp.expectedInstance ||
+        !sp.checkController || !sp.expectedController || !sp.expectedSlotToken || !sp.expectedCid ||
+        before.owner!=t.effect || before.tag!=mf::kSlotOnTag)) {
+        refuse(f,"modulator_power_identity_unverified_no_setter"); return false;
+    }
     if (sp.expectedInstance && sp.expectedInstance != t.effect) { refuse(f, "insert_slot_instance_changed_no_setter"); return false; }
     // Keep slot identity in the durable scope. Controller addresses are
     // independently checked; identical FUIDs do not establish instance equality.
@@ -765,7 +793,7 @@ static bool performWrite(FILE* f, Spec& sp, unsigned long long requestId) {
                 "\"effect_verified\":true,\"same_instance_verified\":true,\"after\":%s,\"plugin_instance\":\"%llx\","
                 "\"class_id_compared\":%s,\"expected_controller_compared\":%s,\"slot\":%d,\"host_calls_this_request\":0",
                 r.definition==&kInsertBypassField?"set_insert_slot_bypass":"set_insert_slot_power",
-                jb(before.raw==1.0f),sp.expectedInstance,jb(!out.identity.hardware),jb(sp.checkController),r.slot);
+                jb(before.raw==1.0f),sp.expectedInstance,jb(!out.identity.hardware),jb(sp.checkController),t.modulator?::host16_slot_kind::shown(r.slot):r.slot);
         emitSwitchIdentity(f,out.identity);
         fprintf(f,",\"active_root\":\"%llx\",\"track_id\":\"%llx-%u\",\"expected_slot_compared\":%s",
                 r.root,r.epoch,r.serial,jb(sp.expectedSlotToken!=0));
@@ -807,13 +835,15 @@ static bool performWrite(FILE* f, Spec& sp, unsigned long long requestId) {
         fputs(",\"executed\":false,\"host_calls_this_request\":0,", f); emitLevel(f); fputs(",\"latched\":false,\"project_touched\":false}", f); return false;
     }
     if (r.definition==&kInstrumentOnField) snprintf(out.key,sizeof(out.key),"%s",kInstrumentOnField.key);
+    else if (t.modulator) snprintf(out.key,sizeof(out.key),kModulatorOnField.key,::host16_slot_kind::shown(r.slot)+1);
     else if (isInsert(r.definition)) snprintf(out.key, sizeof(out.key), r.definition->key, r.slot + 1); else mc::key(r, out.key);
     // write-ahead journal (15: durable before the setter, or no setter)
     const wchar_t* jp = journalPath();
     FILE* journal = nullptr;
     if (!jp || _wfopen_s(&journal, jp, L"ab") || !journal) { ++ms.journalFailures; refuse(f, "mixer_field_journal_unavailable_no_setter"); return false; }
-    fprintf(journal, "{\"request\":%llu,\"kind\":\"%s\",\"host\":\"cubase16\",\"phase\":\"before\",\"pid\":%u,\"root\":\"%llx\",\"track_id\":\"%llx-%u\",\"field\":\"%s\",\"key\":\"%s\",\"send_slot\":%d,\"before_raw\":%.9g,\"requested_raw\":%.9g,\"before\":",
-            requestId, sp.kind, r.pid, r.root, r.epoch, r.serial, r.field, out.key, r.slot, static_cast<double>(before.raw), static_cast<double>(r.value));
+    fprintf(journal, "{\"request\":%llu,\"kind\":\"%s\",\"host\":\"cubase16\",\"phase\":\"before\",\"pid\":%u,\"root\":\"%llx\",\"track_id\":\"%llx-%u\",\"field\":\"%s\",\"key\":\"%s\",\"%s\":%d,\"before_raw\":%.9g,\"requested_raw\":%.9g,\"before\":",
+            requestId, sp.kind, r.pid, r.root, r.epoch, r.serial, r.field, out.key, t.modulator?"modulator_slot":"send_slot",
+            t.modulator?::host16_slot_kind::shown(r.slot):r.slot, static_cast<double>(before.raw), static_cast<double>(r.value));
     emitObs(journal,r,before);
     sp.source.emit(journal,true); sp.sendGuard.emit(journal,true);
     if (sp.expectedInstance) {
@@ -893,6 +923,7 @@ static bool performWrite(FILE* f, Spec& sp, unsigned long long requestId) {
         // Balance Begin only on the original member. End on a proxy forwards
         // to its current value, which may have changed while the host handled Set.
         auto close=[&]() {
+            if (t.modulator && !slotCurrent()) { proxyEndLost228=true; return; }
             snprintf(prefix, sizeof(prefix), "%s.%s@16.slot15", family, t.mc->shortName);
             if (mtarget(iface,prefix)!=te) return;
             if (t.member!=t.value) {
@@ -1024,6 +1055,8 @@ static bool performWrite(FILE* f, Spec& sp, unsigned long long requestId) {
     out.stable = again && observedAfter && guardedRegistry(g) && g.activeRoot == r.root && fromTrack;
     if (sp.expectedInstance) {
         out.slotConfirmed=out.stable && mx::handlesRoot==r.root && mx::epoch==r.epoch && ms.grantEpoch==state.scopeEpoch;
+        if (t.modulator && (after.owner!=t.effect || after.tag!=mf::kSlotOnTag ||
+            before.chain!=after.chain || after.depth!=0 || mx::mismatch)) out.slotConfirmed=false;
         out.stable=out.slotConfirmed;   // 15: binding and value (p0_insert_slots_native.inc:311-312)
     }
     // Accepted = the same value object, read back at the requested value (writeEnable: with the R switch 15 expects). References, edit
@@ -1067,9 +1100,12 @@ static void emitWriteMembers(FILE* f, const Spec& sp) {
         (mc::inputSwitch313(r.definition) && out.after.write==1.0f) ||
         (sp.soloFrame && std::any_of(soloCells(0).begin(),soloCells(0).end(),[](const auto& c){return c.write==1.0f;}))))
         fputs(",\"automation_write_on\":true,\"automation_may_be_written\":true",f);
-    fprintf(f, ",\"field\":\"%s\",\"key\":\"%s\",\"send_slot\":%d", r.field, out.key, r.slot);
+    if (t.modulator) fprintf(f,",\"field\":\"%s\",\"key\":\"%s\",\"modulator_slot\":%d,\"activation_verified\":false",
+                           r.field,out.key,::host16_slot_kind::shown(r.slot));
+    else fprintf(f, ",\"field\":\"%s\",\"key\":\"%s\",\"send_slot\":%d", r.field, out.key, r.slot);
     if (r.definition->owner == mp::Owner::Send && !isInsert(r.definition)) fprintf(f, ",\"live_send_slot_count\":%u,\"send_slot_bound_source\":\"live_Sends_folder_child_count\"", t.liveSends);
     if (r.definition==&kInstrumentOnField) fputs(",\"live_instrument_slot_count\":1",f);
+    else if (t.modulator) fprintf(f,",\"live_modulator_slot_count\":%u",t.liveSlots);
     else if (isInsert(r.definition)) fprintf(f, ",\"live_insert_slot_count\":%u", t.liveSlots);
     fputs(",\"channel_class\":", f); js(f, t.channelClass < 0 ? nullptr : mp::kChannelClasses[t.channelClass].rtti);
     fputs(",\"member_class\":", f); js(f, t.mc->rtti); fputs(",\"value_class\":", f); js(f, t.vc->rtti);
@@ -1854,7 +1890,7 @@ static void mixerWriteDispatch(FILE* f, const char* op, size_t n) {
 }
 static void mixerWriteStatus(FILE* f) {
     mw::mcheck();
-    fprintf(f, ",\"mixer_write\":{\"compiled\":true,\"slot_identity_v1\":true,\"mixer_write_level\":%u,\"mixer_write_level_name\":", mw::ms.level); js(f, mw::kLevelNames[mw::ms.level]);
+    fprintf(f, ",\"mixer_write\":{\"compiled\":true,\"slot_identity_v1\":true,\"modulator_power_switch_v1\":true,\"mixer_write_level\":%u,\"mixer_write_level_name\":", mw::ms.level); js(f, mw::kLevelNames[mw::ms.level]);
     fprintf(f, ",\"writes\":%llu,\"verified\":%llu,\"host_calls\":%llu,\"details\":\"inspect_mixer_write_ladder\",\"mix_frames_v1\":true,\"write_on_gesture_v1\":true,\"routing_assign_open\":%s,\"routing_prepare_open\":%s,\"pre_section_open\":true,\"track_mix_scope_v1\":true,\"slot_track_scope_v1\":true,\"routing_track_scope_v1\":true,\"guarded_send_menu_v1\":true,\"sidechain_sender_scope_v1\":true,\"send_destination_scope_v1\":true,\"send_bindings_v1\":true,\"absolute_modulated_fader_v1\":true}",
             mw::ms.writes, mw::ms.verified, mw::ms.hostCalls, jb(mw::p4::routingOpen(true)), jb(mw::p4::routingOpen(false)));
     pluginParamStatus(f);

@@ -359,16 +359,20 @@ def _midi_features(s):
 
 def _insert_ports314(reply, result, project, bound):
     """Link effect labels to this exact channel/slot/node, without borrowing names across requests."""
-    effects = [r for r in result["available_destinations"] if r.get("destination_kind") == "insert_effect_midi_input"]
+    effects = [r for r in result["available_destinations"]
+               if r.get("destination_kind") in ("insert_effect_midi_input","modulator_midi_input")]
+    def section(r):
+        return "modulator" if r["destination_kind"] == "modulator_midi_input" else "insert"
     from .host16_session import SLOT_COUNT
     def token(key):
         return isinstance(key, str) and bool(re.fullmatch(r"[1-9a-f][0-9a-f]{0,15}", key))
     counts, slots, owners, channels, refs = {}, {}, {}, {}, {}
     for row in effects:
-        link = row.get("insert_label_v1")
+        kind = section(row)
+        link = row.get(kind+"_label_v1")
         if not bound or not isinstance(link, dict):
             _bad(reply, "inconsistent MIDI insert binding")
-        node, ch, index = (row.get(k) for k in ("plugin_instance_ref", "channel_device_ref", "insert_slot_index"))
+        node, ch, index = (row.get(k) for k in ("plugin_instance_ref", "channel_device_ref", kind+"_slot_index"))
         channel, slot, ctrl = (link.get(k) for k in ("channel", "slot", "controller"))
         name, track, title = (link.get(k) for k in ("name", "track_ref", "track_name"))
         if (not token(node) or not token(ch) or not token(slot) or (ctrl is not None and not token(ctrl))
@@ -377,38 +381,71 @@ def _insert_ports314(reply, result, project, bound):
                 or not isinstance(channel, str) or not re.fullmatch(r"[1-9a-f][0-9a-f]{0,15}-[1-9][0-9]*", channel)
                 or row.get("mixer_channel_id") != ch + "-" + channel.split("-")[1]
                 or type(index) is not int or index < 0
+                or (kind == "modulator" and (index >= 16 or not token(ctrl)))
                 or any(type(row.get(k)) is not int or row[k] != row["port"].get(k) or row[k] < 0
                        for k in ("native_input_bus_index", "native_input_channel_count"))):
             _bad(reply, "MIDI insert label does not identify its channel, slot or port")
-        at = (channel, index, slot, ctrl, name)
+        at = (channel, kind, index, slot, ctrl, name)
         if (channels.setdefault(channel, (ch, track, title)) != (ch, track, title)
-                or slots.setdefault((channel, index), (node, slot)) != (node, slot)
+                or slots.setdefault((channel, kind, index), (node, slot)) != (node, slot)
                 or owners.setdefault(node, at) != at):
             _bad(reply, "conflicting MIDI insert channels, slots or instances")
         counts[node] = counts.get(node, 0) + 1
         refs[row["port_ref"]] = row
+    # Preserve device names and use the same local, source-marked class lookup as mixer_read.
+    # The catalog is consulted at most once. No additional host requests or slot resolution.
+    labels482 = {}
     for row in effects:
-        link = row.pop("insert_label_v1")
-        node, index = row["plugin_instance_ref"], row["insert_slot_index"]
+        if section(row) != "modulator":
+            continue
+        link = row.get("modulator_label_v1") or {}
+        cid = link.get("class_id")
+        name = link.get("name")
+        if (isinstance(cid, str) and re.fullmatch(r"[0-9A-Fa-f]{32}", cid) and cid != "0"*32
+                and not (isinstance(name, str) and name.strip())):
+            labels482[cid.upper()] = {"class_id": cid.upper(), "plugin_name": None}
+    if labels482:
+        from .host16_features import _label_modulators
+        _label_modulators([{"modulators": {"slots": list(labels482.values())}}], True)
+    for row in effects:
+        kind = section(row)
+        link = row.pop(kind+"_label_v1")
+        node, index = row["plugin_instance_ref"], row[kind+"_slot_index"]
         channel = f"{project.id}.{link['channel']}"
         title, name, ctrl = link.get("track_name"), link.get("name"), link.get("controller")
+        if kind == "modulator":
+            cid = link.get("class_id")
+            if isinstance(cid, str) and re.fullmatch(r"[0-9A-Fa-f]{32}", cid) and cid != "0"*32:
+                row["class_id"] = cid.upper()
+                if name and name.strip():
+                    row["plugin_name_source"] = "cubase_device"
+                elif (extra := labels482.get(cid.upper())) and extra.get("plugin_name"):
+                    name = extra["plugin_name"]
+                    row["plugin_name_source"] = extra["plugin_name_source"]
         name = name.strip() or None if name else None
         title = title if title and title.strip() else None
         row.update(channel_id=channel, track_name=title, plugin_name=name,
-                   plugin_id=f"{channel}.insert.{index}.{node}.{ctrl}" if ctrl and index < SLOT_COUNT else None)
+                   plugin_id=f"{channel}.{kind}.{index}.{node}.{ctrl}" if ctrl and index < SLOT_COUNT else None)
         if link.get("track_ref"):
             row["track_id"] = f"{project.id}.{link['track_ref']}"
-        if name:
+        if name or kind == "modulator":
             label = (row["port"].get("native_stored_name") or {}).get("label")
             bus = "MIDI Input" if counts[node] == 1 else label or f"MIDI Input {row['native_input_bus_index'] + 1}"
             owner = title or row.get("mixer_node_name") or channel
-            row["display_name"] = f"{owner}: Ins. {index + 1}. {name} - {bus}"
+            if kind == "modulator":
+                row["display_name"] = f"{owner}: Mod. {index + 1}{' ' + name if name else ''} - {bus}"
+            else:
+                row["display_name"] = f"{owner}: Ins. {index + 1}. {name} - {bus}"
     for current in result["current_destinations"] or ():
         row = refs.get(current["port_ref"])
         if row and all(current.get(k) == row["port"].get(k)
                        for k in ("source_proven_class", "owner_ref", "native_input_bus_index", "native_input_channel_count")):
             current.update({k: row[k] for k in ("channel_id", "track_id", "track_name", "plugin_id", "plugin_name",
-                                               "display_name", "insert_slot_index", "plugin_instance_ref") if k in row})
+                                               "display_name", "insert_slot_index", "modulator_slot_index", "plugin_instance_ref") if k in row})
+            if section(row) == "modulator":
+                current.update({k: row[k] for k in ("plugin_name_source", "class_id") if k in row})
+            if section(row) == "modulator":
+                current["destination_kind"] = row["destination_kind"]
 
 
 def _bound_ports(reply, result, project, bound):
@@ -513,9 +550,16 @@ def midi(s, ref: str, mode: str | None = None, *, track_bindings: bool = True) -
                     _bad(r, "MME catalog port unverified")
                 continue
             port = dest.get("port")
-            if dest.get("destination_kind") == "insert_effect_midi_input":
+            if dest.get("destination_kind") in ("insert_effect_midi_input","modulator_midi_input"):
+                mod = dest["destination_kind"] == "modulator_midi_input"
+                index = dest.get("modulator_slot_index" if mod else "insert_slot_index")
+                if mod and (type(index) is not int or not 0 <= index < 16 or (bound and not dest.get("modulator_label_v1"))
+                            or not dest.get("plugin_instance_ref") or "insert_slot_index" in dest or "insert_label_v1" in dest
+                            or not isinstance(port,dict) or any(type(dest.get(k)) is not int or dest[k] < 0 or dest[k]!=port.get(k)
+                              for k in ("native_input_bus_index","native_input_channel_count"))):
+                    _bad(r, "invalid modulator MIDI slot or controller")
                 if (not isinstance(port, dict) or port.get("port_ref") != dest["port_ref"] or port.get("source_proven_class") != "VstMidiInput"
-                        or dest.get("plugin_instance_ref") != port.get("owner_ref") or type(dest.get("insert_slot_index")) is not int):
+                        or dest.get("plugin_instance_ref") != port.get("owner_ref") or type(index) is not int):
                     _bad(r, "insert effect catalog port or device mismatch")
                 continue
             if (not isinstance(port, dict) or port.get("port_ref") != dest["port_ref"]
@@ -527,7 +571,7 @@ def midi(s, ref: str, mode: str | None = None, *, track_bindings: bool = True) -
                 _bad(r, "instrument catalog port, device or bus mismatch")
         if not mme:
             _bound_ports(r, result, p, bound)
-            if bound and any("insert_label_v1" in row for row in result["available_destinations"]):
+            if bound and any("insert_label_v1" in row or "modulator_label_v1" in row for row in result["available_destinations"]):
                 _insert_ports314(r, result, p, bound)
         if for_setter:
             if "input_before_v1" in r:
@@ -539,7 +583,7 @@ def midi(s, ref: str, mode: str | None = None, *, track_bindings: bool = True) -
                                            r.get("destination_scopes_v1"))
         for k in ("catalog_complete", "catalog_issue", "catalog_source", "snapshot_kind", "snapshot_token",
                   "snapshot_retained", "directory_walk_complete", "MME_owner_source", "non_MME_current_output_count",
-                  "insert_effect_catalog_qualified", "instrument_channels", "F2_live_confirmed", "empty_slots", "unverified_slots"):
+                  "insert_effect_catalog_qualified", "modulator_inputs_v1", "instrument_channels", "F2_live_confirmed", "empty_slots", "unverified_slots"):
             if k in r:
                 result[k] = r[k]
     return result
@@ -815,7 +859,7 @@ def _master_audit(r, project):
 
 def meters(s, scope="both", *, channel=None, offset=0, limit=32, samples=1, sample_interval_ms=250,
            target_profile=None, compact=False, play_from=None, play_seconds=None, checkpoint=None,
-           offline_fallback=True, _passive=True):
+           offline_fallback=True, _passive=True, _previous_meter=None):
     """Passive snapshots only. The explicit playback pass handles offline_fallback after Stop."""
     from .host16_mixer import Mixer
     if play_from is not None or play_seconds is not None or scope == "range_loudness":
@@ -872,7 +916,10 @@ def meters(s, scope="both", *, channel=None, offset=0, limit=32, samples=1, samp
             ]
     if scope != "channels":
         from .host16_loudness import observe
-        out["master_loudness"] = observe(s, passive=_passive)
+        if _passive and scope == "both" and out["channel_meters"].get("channels"):
+            out["master_loudness"] = observe(s, passive=True, with_channels=True, previous_meter=_previous_meter)
+        else:
+            out["master_loudness"] = observe(s, passive=_passive, previous_meter=_previous_meter)
     return _summary(out,scope,channel,offset,limit,samples,sample_interval_ms,target_profile,compact)
 
 
@@ -885,14 +932,14 @@ def read_series(studio, only, scope, *, channel=None, offset=0, limit=32, sample
     from .host16_loudness import supported, finish
     series = scope in ("both","master_loudness") and supported(only)
     single = samples==1 or scope not in ("channels","both") and not series
+    loud=[]
     def read(s, kind, count=1):
         return meters(s,kind,channel=channel,offset=offset,limit=limit,samples=count,
                       sample_interval_ms=sample_interval_ms,target_profile=target_profile if single else None,
-                      compact=compact if single else False,checkpoint=checkpoint,**kw)
+                      compact=compact if single else False,checkpoint=checkpoint,_previous_meter=loud[-1] if loud else None,**kw)
     if single:
         return _with_session(studio,only,"mixer_meters_read",lambda s:read(s,scope,samples))
     observed=[]
-    loud=[]
     project=None
     def capture(s):
         if project is not None and s.project.id!=project:

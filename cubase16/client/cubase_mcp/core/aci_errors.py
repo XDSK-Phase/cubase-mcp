@@ -253,6 +253,26 @@ class Receipt:
         return " ".join(hints + ["Do not replay the failed call or batch."])
 
 
+def _returned_after_refusal458(row):
+    # _finish_close453 resolves the return independently of the target close.
+    # A declined close still fails its step, but there is no outstanding
+    # transition once the original project is known to be active again.
+    prior = row.get("active_project_id_before")
+    back = row.get("return_to_previous")
+    stamp = back.get("activation") if isinstance(back,dict) else None
+    return (row.get("action") == "close" and row.get("reason") == "project_has_unsaved_changes"
+            and row.get("project_closed") is False and row.get("close_submitted") is False
+            and row.get("outcome") == "activated_close_not_submitted"
+            and isinstance(prior,str) and bool(prior) and row.get("active_project_id") == prior
+            and isinstance(stamp,dict) and back.get("status") == "applied" and back.get("changed") is True
+            and stamp.get("identity_effect_verified") is True and stamp.get("open_project_set_preserved") is True
+            and stamp.get("final_registry_checked") is True and stamp.get("transition_pending") is False
+            and stamp.get("pending_receipt_count") == 0 and not stamp.get("pending_receipts")
+            and not stamp.get("pending_inventory_overflow")
+            and back.get("project_id") == prior and not back.get("result_unknown")
+            and not back.get("receipt_pending") and back.get("outcome") != "unknown")
+
+
 def receipt(result, *, descend=True):
     """Separate retry guidance from a batch-local write hold. A terminal refusal need not stop other work."""
     risk = Receipt()
@@ -292,6 +312,10 @@ def receipt(result, *, descend=True):
         if (row.get("readback_issue") == "sdk_read_not_dispatched_after_confirmed_write"
                 and row.get("failed_stage") == "readback" and row.get("write_status") in ("applied", "no_change")):
             closed = True  # Keep no_retry. Only the read failed, before dispatch.
+        if failed and not closed and _returned_after_refusal458(row):
+            # The project is back, but a nested write may still be unsettled.
+            risk.include(receipt(row["return_to_previous"], descend=False))
+            closed = True
         # An unresolved failed writer may forbid automatic submission without calling the actual effect unknown.
         review = (failed and not closed and not released and not (unknown or pending)
                   and (row.get("automatic_retry_allowed") is False or status == "needs_user"

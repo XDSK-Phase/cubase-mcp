@@ -669,6 +669,10 @@ def exchange(studio, action="search", *, preset=None, roots=None, query="", prev
                     summaries.append(summary)
             if summaries:
                 result["instance_summaries"] = summaries
+                if any(len(item.get("track_ids") or []) > 1 and item.get("channel_ids")
+                       for item in result["results"]):
+                    result["channel_match"] = ("Use results[i].tracks[j].channel_id for that track. "
+                                               "track_ids and channel_ids have independent order.")
             return result
         delta = dict(track_ids=list(track_ids or []), channel_ids=list(channel_ids or []))
         by_selection = hasattr(type(session), "bound_project16") and track_ids == ["@selected"]

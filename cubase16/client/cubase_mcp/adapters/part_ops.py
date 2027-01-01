@@ -67,7 +67,8 @@ class PartEditResult(TypedDict):
 class PartsBatchDeltaResult(TypedDict):
     project_id: str
     mode: Literal["move", "slip"]
-    delta_seconds: float
+    delta_seconds: float | None
+    delta_beats: NotRequired[float]
     targets: list[dict]
     status: Literal["applied", "incomplete"]
     request_id: NotRequired[str | None]
@@ -645,14 +646,78 @@ def split_midi_part(
     return result
 
 
+def _part_beat_seconds454(mode, before, native_tick, beat_shift):
+    beats, ppq, tempo = beat_shift
+    tick = (float(native_tick) if type(native_tick) in (int, float) and math.isfinite(native_tick)
+            else tempo.seconds_to_tick(before))
+    end = tick + beats * ppq
+    if not math.isfinite(end):
+        raise ValueError("The requested beat position must be finite.")
+    a, b = tempo.tick_to_seconds(tick), tempo.tick_to_seconds(end)
+    delta = b - a
+    if end == 0 and b == 0:
+        delta = -before  # preserve the exact project-zero target
+    elif getattr(tempo, "nodes", ()):
+        from bisect import bisect_right
+        # Avoid converting an identical fixed shift into many distinct wire
+        # values when subtracting two distant absolute project times. A ramp
+        # or a crossed breakpoint still uses the measured endpoint difference.
+        index = bisect_right(tempo.nodes, min(tick, end), key=lambda n: n.tick)
+        candidate = beats * tempo.nodes[max(index - 1, 0)].spb
+        error = 2 * (math.ulp(a) + math.ulp(b))
+        low = -1_000_000 if mode == "slip" else 0
+        if (math.isfinite(candidate) and abs(candidate - delta) <= error
+                and low <= before + candidate <= 1_000_000):
+            delta = candidate
+    if not math.isfinite(delta) or delta == 0 or abs(delta) > 1_000_000:
+        raise ValueError("The native Part delta must be finite, non-zero, and within +/-1,000,000 seconds.")
+    target = before + delta
+    if not (-1_000_000 if mode == "slip" else 0) <= target <= 1_000_000:
+        raise ValueError(f"The requested {mode} target is outside Cubase's project time range.")
+    return delta
+
+
+def _part_beat_groups454(session, project, mode, rows):
+    # Row = (original wire entry, canonical before, seconds delta).
+    # Break ties by path, not input order. A move can invalidate a later
+    # path, so work from the far end toward the near end, like move_order.
+    if mode == "move":
+        rows.sort(key=lambda r: (r[1], wires16._path(r[0].split(",", 1)[0]), r[0]), reverse=rows[0][2] > 0)
+    else:
+        rows.sort(key=lambda r: (r[2], r[0]))
+    status = getattr(getattr(session, "only", None), "status", None) or {}
+    features = (status.get("read_chain") or {}).get("project_features") or {}
+    varying = any(d != rows[0][2] for _, _, d in rows)
+    vector = varying and features.get("part_delta_rows_v1") is True
+    chunks, heads = [], []
+
+    def emit(field, entries):
+        head = f"{project.wire}:delta_seconds={field}:parts="
+        for batch in wires16.groups(session, entries, _DELTA_BATCH, head, wires16.MOVE_WIRE):
+            chunks.append(batch)
+            heads.append(head)
+
+    if vector:
+        emit("per_part", [f"{entry},{d:.17g}" for entry, _, d in rows])
+    else:
+        # Old bridges can represent only one delta per wire. Keep path-safe
+        # order even if the same tempo recurs on opposite sides of a ramp.
+        from itertools import groupby
+        for delta, run in groupby(rows, key=lambda r: r[2]):
+            emit(f"{delta:.17g}", [r[0] for r in run])
+    asked = {entry.split(",")[1]: d for entry, _, d in rows}
+    return chunks, heads, asked, (None if varying else rows[0][2])
+
+
 def batch_delta_midi_parts(
     session: MailboxSession,
     project: Project,
     parts: list[Part],
     mode: Literal["move", "slip"],
-    delta_seconds: float,
+    delta_seconds: float | None,
     checkpoint: Callable[[], None] | None = None,
     *, absolute_seconds: float | None = None, current_bounds: list[dict] | None = None,
+    beat_shift=None,
 ) -> PartsBatchDeltaResult:
     """Move or slip by a delta or one absolute target. Read the origin once and bind the CAS to that read."""
     if not parts:
@@ -662,7 +727,10 @@ def batch_delta_midi_parts(
     if absolute_seconds is not None:
         if len(parts)!=1 or not math.isfinite(absolute_seconds) or (mode=="move" and absolute_seconds<0):
             raise ValueError("Expected a single Part and a finite absolute target.")
-    elif not math.isfinite(delta_seconds) or delta_seconds == 0.0 or abs(delta_seconds) > 1_000_000:
+    elif beat_shift is not None:
+        if not math.isfinite(beat_shift[0]) or beat_shift[0] == 0:
+            raise ValueError("delta_beats must be finite and non-zero.")
+    elif delta_seconds is None or not math.isfinite(delta_seconds) or delta_seconds == 0.0 or abs(delta_seconds) > 1_000_000:
         raise ValueError("delta_seconds must be finite, non-zero, and within +/-1,000,000.")
 
     scoped_slip = mode == "slip" and project.supports(_SLIP_RETAIN) and project.supports(_SLIP_UNDO)
@@ -676,6 +744,7 @@ def batch_delta_midi_parts(
         reads = [session.call(f"inspect_midi_part_endpoint_frames:{project.wire}:part_paths={p.path}:scope=part_bounds")
                  for p in parts]
     part_entries: list[str] = []
+    beat_rows = []
     for p, ep in zip(parts, reads, strict=True):
         if compact:
             if ep.get("id") != p.ref or ep.get("path") != p.path:
@@ -701,6 +770,11 @@ def batch_delta_midi_parts(
                         "accepted_seconds":val,"targets":[],"undo_steps":0}
             if abs(delta_seconds)>1_000_000:
                 raise ValueError("The native Part delta must be within +/-1,000,000 seconds.")
+        if beat_shift is not None:
+            tick = ep.get("start_tick" if mode == "move" else "origin_tick") if compact else (
+                row.get("Part_start" if mode == "move" else "formal_content_origin_scalar") or {}).get("project_tick")
+            delta_seconds = _part_beat_seconds454(mode, val, tick, beat_shift)
+            beat_rows.append((f"{p.path},{p.ref},{float(val):.17g}", val, delta_seconds))
         if mode == "slip" and not scoped_slip and (val < 0 or val + delta_seconds < 0):
             raise BridgeError("The active Cubase bridge does not support a negative MIDI content origin.")
         # Strict canonical %.17g format required by C++ parser!
@@ -715,7 +789,10 @@ def batch_delta_midi_parts(
         "status": "incomplete",
     }
     out: dict = result  # type: ignore[assignment]
-    if type(session).__name__ == "Session16":
+    if beat_shift is not None:
+        chunks, beat_heads, wanted, common = _part_beat_groups454(session, project, mode, beat_rows)
+        out.update(delta_beats=beat_shift[0], delta_seconds=common)
+    elif type(session).__name__ == "Session16":
         chunks = wires16.groups(session, part_entries, _DELTA_BATCH, f"{project.wire}:delta_seconds={float(delta_seconds):.17g}:parts=",
                                 wires16.MOVE_WIRE, order=wires16.move_order(mode, delta_seconds))
     else:
@@ -737,8 +814,9 @@ def batch_delta_midi_parts(
     count16 = 0
     sent: list[tuple] = []
     prev = None
-    for chunk in chunks:
-        wire = f"{op}:{project.wire}:delta_seconds={float(delta_seconds):.17g}:parts={';'.join(chunk)}"
+    for index, chunk in enumerate(chunks):
+        head = beat_heads[index] if beat_shift is not None else f"{project.wire}:delta_seconds={float(delta_seconds):.17g}:parts="
+        wire = f"{op}:{head}{';'.join(chunk)}"
         try:
             reply = txn.queued_write(session, wire, checkpoint, after=prev)
             pre = txn.pre_retain(session, reply, build)
@@ -757,6 +835,13 @@ def batch_delta_midi_parts(
                 immediate16.append(dict(request_id=out["request_id"],requested=len(chunk),confirmed=0))
             break
         prev = reply
+        if beat_shift is not None and not split16 and pre is None:
+            from ..core.host16_outcomes import uncertain
+            if uncertain(reply):
+                out.update(request_id=str(reply.get("id")), result_unknown=True, do_not_replay=True,
+                           automatic_retry_allowed=False, error=reply.get("error") or
+                           "Cubase did not confirm the submitted Part changes. Do not replay.")
+                break
         if split16 and pre is None:
             # No queued transaction: the previous wire has really run. A late
             # rejection belongs only to this chunk, never to the earlier ones.
@@ -839,6 +924,10 @@ def batch_delta_midi_parts(
             key="accepted_content_origin_seconds" if mode=="slip" else "accepted_start_seconds"
             if type(targets[0].get(key)) in (float,int):
                 out["accepted_seconds"]=targets[0][key]
+    if beat_shift is not None:
+        for target in out.get("targets") or ():
+            if isinstance(target, dict) and target.get("part_id") in wanted:
+                target["requested_delta_seconds"] = wanted[target["part_id"]]
     return result
 
 

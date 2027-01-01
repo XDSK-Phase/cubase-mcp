@@ -400,27 +400,32 @@ static const char* propertiesCheck() {
     }
     return any ? warp435::prepareCross441() : kNoChange;
 }
+static const char* queueLevel454(unsigned i,bool writeGain,double gainDb,bool writeMute,bool mute) {
+    const ac::scope::Raw& r=job.target[i].before.raw;
+    if (writeGain) {
+        const float gain = ac::linearGain(gainDb);
+        const uintptr_t ctor = fixedTarget("u.cmd.gain.ctor"), m = ctor ? allocate(0x40) : 0; if (!m) return at(i, failure());
+        wcall(); ++run.calls;
+        void* made = reinterpret_cast<void* (*)(void*, void*, void*, float)>(callAddress(ctor))(reinterpret_cast<void*>(m), reinterpret_cast<void*>(r.object), reinterpret_cast<void*>(r.clip), gain);
+        if (!constructed(made, m, ".?AVMAudioVolumeCommand@Steinberg@@", r.object, 0x28, r.clip, 0x30)) return at(i, failure());
+        uint16_t word = 0; const bool payload = holds(m + 0x38, gain) && rdv(m + 0x20, word) && word == 1;
+        if (!enqueue(m)) return at(i, failure());
+        if (!payload) return at(i, "original_Audio_gain_payload_mismatch");
+    }
+    if (writeMute) {   // the undoable command; never the event's raw flag setter
+        const unsigned char value = mute ? 1 : 0;
+        const uintptr_t m = commandFromParts(ac::kMuteCommand, r.object, r.owner, &value, sizeof(value));
+        if (!m || !enqueue(m)) return at(i, failure());
+    }
+    return nullptr;
+}
 static const char* propertiesQueue() {
     for (unsigned i = 0; i < req.items; ++i) {
-        const Target& t = job.target[i]; const ac::scope::Raw& r = t.before.raw;
+        const Target& t = job.target[i];
         if (req.item[i].stretchRatio435>0.0)
             if (const char* why=warp435::queue435(i)) return at(i,why);
         if (req.item[i].pitchRatio433>0.0 && !p433::queue(t,req.item[i].pitchRatio433)) return at(i,failure());
-        if (wantsGain(i)) {
-            const float gain = ac::linearGain(req.item[i].gainDb);
-            const uintptr_t ctor = fixedTarget("u.cmd.gain.ctor"), m = ctor ? allocate(0x40) : 0; if (!m) return at(i, failure());
-            wcall(); ++run.calls;
-            void* made = reinterpret_cast<void* (*)(void*, void*, void*, float)>(callAddress(ctor))(reinterpret_cast<void*>(m), reinterpret_cast<void*>(r.object), reinterpret_cast<void*>(r.clip), gain);
-            if (!constructed(made, m, ".?AVMAudioVolumeCommand@Steinberg@@", r.object, 0x28, r.clip, 0x30)) return at(i, failure());
-            uint16_t word = 0; const bool payload = holds(m + 0x38, gain) && rdv(m + 0x20, word) && word == 1;
-            if (!enqueue(m)) return at(i, failure());
-            if (!payload) return at(i, "original_Audio_gain_payload_mismatch");
-        }
-        if (wantsMute(i)) {   // the undoable command; never the event's raw flag setter
-            const unsigned char value = req.item[i].mute ? 1 : 0;
-            const uintptr_t m = commandFromParts(ac::kMuteCommand, r.object, r.owner, &value, sizeof(value));
-            if (!m || !enqueue(m)) return at(i, failure());
-        }
+        if (const char* why=queueLevel454(i,wantsGain(i),req.item[i].gainDb,wantsMute(i),req.item[i].mute)) return why;
     }
     return warp435::scaleFades436();
 }
@@ -606,7 +611,10 @@ static const char* duplicateCompare() {
         if (!((copy.raw.flags ^ s.raw.flags) & kCopyFlags & ~kCopyReported)) copy.raw.flags = s.raw.flags;
         if (const char* d = differenceById312(s, copy, ac::kIdentity | ac::kStart | ac::kStartMode | ac::kFadeIn | ac::kFadeOut | ac::kAttributes | ac::kSnap)) return at(n.source, d);
         if (s.raw.model && (copy.raw.model == s.raw.model || !modelEmpty(n.id - ttp::kGeneric, ModelPhase::Bound))) return at(n.source, "copy_volume_curve_object_is_not_its_own_empty_one");
-        if (!ac::closeSeconds(copy.seconds.start, n.seconds) || !ac::closeSeconds(copy.seconds.end - copy.seconds.start, s.seconds.end - s.seconds.start)) return at(n.source, "copy_is_not_at_the_requested_time_or_length");
+        // differenceById312 above already checked the stored length and duration
+        // domain. Subtracting late project positions loses precision and can reject
+        // an exact 0.84 s copy. The destination start is the new value to check.
+        if (!ac::closeSeconds(copy.seconds.start, n.seconds)) return at(n.source, "copy_is_not_at_the_requested_time");
     }
     return nullptr;
 }

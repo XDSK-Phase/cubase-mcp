@@ -62,7 +62,7 @@ def _local_parts444(tree, project, track, tracks, parts):
     return index==len(members)
 
 
-def _scoped_catalog(tree, project, track, *, typed=True):
+def _scoped_catalog(tree, project, track, *, typed=True, allow_empty=False):
     tracks, parts = R._midi_parts(tree, project)
     if R.tree_issues(tree, arrangement437=True) and not _local_parts444(tree, project, track, tracks, parts):
         # host16_tracks_read.inc marks the whole tree incomplete when a tempo
@@ -95,7 +95,7 @@ def _scoped_catalog(tree, project, track, *, typed=True):
                 or identity.get("generic_event_id", p["event_ref"]) != p["event_ref"]):
             _reject("MIDI Part and track identities disagree.")
     refs = [p["event_ref"] for p in selected]
-    if not refs:
+    if not refs and not allow_empty:
         _reject((f"Track {track!r}" if track is not None else "This project") +
                 " has no readable MIDI Part. This route does not create parts.")
     identities = set(refs)
@@ -141,7 +141,7 @@ def _bind_projected309(session, only, projection, suffix):
     return entry
 
 
-def _covering(session, only, refs, lo, hi, project, *, candidates=None, bind=True):
+def _covering(session, only, refs, lo, hi, project, *, candidates=None, bind=True, allow_miss=False):
     # Find a unique whole-phrase match before loading any event payload.
     compact = (candidates is not None and R.has_bounds_only(only) and
                all(candidates[k].get("event_path") for k in refs))
@@ -158,7 +158,11 @@ def _covering(session, only, refs, lo, hi, project, *, candidates=None, bind=Tru
             page = R.read_bounds_only(session, only, project, group, paths)
         else:
             page = R.read_parts(session, group, only, ":from=t:0:to=t:1" + suffix)
+        if allow_miss and [p.get("part_id") for p in page["parts"]] != group:
+            _reject("Incomplete or changed MIDI Part bounds.")
         matches.extend(p for p in page["parts"] if _fits(p, lo, hi))
+    if not matches and allow_miss:
+        return None
     if not matches:
         _reject("No existing MIDI Part covers the entire phrase. No Part was created.")
     if len(matches) > 1:
@@ -175,7 +179,7 @@ def _covering(session, only, refs, lo, hi, project, *, candidates=None, bind=Tru
 
 
 class TrackTarget:
-    """Same note parser and one native commit as part=. Only reuse an existing, wholly covering Part."""
+    """A unique covering Part, or a verified miss handled by host16_phrase482."""
 
     def __init__(self, session, only, track):
         features = (only.status.get("read_chain") or {}).get("midi_features") or {}
@@ -183,7 +187,14 @@ class TrackTarget:
             _reject("This bridge does not bind the MIDI target to the original Part read.")
         self.session, self.only, self.track = session, only, track
         self.project = R.observe_project(session, only)
-        self.owner, self.parts = _catalog(session, only, self.project, track)
+        from . import host16_part_create
+        self.can_create = host16_part_create.available(only, "midi_add_notes", (), {})
+        if self.can_create:
+            tree = R.read_tree(session, self.project, only)
+            self.owner, self.parts = _scoped_catalog(tree, self.project, track, allow_empty=True)
+            self.track_label = R._name(R._tracks(tree)[self.owner]) or track
+        else:
+            self.owner, self.parts = _catalog(session, only, self.project, track)
         self.grid, self.tempo, self.why = R.time_base(session, self.project, only)
 
     def resolve(self, notes, *, control_ticks=()):
@@ -193,13 +204,18 @@ class TrackTarget:
         for tick in control_ticks:
             if not isfinite(tick):
                 raise ValueError("CC positions must be finite.")
-            lo, hi = min(lo, tick), max(hi, tick)
+            # CC at the exclusive Part end would be stored but not played.
+            from math import nextafter
+            lo, hi = min(lo, tick), max(hi, nextafter(float(tick), float("inf")))
         refs = list(self.parts)
         initial = None
         if len(refs) == 1:
             ref = refs[0]
         else:
-            first = _covering(self.session, self.only, refs, lo, hi, self.project, candidates=self.parts)
+            first = _covering(self.session, self.only, refs, lo, hi, self.project, candidates=self.parts,
+                              allow_miss=self.can_create)
+            if first is None:
+                return None
             ref, initial = first["part_id"], first.get("expected_part")
             if not _part_token(initial):
                 _reject("The covering MIDI Part has no verified target token.")
@@ -207,6 +223,8 @@ class TrackTarget:
         edit = _Edit(self.session, self.only, part_id, "midi_add_notes",
                      bound=(self.project, ref, self.parts[ref], self.grid, self.tempo, self.why))
         if not _fits(edit.entry, lo, hi):
+            if self.can_create and len(refs)==1:
+                return None
             if control_ticks:
                 _reject("The existing MIDI Part does not contain all notes and CC positions. No Part was created.")
             _reject("The existing MIDI Part does not contain all notes. No Part was created.")
@@ -319,9 +337,24 @@ def expression_summary(project, ref, entry, rows, origin, *, editor=False, detai
         info["incomplete_reason"] = ("The bridge reports counts but does not expose individual point IDs, times or values."
                                       if counted else "Some Note Expression children could not be verified. Total unknown.")
     if "expression_points_complete" in entry:
+        info["part_time_source"] = entry.get("time_source")
+        info["part_time_base"] = (entry.get("time_base") or {}).get("value")
         _point_values(info, entry)
         _expression_owners(info)
     return info
+
+
+def point_ticks485(start, offset, source, base):
+    """Direct MNoteChange child in an observed musical-tick stream only.
+    This is a projection, not the runtime stream converter used by edits.
+    """
+    if source != "stored_native_ticks" or base != "musical" or not R._num(start) or not R._num(offset):
+        return {}
+    position = start + offset
+    if not R._num(position):
+        return {}
+    return dict(note_relative_tick=offset, note_relative_tick_source="inferred_from_stored_native_position",
+                project_tick=R._tick(position), project_tick_source="derived_note_start_plus_stream_offset")
 
 
 def _expression_owners(info):
@@ -331,7 +364,7 @@ def _expression_owners(info):
     # Keep the native event IDs and parent indices available. Do not modify the
     # captured packet in place; a batched consumer may still inspect the original.
     points = [dict(p) for p in info["points"]]
-    note_start = {n["id"]: n.get("project_start_tick", n.get("start_tick")) for n in info.get("notes") or () if isinstance(n, dict) and "id" in n}
+    note_start = {n["id"]: n.get("project_start_tick") for n in info.get("notes") or () if isinstance(n, dict) and "id" in n}
     direct = 0
     observed_ids = {}
     value_points = []
@@ -342,16 +375,20 @@ def _expression_owners(info):
         if p["node_kind"] == "container":
             continue
         p["point_id"] = p["event_id"]
+        timing = {}
         if parent is not None and parent["class"] == "MidiStreamArticulation" and parent["note_id"] == p["note_id"]:
             p["stream_id"] = parent["event_id"]
             raw = p.get("native_note_expression_parameter_u32")
             if (p["class"] == "MNoteChangeEvent" and parent["parent_point_index"] == -1
                     and type(raw) is int and 0 <= raw <= 0xffffffff):
                 p["parameter_id"] = raw
+                timing = point_ticks485(note_start.get(p["note_id"]), p.get("stored_native_position"),
+                                        info.get("part_time_source"), info.get("part_time_base"))
+                p.update(timing)
                 direct += 1
                 observed_ids[raw] = None
         vp = {
-            "point_id": p["point_id"],
+            **timing, "point_id": p["point_id"],
             "note_id": p["note_id"],
             "parameter_id": p.get("parameter_id", p.get("native_note_expression_parameter_u32")),
             "normalized_value": p.get("normalized_value"),
@@ -367,8 +404,9 @@ def _expression_owners(info):
                     "value_point_count": len(value_points),
                     "container_count": info.get("container_count"),
                     "observed_parameter_ids": list(observed_ids),
-                    "time_note": ("stored_native_position is note-relative native units; pass musical position "
-                                  "or {'project_tick': ...} to note_expression_edit. Unknown VST3 parameter names are not guessed."),
+                    "time_note": ("stored_native_position is the captured native value. On direct musical-tick "
+                                  "curves note_relative_tick and project_tick are derived. No formal stream "
+                                  "time was read. Use {'project_tick': ...} to edit."),
                 })
 
 
@@ -543,8 +581,9 @@ def _expression_editor206(session, only, part, features, points, *, resolution=N
     flags = ":details=1:kinds=note" + (":expression_points=1" if points else "")
     ref, _, _, entry, rows, origin = R.scoped_events(
         session, only, project, ref, None, None, "editor_selection", flags)
-    if (not _count(entry.get("current_context_index")) or not _count(entry.get("returned"))
-            or entry.get("editor_source") != "current_PKeyEditViewer_part_and_native_selected_bit"
+    viewer = (entry.get("editor_source") == "current_PKeyEditViewer_part_and_native_selected_bit"
+              and _count(entry.get("current_context_index")))
+    if (not (viewer or R._editor_fields476(entry)) or not _count(entry.get("returned"))
             or any(r["kind"] != "note" for r in rows)):
         raise BridgeError("The selected expression parents do not match the current Key Editor snapshot.",
                           outcome="not_submitted")
@@ -687,6 +726,7 @@ def note_expression_read(studio, only, *, part=None, channel=None, include_catal
                               selected_note_ids=list(entry["selected_event_ids"]), selected_note_count=len(rows),
                               current_context_index=entry["current_context_index"],
                               selection_source=entry["editor_source"])
+                result.update(R._editor_fields476(entry))
             if points and "expression_points_complete" not in entry:
                 result.update(complete=False, incomplete_reason="The requested native expression rows were absent.")
             if note_ids is not None:
@@ -728,8 +768,8 @@ def note_expression_read(studio, only, *, part=None, channel=None, include_catal
                     "point_count_by_parameter": {str(k): by_param[k] for k in sorted(by_param)},
                     "expression_note_count": result.get("expression_note_count", 0),
                     "time_unit_note": (
-                        "stored_native_position is note-relative native units (0 = note start); "
-                        "pass musical positions or 'tick:<project_tick>' to note_expression_edit."
+                        "project_tick, when present, is derived from the note's project_start_tick "
+                        "and stored_native_position. Other stream clocks retain native values only."
                     ),
                 }
             out.update(project_id=project.id, part_expression=result)

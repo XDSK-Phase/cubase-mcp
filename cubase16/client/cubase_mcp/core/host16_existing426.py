@@ -354,6 +354,48 @@ def _resolve435(s, target, marker, checkpoint):
     return plan,target,current
 
 
+def _steps454(p, plan, explicit, results):
+    """Yield actual calls. A whole +1 observed at this tail authorizes only
+    an attempt against the very same still-active item and old whole count.
+    Unavailable or ambiguous evidence leaves the original append loop intact.
+    """
+    for source, count, op in plan:
+        fast = source in explicit and op[0] == "append" and count >= 3
+        first_id = None
+        for number in range(1, count + 1):
+            yield source, number, op, None
+            remain = count - number
+            if not fast or remain < 2:
+                continue
+            row = results[-1]
+            if (row.get("status") != "applied" or not row.get("entry_id") or
+                    row.get("active_chain_id") != row.get("chain_id") or
+                    row.get("entry") != row.get("entry_count")):
+                fast = False
+                continue
+            value = row["repeats"]
+            if not row.get("merged"):
+                if number == 1 and value == 1 and row.get("whole_tail_v1") == "new":
+                    first_id = row["entry_id"]
+                else:
+                    fast = False
+                continue
+            prior = row.get("previous_repeats")
+            if (row.get("whole_tail_v1") != "merged" or
+                    (first_id is not None and first_id != row["entry_id"]) or
+                    type(prior) not in (int,float) or prior < 1 or int(prior) != prior or
+                    value != prior + 1 or int(value) + remain >= 2**31):
+                fast = False
+                continue
+            chain, item, section = _entry442(p, row["entry_id"])
+            if section != op[2] or (op[1] and chain != op[1]):
+                fast = False
+                continue
+            tail = (item, int(value), remain, row["entry_id"])
+            yield source, number + 1, ("repeats", chain, section, row["entry"], int(value) + remain), tail
+            break
+
+
 def handle(s, action, *, track=None, marker=None, marker_type=None, start=None, end=None,
            description=None, checkpoint=None):
     if any(v is not None for v in (start,end,description)):
@@ -365,17 +407,24 @@ def handle(s, action, *, track=None, marker=None, marker_type=None, start=None, 
             raise ValueError("Read the Arranger order without an edit list.")
         return _chain_read435(s,target,checkpoint)
     current=None
+    explicit=set()
     if action=="edit":
+        original=marker if isinstance(marker,list) else [marker]
+        explicit={i for i,row in enumerate(original) if isinstance(row,dict)
+                  and "append_count" in row and "copy_entry_id" not in row}
         marker,target,current=_resolve435(s,target,marker,checkpoint)
     plan=_plan(p,action,marker)
     results=[]
     s.turn.check_write()
     s.ladder.ensure(12)
     total = sum(count for _,count,_ in plan)
-    steps = ((i,copy,operation) for i,count,operation in plan for copy in range(1,count+1))
-    for index,(source,copy,(op,selector,section,entry,repeat)) in enumerate(steps):
+    accounted=0
+    for source,copy,(op,selector,section,entry,repeat),tail in _steps454(p,plan,explicit,results):
+        index=accounted
+        accounted+=tail[2] if tail else 1
         chain=selector or current
-        body=_args(op,chain,section,entry,repeat)
+        body=(_args(op,chain,section,entry,repeat) if not tail else
+              f"extend_tail={chain},{tail[0]},{section},{entry},{tail[1]},{tail[2]}")
         wire=f"{WRITE}:{p.wire}:track_ref={target or '0'}:{body}"
         try:
             raw=s.real.call(wire,writes=True,checkpoint=checkpoint,defer=False)
@@ -403,6 +452,16 @@ def handle(s, action, *, track=None, marker=None, marker_type=None, start=None, 
                      error=raw.get("error") or "Arranger chain operation refused.")
         else:
             row=_readback(p,raw,target,op,chain,section,entry,repeat)
+            if row and tail and row["status"]!="incomplete":
+                if (row.get("entry_id")!=tail[3] or row.get("active_chain_id")!=row.get("chain_id")
+                        or row.get("entry_count")!=entry or raw.get("previous_entry_count")!=entry
+                        or row.get("previous_repeats")!=tail[1] or not row.get("changed")
+                        or type(raw.get("exact_extension_v1")) is not bool):
+                    row=None
+                elif not row.get("exact") or not raw["exact_extension_v1"]:
+                    row.update(status="incomplete",outcome="observed_mismatch",exact=False,
+                               error="The observed tail repeat count differs from the requested extension.",
+                               do_not_replay=True)
             if row is None:
                 s.turn.hold(WRITE,raw)
                 row=dict(status="incomplete",outcome="unknown",result_unknown=True,
@@ -412,6 +471,13 @@ def handle(s, action, *, track=None, marker=None, marker_type=None, start=None, 
         row["marker_index"]=source
         if op=="append":
             row["append_number"]=copy
+            if source in explicit and raw.get("whole_tail_v1") in ("merged","new"):
+                row["whole_tail_v1"]=raw["whole_tail_v1"]
+        if tail:
+            row.update(requested_operation="append",append_number=copy,
+                       append_through=copy+tail[2]-1,requested_plays=tail[2])
+            if row["status"]=="applied":
+                row["confirmed_plays"]=tail[2]
         results.append(row)
         if row["status"]=="incomplete":
             break
@@ -423,6 +489,11 @@ def handle(s, action, *, track=None, marker=None, marker_type=None, start=None, 
              status="applied" if changed else "unchanged", changed_count=changed,
              results=results, history_ownership=False, operation_count=total,
              submitted_count=sum(1 for row in results if row.get("submitted") is True))
+    if accounted!=len(results):
+        # operation_count remains the logical number of requested operations.
+        # Never fabricate intermediate receipts, entry IDs or undo ownership.
+        out.update(native_operation_count=len(results),confirmed_operations=sum(
+            r.get("confirmed_plays",1) for r in results if r.get("status") in ("applied","unchanged")))
     if current:
         out.update(chain_id=f"{p.id}.order.{current}",track_id=f"{p.id}.{target}")
     if last["status"]!="incomplete" and all(row["operation"] in ("move_before","drop") for row in results):
@@ -434,8 +505,10 @@ def handle(s, action, *, track=None, marker=None, marker_type=None, start=None, 
         unknown=last.get("result_unknown") is True
         out.update(status="incomplete",outcome="unknown" if unknown else "partially_applied" if changed else last["outcome"],
                    error=last["error"], result_unknown=unknown, failed_operation=index,
-                   remaining_count=total-len(results), automatic_retry_allowed=False,do_not_replay=True)
+                   remaining_count=total-accounted, automatic_retry_allowed=False,do_not_replay=True)
         out["failed_index"]=source
-        if op=="append":
+        if op=="append" or tail:
             out["failed_append_number"]=copy
+        if tail:
+            out["failed_append_through"]=copy+tail[2]-1
     return out

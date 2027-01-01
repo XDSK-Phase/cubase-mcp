@@ -2,7 +2,7 @@
 
 [English](QUICKSTART.md) · [16 版客户端说明](README.md) · [安装与回退](native/INSTALL.zh-CN.md) · [仓库首页](../README.zh-CN.md)
 
-**客户端 0.10.3 适配 Windows x64 上的 Cubase Pro 16.0.5.174。** 请自行准备该版本的授权宿主。发行源码包含 Python 客户端和原生桥源码，桥需要在本机构建。另见[使用说明](../NOTICE.md)和[贡献者记录](../CONTRIBUTORS.md)。
+**客户端 1.0.0 适配 Windows x64 上的 Cubase Pro 16.0.5.174。** 请自行准备该版本的授权宿主。发行源码包含 Python 客户端和原生桥源码，桥需要在本机构建。另见[使用说明](../NOTICE.md)和[贡献者记录](../CONTRIBUTORS.md)。
 
 第一次可以直接请助手“找出两条都叫 Atlas 的采样器轨。各自用哪份采样，起止位置和音高包络是什么？先别改，也别播放。”助手可以在一个批次里读出轨道和乐器槽，再用通道 ID 区分同名实例。
 
@@ -79,7 +79,14 @@ Set-Location -LiteralPath .\native
 
 ## 实测范围
 
-标准配置提供 83 个工具。[分项实测表](COVERAGE.md) 按操作统计，原表 356 项里累计通过 345 项。另列 8 项新增能力。测试环境为 Windows x64 上的 Cubase Pro 16.0.5.174。
+标准配置提供 84 个工具。[分项实测表](COVERAGE.md) 按操作统计，原表 356 项里累计通过 348 项。另列 26 项新增能力和新用法。测试环境为 Windows x64 上的 Cubase Pro 16.0.5.174。
+
+### 几个制作例子
+
+- **换鼓点**　`audio_event_edit(action="replace_clip", event=[id1, id2], source_path=wav)` 只换这两声。`scope="track"` 或 `scope="project"` 会扩展到共用这份素材的事件。
+- **弹一遍并写表情**　同一次 `midi_add_notes` 传入 `track`、`notes` 和 `controls`。乐句编号可从 `part_used.part_id` 继续引用。查音符可给 `columns=["id","pitch","project_tick","velocity"]`。
+- **看调制器**　`mixer_read(channel=轨名, fields=["modulators"])` 读槽位和接线。`plugin_slot_control` 的 `inspect_curve` 和 `set_curve` 可读写 Shaper 全曲线。设置副本请用 `plugin_load(kind="modulator", plugin=源实例编号, channel=目标轨名)`，不会把原轨的接线搬走。
+- **回听和测量**　给 `audio_export_render` 的 `mixdown_start` 或 `wav_export_verify` 的 `inspect` 加 `measure_loudness=true`。合成器离线试听按固定速度播放音符，不包含轨上 CC、弯音、压力或效果链。需要整条效果链时使用轨上混缩或专用监听。
 
 ### 切换速度模式
 
@@ -126,15 +133,23 @@ $python = (Resolve-Path -LiteralPath .\.venv16\Scripts\python.exe).Path
 
 标准服务默认关闭监听。如需明确启用，参考[共享 VST3 构建说明](../extensions/codex-listen/README.md)，**只采用监听插件的构建、验证和安装步骤**。该页面的 MCP 启动示例供 15 使用。
 
-保留与客户端版本匹配的 16 源码目录。`client/codex_listen.py` 和 `client/gpt/` 由源码提供，普通 wheel 不含这两项。在 Codex 中替换原 16 服务的启动参数，并合入下面的环境变量。使用第一步的 Python 和 **`cubase16/client/codex_listen.py` 的绝对路径**。保留服务的其他设置，避免两个服务同时控制同一宿主。
+保留同一版源码下的 `client/codex_listen.py` 和 `client/gpt/`，虚拟环境目录使用上面的 `cubase16/.venv16`。在 `cubase16` 里运行下列命令。第一条输出是基础解释器，第二条是专用入口。把两条绝对路径填入下面的配置，保留原来的其他参数与环境变量。Windows 虚拟环境的启动器会多创建一层进程，使专用入口回到普通模式。下列配置直接启动基础解释器，只加载这个 16 环境的依赖。
+
+```powershell
+$base = & .\.venv16\Scripts\python.exe -I -c "import sys; print(sys._base_executable)"
+$base
+(Resolve-Path -LiteralPath .\client\codex_listen.py).Path
+```
 
 ```toml
 [mcp_servers.cubase16]
-command = '<ABSOLUTE_PATH_TO_16_PYTHON_EXE>'
-args = ['-I', '-B', '<ABSOLUTE_PATH_TO_CUBASE16_CLIENT_CODEX_LISTEN_PY>', '--profile', 'full']
+command = '<ABSOLUTE_PATH_TO_16_BASE_PYTHON_EXE>'
+args = ['-I', '-B', '-S', '<ABSOLUTE_PATH_TO_CUBASE16_CLIENT_CODEX_LISTEN_PY>', '--profile', 'full']
 
 [mcp_servers.cubase16.env]
 CUBASE_CODEX_LISTEN = 'opt-in-v1'
 ```
 
-需要由官方 Windows Codex 应用直接启动 Python，使用 full 配置，不传入 15 的通信目录。重连后在目标总线插入 Cubase Listen，先用 `audio_listen` 的 `action="status"` 确认来源，再用 `action="on"` 明确启用。采集完用 `action="off"` 关闭。返回标准模式时，恢复普通启动参数并移除上述启用变量。
+先重新连接 `cubase16`，确认标准工具之外还有 `audio_listen`。只想听已有文件时不需要插入插件。给 `media_preview(action="start", media_id=素材编号或本地WAV路径)`、`wav_export_verify(action="inspect", path=wav)` 或 `synth_patch` 的试听请求加 `delivery="audio"`，就能把音频发给支持音频内容的模型。`start_seconds`、`duration_seconds` 和 `gain_db` 只改变试听副本。建议先取 2–3 秒。默认本地播放不会把声音发给模型。只选择你愿意提供给所用模型的声音。
+
+轨上监听需要在目标总线插入 Cubase Listen。用 `audio_listen(action="status")` 核对来源，按需 `on`、`get`，结束后 `off`。在批次里显式给 `delivery="audio"` 才直接返回音频。仅支持官方 Windows Codex 应用直接启动的 full 专用入口。恢复普通模式时还原安装步骤里的普通解释器和参数，并移除启用变量。

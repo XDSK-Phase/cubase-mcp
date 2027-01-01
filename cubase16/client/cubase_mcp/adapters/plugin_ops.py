@@ -707,9 +707,7 @@ def set_plugin_parameters(
                 else:
                     slice_size = 1
 
-    for offset, item in enumerate(remaining):
-        if checkpoint is not None:
-            checkpoint()
+    def _one_wire(item):
         # plugin_surface.inc parses 1..8 hex digits as IEEE-754 float32 bits.
         bits_hex = struct.pack(">f", float(item.normalized)).hex()
         if instrument:
@@ -721,6 +719,32 @@ def set_plugin_parameters(
             wire = f"set_plugin_parameter:{native}:{slot}:{item.parameter_id}:{bits_hex}"
             if guard is not None:
                 wire += f":{guard}"
+        return wire
+
+    through = 0
+    pages = not use_native_batch and getattr(type(session), "parameter_page454", False)
+    for offset, item in enumerate(remaining):
+        if offset < through:
+            continue
+        if checkpoint is not None:
+            try:
+                checkpoint()
+            except (BridgeError, ModalDialogUp) as exc:
+                if not (pages and offset and through and exc.outcome == "not_submitted"
+                        and not exc.pending_batch):
+                    raise
+                result.update(busy=True, interrupted=True, automatic_retry_allowed=False, retryable=False)
+                return _missing_parameter_slice(result, remaining[offset:], 0, exc)
+        if pages and offset + 1 < len(remaining):
+            from ..core.host16_param_page454 import consume
+            count = consume(session, project, plugin_id, remaining, offset, checkpoint, result,
+                            _one_wire, _apply_one_reply, _missing_parameter_slice)
+            if count is None:
+                return result
+            if count:
+                through = offset + count
+                continue
+        wire = _one_wire(item)
         try:
             reply = _send(wire)
             if instrument and reply.get("deferred_pending") is True and type(reply.get("receipt_id")) is int:
@@ -2136,7 +2160,7 @@ def move_insert_slot(
     effective_mode = "move_to_empty" if frame[to_slot] == "0" else "reorder"
     if effective_mode == "reorder":
         desired = list_move_frame(frame, from_slot, to_slot)
-        native_ok = all(native_reorder_frame(frame, from_slot, to_slot, anchored) == desired for anchored in (False, True))
+        native_ok = all(native_reorder_frame(frame, from_slot, to_slot, anchored, getattr(session,"slot_count",16) if getattr(session,"modulators",False) is True else 16) == desired for anchored in (False, True))
         if not native_ok:
             # d54.1 g10: Cubase's own reorder pushes the plug-ins toward the nearest empty slot to the RIGHT of the
             # target (0 -> 1 of [A, B] gave [-, A, B]: no change in order), unless the target row is anchored. One rule
@@ -2147,6 +2171,7 @@ def move_insert_slot(
 
     op_name = "move_insert_slot_to_empty" if effective_mode == "move_to_empty" else "reorder_insert_slot"
     scope = (
+        ("section=Modulators:" if getattr(session,"modulators",False) is True else "") +
         f"{project.wire}:track_id={native}:from_slot={from_slot}:to_slot={to_slot}"
         f":expected_instances={','.join(frame)}"
     )
@@ -2235,16 +2260,16 @@ def list_move_frame(frame: Sequence[str], from_slot: int, to_slot: int) -> list[
     return after
 
 
-def native_reorder_frame(frame: Sequence[str], from_slot: int, to_slot: int, anchored: bool) -> list[str] | None:
+def native_reorder_frame(frame: Sequence[str], from_slot: int, to_slot: int, anchored: bool, width=16) -> list[str] | None:
     """Python copy of the bridge's reorder prediction (p0_insert_move_wire.hpp project(), occupied target)."""
     after = list(frame)
     after[from_slot] = "0"
     hole = from_slot
     if not anchored:
         hole = to_slot
-        while hole < 16 and after[hole] != "0":
+        while hole < width and after[hole] != "0":
             hole += 1
-        if hole == 16:
+        if hole == width:
             hole = to_slot - 1
             while hole >= 0 and after[hole] != "0":
                 hole -= 1
@@ -2270,11 +2295,11 @@ def empty_slot_moves(before: Sequence[str], desired: Sequence[str]) -> list[tupl
     if "0" not in current:
         return None
     while current != list(desired):
-        to = next((i for i in range(16) if current[i] == "0" and desired[i] != "0"), None)
+        to = next((i for i in range(len(current)) if current[i] == "0" and desired[i] != "0"), None)
         if to is not None:
             frm = current.index(desired[to])
         else:
-            frm = next(i for i in range(16) if current[i] != desired[i])
+            frm = next(i for i in range(len(current)) if current[i] != desired[i])
             to = current.index("0")
         steps.append((frm, to))
         current[to], current[frm] = current[frm], "0"
@@ -2286,7 +2311,8 @@ def empty_slot_moves(before: Sequence[str], desired: Sequence[str]) -> list[tupl
 def _reorder_by_empty_moves(session: MailboxSession, project: Project, channel_id: str, frame: list[str],
                             desired: list[str], from_slot: int, to_slot: int, mode: str,
                             checkpoint: Callable[[], None] | None) -> dict:
-    moves = empty_slot_moves(frame, desired)
+    width = session.slot_count if getattr(session,"modulators",False) is True else 16
+    moves = empty_slot_moves(frame[:width], desired[:width])
     steps: list[tuple[str, int, int]] | None = [("move_to_empty", a, b) for a, b in moves] if moves is not None else None
     route = "moves_into_empty_slots"
     if from_slot < to_slot:
@@ -2298,7 +2324,7 @@ def _reorder_by_empty_moves(session: MailboxSession, project: Project, channel_i
         for _, a, b in chain:
             want = list_move_frame(cur, a, b)
             chain_ok = (chain_ok and cur[a] != "0" and cur[b] != "0"
-                        and all(native_reorder_frame(cur, a, b, anch) == want for anch in (False, True)))
+                        and all(native_reorder_frame(cur, a, b, anch, width) == want for anch in (False, True)))
             cur = want
         if chain_ok and cur == desired and (steps is None or len(chain) <= len(steps)):
             steps, route = chain, "one_slot_upward_reorders"

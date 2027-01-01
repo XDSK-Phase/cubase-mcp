@@ -19,7 +19,7 @@ def page_size(value):
     raise ValueError("with_parameters accepts false (omit), a page size 1..256, or true/'all' for the first 256.")
 
 
-def _page(packet, plugin_id, limit, source):
+def _page(packet, plugin_id, limit, source, *, values16=False):
     """Keep native values, plain units, display text and any skipped SDK rows. No guessed displays."""
     count, rows = packet.get("parameter_count"), packet.get("parameters")
     gaps = packet.get("skipped_rows", [])
@@ -29,6 +29,7 @@ def _page(packet, plugin_id, limit, source):
         raise ValueError("Controller returned an incomplete parameter page.")
     n = min(count, limit)
     ids, missing = set(), set()
+    numbered, data_rows = [], []
     for gap in gaps:
         i = gap.get("index") if isinstance(gap, dict) else None
         if type(i) is not int or not 0 <= i < n or i in missing or not gap.get("skipped"):
@@ -39,12 +40,22 @@ def _page(packet, plugin_id, limit, source):
             raise ValueError("Controller did not identify a parameter.")
         pid, norm = row.get("id"), row.get("normalized")
         if (type(row.get("index")) is not int or row["index"] != i or type(pid) is not int
-                or not 0 <= pid <= 0xffffffff or pid in ids or row.get("known") is not True
-                or type(norm) not in (int, float) or not math.isfinite(norm) or not 0 <= norm <= 1):
-            raise ValueError("Invalid controller identity or normalized value in parameter page.")
+                or not 0 <= pid <= 0xffffffff or pid in ids or row.get("known") is not True):
+            raise ValueError("The controller returned an inconsistent parameter ID or index.")
         ids.add(pid)
+        if values16:
+            from . import parameter_data
+            if row.get("data") is True and row.get("value_why")==parameter_data.ERROR and norm is None:
+                data_rows.append(dict(id=pid,parameter_id=pid,index=i,title=row.get("title"),
+                                      normalized=None,data=True,value_why=row.get("data_why") or parameter_data.WHY))
+                continue
+        if type(norm) not in (int, float) or not math.isfinite(norm) or not 0 <= norm <= 1:
+            raise ValueError(f"Invalid normalized value for parameter {pid}.")
+        numbered.append({**row,"parameter_id":pid} if values16 else row)
     return {**packet, "plugin_id": plugin_id, "source": source, "offset": 0, "limit": limit,
-            "returned": len(rows), "has_more": n < count, "next_offset": n if n < count else None}
+            "parameters": numbered, "returned": len(numbered), "has_more": n < count,
+            "next_offset": n if n < count else None,
+            **({"data_parameters": data_rows} if data_rows else {})}
 
 
 def _metadata(session, project, plugin_id, limit):
@@ -91,7 +102,7 @@ def _read16(s, plugin_id, limit):
         with batch_scope.fresh_reads():
             head = param_display._head(s.project, plugin_id)
             r = host16_values.read(s, f"{head}:ids=all:offset=0:limit={limit}:steps=1")
-        return _page(r, plugin_id, limit, host16_values.OP)
+        return _page(r, plugin_id, limit, host16_values.OP, values16=True)
     finally:
         s.turn = saved
 
@@ -125,6 +136,8 @@ def attach(out, limit, *, session16=None, studio15=None):
     out["parameters"] = page
     detail = {"status": "partial" if page.get("skipped_rows") else "read",
               "source": page["source"], "returned": page["returned"], "parameter_count": page["parameter_count"]}
+    if page.get("data_parameters"):
+        detail["data_parameters_count"] = len(page["data_parameters"])
     if page.get("id") is not None:
         detail["request_id"] = str(page["id"])
     out["parameter_readback"] = detail

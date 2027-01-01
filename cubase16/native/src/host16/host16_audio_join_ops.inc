@@ -27,7 +27,7 @@ static bool resizable440(const ac::Frame& v,unsigned side) {
     if (!d.object || !c.object ||
         (!c.pointCount440 && !(warp435::linkedSide441(v,side) && aj::linear(c,side))) ||
         c.length>v.raw.length ||
-        c.px[0]!=0 || c.px[1]!=c.length || c.py[0]!=(side==aj::kOut?1:0) ||
+        c.px[0]!=0 || !aj::sameFadeEnd465(c.px[1],c.length) || c.py[0]!=(side==aj::kOut?1:0) ||
         c.py[1]!=(side==aj::kOut?0:1)) return false;
     // A retained slot or the other end cannot share the mutable duration.
     return c.object!=d.curve[1].object && c.object!=v.fade[1-side].curve[0].object &&
@@ -35,12 +35,23 @@ static bool resizable440(const ac::Frame& v,unsigned side) {
 }
 struct FadePlan { bool change[2]; bool lengthOnly440[2]; double length[2]; ac::Curve curve[2]; uintptr_t clear[2], finalCommand[2]; };   // length in source samples; 0 = no fade
 static FadePlan fadePlan[ac::kMaxTargets];
+static unsigned fadeLeading454=0;
+static bool changeGain454(unsigned i) {
+    return join.item[i].setGain && !ac::bits(ac::linearGain(join.item[i].gainDb),job.target[i].before.raw.gain);
+}
+static bool changeMute454(unsigned i) {
+    return join.item[i].setMute && join.item[i].mute!=((job.target[i].before.raw.flags&ac::kMuted)!=0);
+}
 static const char* fadesCheck() {
     failedItem = -1; memset(fadePlan, 0, sizeof(fadePlan)); bool any = false;
     for (unsigned s = 0; s < 2; ++s) { if (!fixedTarget(kFadeMake[s])) return failure(); if (!commandClassOk(aj::kFadeCommand[s])) return "audio_command_class_differs"; }
     for (unsigned i = 0; i < join.items; ++i) {
         const ac::Frame& v = job.target[i].before; const double scale = aj::secondsPerUnit(v);
         if (ac::linked(v)) return at(i, "fresh_unlocked_audio_event_without_crossfade_links_required");
+        if (changeGain454(i)||changeMute454(i)) {
+            if (v.raw.gain<0) return at(i,"stale_or_unqualified_audio_properties_target");
+            any=true;
+        }
         if (!(scale > 0)) return at(i, "exact_direct_audio_track_context_and_effective_sample_duration_required");
         for (unsigned s = 0; s < 2; ++s) {
             if (!join.item[i].set[s]) continue;
@@ -178,13 +189,24 @@ static const char* compareFadeSides436(unsigned i) {
 static const char* fadesCompare() {
     for (unsigned i = 0; i < join.items; ++i) {
         const Target& t = job.target[i]; const FadePlan& p = fadePlan[i];
-        if (const char* d = differenceById312(t.before, t.after, (p.change[0] ? ac::kFadeIn : 0u) | (p.change[1] ? ac::kFadeOut : 0u))) return at(i, d);
+        const bool gain=changeGain454(i), mute=changeMute454(i);
+        if (const char* d = differenceById312(t.before,t.after,(p.change[0]?ac::kFadeIn:0u) |
+                (p.change[1]?ac::kFadeOut:0u) | (gain?ac::kGain:0u) | (mute?ac::kMute:0u))) return at(i,d);
+        if (gain && !ac::bits(t.after.raw.gain,ac::linearGain(join.item[i].gainDb))) return at(i,"event_gain_differs_from_the_request");
+        if (mute && join.item[i].mute!=((t.after.raw.flags&ac::kMuted)!=0)) return at(i,"event_mute_differs_from_the_request");
         if (const char* reason436=compareFadeSides436(i)) return reason436;
     }
     return nullptr;
 }
-static const char* fadesQueue() { return queueFadeSet436(join.items); }
-static const char* fadesPrecommit() { return verifyFadeSet436(join.items,0); }
+static const char* fadesQueue() {
+    for (unsigned i=0;i<join.items;++i) {
+        const auto& row=join.item[i];
+        if (const char* why=queueLevel454(i,changeGain454(i),row.gainDb,changeMute454(i),row.mute)) return why;
+    }
+    fadeLeading454=job.commands;
+    return queueFadeSet436(join.items);
+}
+static const char* fadesPrecommit() { return verifyFadeSet436(join.items,fadeLeading454); }
 // P436. Shared W11 objects and submission. Do not acquire another aggregate.
 // The property planner clears the marker before the first row. Only a request
 // with a verified active fade uses fadePlan, after clearing all its own rows.
@@ -266,9 +288,10 @@ static uintptr_t fadePeer(const ac::Frame& v, bool next) {
     }
     return peer;
 }
-static void emitFades(FILE* f, const ac::Frame& v, bool slots = false) {   // 15 emitFades
+static void emitFades(FILE* f, const ac::Frame& v, bool slots = false, bool includeLevel = false) {   // 15 emitFades
     static constexpr const char* kSide[2] = {"in", "out"}; const double scale = aj::secondsPerUnit(v);
     fputs("{\"event_ref\":", f); emitRef(f, v.raw.event); fprintf(f, ",\"state_token\":\"%s\",\"crossfade_linked\":%s", v.token, jb(ac::linked(v)));
+    if (includeLevel) { fputc(',',f); a9::emitPropertyFields(f,v.raw); }
     fputs(",\"crossfade_next_ref\":", f); if (const auto peer = fadePeer(v, true)) emitRef(f, peer); else fputs("null", f);
     fputs(",\"crossfade_previous_ref\":", f); if (const auto peer = fadePeer(v, false)) emitRef(f, peer); else fputs("null", f);
     for (unsigned s = 0; s < 2; ++s) {
@@ -310,7 +333,8 @@ static void fadesMembers(FILE* f, bool submitted) {
     fputs(join.batch ? ",\"items\":[" : ",\"after\":", f);
     for (unsigned i = 0; i < join.items; ++i) {
         if (i) fputc(',', f);
-        if (!submitted) emitFades(f, job.target[i].before); else if (job.afterRead) emitFades(f, job.target[i].after); else fputs("null", f);
+        const bool combo=join.item[i].setGain||join.item[i].setMute;
+        if (!submitted) emitFades(f, job.target[i].before,false,combo); else if (job.afterRead) emitFades(f, job.target[i].after,false,combo); else fputs("null", f);
     }
     if (join.batch) fputc(']', f);
     // A curve command can be accepted without changing the duration. Use snapshots, never dereference old objects.

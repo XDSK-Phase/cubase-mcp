@@ -1,4 +1,4 @@
-"""Explicit Cubase 16 channel metering. No implicit playback, render, resume or seek back."""
+"""Explicit Cubase 16 channel and loudness metering. No implicit playback, render, resume or seek back."""
 from __future__ import annotations
 import time
 from . import cooperation as co
@@ -143,17 +143,108 @@ def _level_counts264(out, snaps):
             row["window_active"] = None
 
 
+class _Loudness482:
+    """The same H3 source as passive reads. A preflight or stopped frame never counts."""
+    def __init__(self,session,channels):
+        from . import host16_loudness as meter
+        self.meter=meter
+        self.channels=channels
+        self.frames=[]
+        self.base=meter.observe(session,passive=True,with_channels=channels)
+        self.ready=self._available(self.base)
+        self.failure=None if self.ready else self.base
+
+    @staticmethod
+    def _available(row):
+        return (row.get("availability")!="unavailable" and row.get("source")=="cubase_big_meter"
+                and bool(row.get("source_token")) and row.get("measurement_enabled") is True)
+
+    @staticmethod
+    def takeover(row,playing):
+        if row.get("transport_recording") is True:
+            return "recording_started"
+        # A stop/restart inside a meter poll still means a handoff even if the
+        # next transport sample happens to be back on the original timeline.
+        if (row.get("availability_reason")=="transport_changed_during_meter_read" or
+                row.get("source")=="cubase_big_meter" and
+                (row.get("transport_playing") is not playing or row.get("transport_recording") is not False)):
+            return "audition_transport_not_observed" if playing else "playback_changed_during_batch"
+
+    def sample(self,session):
+        opts={}
+        if getattr(self.meter,"PREVIOUS_METER",False):
+            opts["previous_meter"]=self.frames[-1] if self.frames else self.base
+        return self.meter.observe(session,passive=True,with_channels=self.channels,**opts)
+
+    def accept(self,row):
+        previous=self.frames[-1] if self.frames else self.base
+        if not self._available(row):
+            self.failure=row
+        elif (any(row.get(k)!=self.base.get(k) for k in
+                  ("project_id","source_token","meter_token","source_attribution","hold_on_stop"))
+              or (row.get("main_output") or {}).get("channel_id")!=
+                 (self.base.get("main_output") or {}).get("channel_id")
+              or any((row.get("native_diagnostics") or {}).get(k)!=
+                     (self.base.get("native_diagnostics") or {}).get(k)
+                     for k in ("output_count","vu_bus_distinct","main_output_issue"))):
+            self.failure={"availability":"unavailable","availability_reason":"loudness_source_changed",
+                          "request_id":row.get("request_id")}
+        elif (row.get("request_id")==previous.get("request_id") or
+              row["observation_start_ms"]<previous["sample_timestamp_ms"]):
+            self.failure={"availability":"unavailable","availability_reason":"loudness_frame_not_fresh",
+                          "request_id":row.get("request_id")}
+        else:
+            self.frames.append(row)
+            return
+        # Drop the series, never join two sources or try a second preparation.
+        self.ready=False
+        self.frames.clear()
+
+    def publish(self,out,start,seconds,interval):
+        from ..facade import compact_meters
+        if self.frames:
+            data={"master_loudness":self.frames[-1]}
+            self.meter.finish(data,self.frames,interval)
+            row=data["master_loudness"]
+            if data.get("witness"):
+                out["witness"]=data["witness"]
+                out["moving"]=bool(out.get("moving") or data["witness"]["live_movement_confirmed"])
+        else:
+            row=self.failure
+        answer=compact_meters({"master_loudness":row})
+        self.meter.compact(answer,row)
+        main=answer["main"]
+        main["samples_observed"]=len(self.frames)
+        if "meter_startup" in self.base:
+            main["meter_startup"]=self.base["meter_startup"]
+        if self.frames:
+            peak=max((x["momentary_lufs"] for x in self.frames if x["momentary_lufs"] is not None),default=None)
+            main["max_momentary_lufs"]=round(peak,2) if peak is not None else None
+        unavailable=out.setdefault("meter_unavailable",{})
+        if "main" in answer.get("meter_unavailable",{}):
+            unavailable["main"]=answer["meter_unavailable"]["main"]
+        else:
+            unavailable.pop("main",None)
+        if not unavailable:
+            del out["meter_unavailable"]
+        out.update({k:answer[k] for k in ("main","master_loudness_issue","main_output") if k in answer})
+        out["master_loudness_audit_only"]=row.get("audit_only",False)
+        out["live_lufs_supported"]=row.get("live_lufs_supported",False)
+        out["main_explicit_measurement"]=live._main_range_hint(start,seconds)
+        if "mix_diagnosis" in out:
+            out["mix_diagnosis"]["master"]=dict(evaluated=False,availability=row["availability"],
+                reason=("meter_input_not_verified_as_main" if self.frames else row["availability_reason"]),
+                hint=row.get("hint") or row.get("source_note") or "Use range_loudness to measure this mix interval.")
+
+
 def audition(view,scope,*,channel=None,offset=0,limit=32,samples=1,sample_interval_ms=250,
              target_profile=None,compact=False,play_from=None,play_seconds=None,checkpoint=None,offline_fallback=True,_group_range=None):
     from ..facade import audition_summary,compact_meters,_meter_coverage,diagnose_mix_meters,audition_meters_for_diagnosis
     if play_from is None or play_seconds is None:
         raise ValueError("Give play_from and play_seconds together.")
-    if scope not in ("channels","both"):
-        raise ValueError(
-            "Live audition with play_from/play_seconds supports scope='channels' or scope='both' (not 'master_loudness'). "
-            "Use scope='range_loudness' with play_from and play_seconds for offline BS.1770 LUFS/True Peak, "
-            "or call scope='master_loudness' without play_from/play_seconds while Cubase is playing with Meter/Loudness open."
-        )
+    if scope not in ("channels","both","master_loudness"):
+        raise ValueError("Use channels, master_loudness or both for live metering.")
+    channels=scope!="master_loudness"
     if type(samples) is not int or not 1<=samples<=3:
         raise ValueError("samples must be 1..3.")
     asked_seconds=float(play_seconds)
@@ -192,13 +283,31 @@ def audition(view,scope,*,channel=None,offset=0,limit=32,samples=1,sample_interv
             return _stop_problem("audition_transport_not_observed",project)
         target=view._positions_seconds(session,project,[play_from],None)[0]
         # Resolve the channel and prime the page while still stopped, not on a possibly changed project.
-        first=live.meters(session,scope,channel=channel,offset=offset,limit=limit,checkpoint=checkpoint,_passive=False)
-        initial=first.get("channel_meters",first)
+        first=(live.meters(session,"channels",channel=channel,offset=offset,limit=limit,checkpoint=checkpoint,
+                           _passive=False) if channels else {"channels":[]})
+        initial=first
         keys=_ids(initial)
         specific=initial["channels"][0] if channel is not None and len(keys)==1 else {}
         missing=specific.get("role") in ("GroupChannel","FxChannel")
-        if not keys:
+        if channels and not keys:
+            if scope=="both":
+                # Preserve the previous empty-page shape. No preparation or transport change.
+                from .host16_loudness import observe
+                first={"project_id":project.id,"read_only":True,"channel_meters":first,
+                       "master_loudness":observe(session,passive=False)}
+                _meter_coverage(first,channel,offset,limit)
             return {**first,"audition":{"stage":"empty_page","play_sent":False,"stop_sent":False}}
+        meter=None
+        if scope!="channels":
+            meter=_Loudness482(session,channels)
+            changed=meter.takeover(meter.base,False)
+            if changed:
+                return _stop_problem(changed,project)
+            if not channels and not meter.ready:
+                denied={"status":"partial","project_id":project.id,
+                        "audition":{"stage":"master_unavailable","play_sent":False,"stop_sent":False}}
+                meter.publish(denied,play_from,play_seconds,interval)
+                return denied
         if turn and turn.takeover:
             return _stop_problem(turn.takeover,project)
         try:
@@ -244,7 +353,9 @@ def audition(view,scope,*,channel=None,offset=0,limit=32,samples=1,sample_interv
             with view.mailbox.session() as session:
                 if not p.same_project(session.project):
                     break
-                ch=live.meters(session,"channels",channel=channel,offset=offset,limit=limit,checkpoint=checkpoint)
+                ch=(live.meters(session,"channels",channel=channel,offset=offset,limit=limit,checkpoint=checkpoint)
+                    if channels else {"channels":[]})
+                master=meter.sample(session) if meter and meter.ready else None
                 sent=time.monotonic()
                 frame=session.call("inspect_transport_playback:play:"+project.wire,defer=False)
                 received=time.monotonic()
@@ -265,6 +376,12 @@ def audition(view,scope,*,channel=None,offset=0,limit=32,samples=1,sample_interv
                 p.observe({**frame,"after":{**frame["after"],**frame["playback_anchor"]}},project,sent)
                 if p.interrupted:
                     break
+                if master is not None:
+                    changed=meter.takeover(master,True)
+                    if changed:
+                        p.interrupt(changed)
+                        break
+                    meter.accept(master)
                 last=sample
                 if _ids(ch)!=keys:
                     problem="meter channels changed between samples"
@@ -286,7 +403,7 @@ def audition(view,scope,*,channel=None,offset=0,limit=32,samples=1,sample_interv
             latest_start=min(latest_start,received-age)
             now=time.monotonic()
             elapsed=max(age,now-latest_start)
-            if slot>=n-1 or elapsed>=play_seconds:
+            if slot>=n-1 or elapsed>=play_seconds or (not channels and not meter.ready):
                 break
             slot=max(slot+1,int(elapsed*(n-1)/play_seconds)+1)
             due=min(play_seconds,slot*play_seconds/(n-1))
@@ -326,14 +443,14 @@ def audition(view,scope,*,channel=None,offset=0,limit=32,samples=1,sample_interv
         row.update(channel_id=key, name=names.get(key))
         if channel is not None and names.get(key):
             row["channel"]=names[key]
-    if scope=="both":
-        out["master_loudness_issue"]=first["master_loudness"]["availability_reason"]
-        out["master_loudness_audit_only"]=True
-        out["live_lufs_supported"]=False
-        out["main_explicit_measurement"]=live._main_range_hint(play_from,play_seconds)
     if target_profile is not None:
+        # Only channels are resolved here. No Main-bus diagnosis from meter history.
         out["mix_diagnosis"]=diagnose_mix_meters(target_profile=profile,**audition_meters_for_diagnosis(out))
         out["target_profile_used"]=profile
+    if meter:
+        meter.publish(out,play_from,play_seconds,interval)
+        if not channels and not meter.ready:
+            out["status"]="partial"
     _meter_coverage(out,channel,offset,limit)
     aud={"from":play_from,"seconds":play_seconds,"snapshots_taken":len(snaps),"interval_ms":interval,**p.detail()}
     # Host observations bracket meter polls, not audio samples or Stop.

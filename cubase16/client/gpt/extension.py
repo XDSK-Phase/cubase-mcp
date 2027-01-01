@@ -15,6 +15,7 @@ def attach(server,studio,active,workers):
     from . import capture
     capture.set_binding(lambda:_binding(studio))
     # Waiting for a new cycle does not own CubaseAgentServer's mailbox gate.
+    from . import preview
     dispatch=server.call_tool
     async def call(name,arguments,context=None):
         if name=="audio_listen":
@@ -24,11 +25,15 @@ def attach(server,studio,active,workers):
             # A null reference from a repeated on must not become explicit off.
             if isinstance(args,dict) and "if_owned" in args and args["if_owned"] is None:
                 args={**args,"if_owned":""}
-            if nested and isinstance(args,dict) and args.get("action") in ("phrase","ab","get") and args.get("delivery","audio")=="audio":
-                # Nested batches retain structured content only.
+            if (nested and isinstance(args,dict) and args.get("action") in ("phrase","ab","get")
+                    and args.get("delivery","audio")=="audio"
+                    and ("delivery" not in args or not preview.collecting())):
+                # Preserve legacy nested file delivery unless audio was requested explicitly.
                 args={**args,"delivery":"file"}
             result=await MCPServer.call_tool(server,name,args,context)
             payload=result.structured_content
+            if nested and isinstance(payload,dict):
+                preview.collect_live(result, payload)
             if isinstance(payload,dict) and (nested or (args or {}).get("action")=="phrase"):
                 payload["ok"]=payload.get("status")=="ok"
                 if not payload["ok"]:
@@ -55,7 +60,7 @@ def attach(server,studio,active,workers):
             end_ppq:float|None=None,start_seconds:float|None=None,end_seconds:float|None=None,
             start:str|float|dict|None=None,end:str|float|dict|None=None,ranges:list[dict]|None=None,
             preroll_seconds:float|None=None,match_loudness:bool=False,if_owned:str|None=None)->CallToolResult:
-        """Codex live tap. Insert Cubase Listen once. status lists exact channel names/IDs; on/off per source. If on says acquired_here=true, release with off on that source ID and if_owned=the returned release_id. Repeated on preserves existing capture and grants no release ID. cursor is for audio reads only. An unconditional off can stop another session. get recent seconds (4), last completed bars, cycle=true, or [start_ppq,end_ppq) in VST3 project quarter notes (not ticks), latest uninterrupted pass only. after=cursor waits up to wait_seconds for a newer end (whole_after=true for clean starts after a change); max_age=null allows stopped history. pin=A delivery=pin holds A in RAM. pin=B delivery=pair returns both now. ab recalls both. Audio is stereo float WAV. delivery=meter on get, phrase or ab returns raw tap levels only. ab + meter compares pinned A/B (raw_b_minus_a) without playback or WAV. match_loudness previews stereo audition gains in this mode. tap_meter has integrated LUFS for the requested window, ungated momentary and short-term LUFS at the end (need 0.4 and 3 seconds), sample peak and oversampled true peak when available. This is independent of the native Main meter. delivery=file for clients without audio blocks. get also accepts absolute start_seconds/end_seconds and never changes transport. phrase starts stopped Cubase once per continuous region, stops and returns the cursor. Active cycle is paused then restored. Enable with on first. Use start="59:2",end="63:4" (or seconds, PPQ pair, or ranges=[{"start":12,"end":14}, ...] using any of these pairs per item), preroll_seconds=.25 by default. Replies in input order. wait_seconds adds startup slack (default 5). Use phrase directly for audio, or delivery=file inside cubase_batch. phrase accepts pin=A with delivery=pin, then pin=B with delivery=pair for identical ranges. Pair order A1 B1 A2 B2, batch delivers WAV paths. Optional match_loudness=true with pair or ab attenuates playback copies per aligned pair only. Pins stay raw until off. Check loudness_matched (silence, short clip metric reported)."""
+        """Codex live tap. In cubase_batch, explicitly request delivery='audio' for audio blocks. Omitted delivery in a batch keeps local files. Insert Cubase Listen once. status lists exact channel names/IDs; on/off per source. If on says acquired_here=true, release with off on that source ID and if_owned=the returned release_id. Repeated on preserves existing capture and grants no release ID. cursor is for audio reads only. An unconditional off can stop another session. get recent seconds (4), last completed bars, cycle=true, or [start_ppq,end_ppq) in VST3 project quarter notes (not ticks), latest uninterrupted pass only. after=cursor waits up to wait_seconds for a newer end (whole_after=true for clean starts after a change); max_age=null allows stopped history. pin=A delivery=pin holds A in RAM. pin=B delivery=pair returns both now. ab recalls both. Audio is stereo float WAV. delivery=meter on get, phrase or ab returns raw tap levels only. ab + meter compares pinned A/B (raw_b_minus_a) without playback or WAV. match_loudness previews stereo audition gains in this mode. tap_meter has integrated LUFS for the requested window, ungated momentary and short-term LUFS at the end (need 0.4 and 3 seconds), sample peak and oversampled true peak when available. This is independent of the native Main meter. delivery=file for clients without audio blocks. get also accepts absolute start_seconds/end_seconds and never changes transport. phrase starts stopped Cubase once per continuous region, stops and returns the cursor. Active cycle is paused then restored. Enable with on first. Use start="59:2",end="63:4" (or seconds, PPQ pair, or ranges=[{"start":12,"end":14}, ...] using any of these pairs per item), preroll_seconds=.25 by default. Replies in input order. wait_seconds adds startup slack (default 5). Use phrase directly for audio, or delivery=file inside cubase_batch. phrase accepts pin=A with delivery=pin, then pin=B with delivery=pair for identical ranges. Pair order A1 B1 A2 B2, batch delivers WAV paths. Optional match_loudness=true with pair or ab attenuates playback copies per aligned pair only. Pins stay raw until off. Check loudness_matched (silence, short clip metric reported)."""
         from .listen import handle,reply
         from ..cubase_mcp.server import _IN_BATCH
         if if_owned is not None and action!="off":
@@ -117,6 +122,7 @@ def attach(server,studio,active,workers):
             if start_ppq is not None or start_seconds is not None:
                 ppq_source=tuple(result.structured_content[k] for k in ("id","generation","label_version","sample_rate"))
             await asyncio.sleep(min(.08,max(0,until-time.monotonic())))
+    preview.install(server,studio)
     return server
 def shutdown():
     listen=sys.modules.get(__package__+".listen")

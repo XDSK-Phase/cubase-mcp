@@ -20,6 +20,10 @@ static const char* readSlotIdentity(const Target& t,bool instrument,SlotIdentity
         (!t.strip && ::host16_slot_kind::strip(static_cast<uint32_t>(id.mode),category)) ||
         !rdv(t.slotNode+mf::kSlotEffect,current) || current!=t.effect)
         return "slot_effect_changed";
+    id.modulator=t.modulator;
+    if (t.modulator && (instrument || t.strip || vt!=state.base+mf::kInternalEffectVt0 ||
+        !::host16_slot_kind::modulator(static_cast<uint32_t>(id.mode),category)))
+        return "modulator_slot_role_changed";
     if (!instrument && !pl::pin(t.slotNode,pl::facts::InsertDevice)) return "insert_slot_device_getter_unqualified";
     if (!instrument && vt==state.base+mf::kExternalEffectVt0) {id.hardware=true;return nullptr;}
     const bool eq=t.strip && vt==state.base+host16::strip::kEqVt0;

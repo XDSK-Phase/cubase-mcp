@@ -121,6 +121,9 @@ def modulator_status(chain: dict) -> dict:
         sidechain = "unknown"  # An older bridge may only report insert support.
     return {"read": word("modulation_read_v1"), "connect": connect, **({"connect_parts": parts} if len(set(parts.values())) > 1 else {}), "load": word("modulator_slots_v1"),
             "parameters": parameters, "sidechain": sidechain,
+            "move": word("modulator_slot_move_v1"),
+            "curve": _modulator_preset_status(chain, flags),
+            "script": _modulator_preset_status(chain, flags),
             **({"apply_preset": _modulator_preset_status(chain, flags)} if "sdk_modulator_apply_v1" in flags else {})}
 
 
@@ -206,8 +209,9 @@ def advertised_features(chain: dict, *, trial: bool | None = None) -> dict:
                                "smf_export_instrument", "smf_export_linear", "smf_import", "create", "host_verified"),
     }
     extra_flags = {
-        "audio_event_features": ("part_child_properties", "bounds_write_token"),
-        "midi_features": ("creation_binding_v1", "edit_context_v1", "shared_follow_v1", "row_page_v1", "lane_page_v1"),
+        "audio_event_features": ("part_child_properties", "part_child_replace_clip", "bounds_write_token"),
+        "midi_features": ("creation_binding_v1", "edit_context_v1", "shared_follow_v1", "row_page_v1", "lane_page_v1",
+                          "editor_event_marks_v1", "native_strum_settings_v1"),
         "midi_part_features": ("cooperative_part_move",),
         "plugin_lifecycle": ("selection_service_observation_v1", "setfx_observation_v1", "setfx_occupied_insert_v1"),
         "mixer_write": ("routing_assign_open", "routing_prepare_open", "mix_frames_v1", "write_on_gesture_v1",
@@ -222,7 +226,7 @@ def advertised_features(chain: dict, *, trial: bool | None = None) -> dict:
                              "project_save_v1", "headless_audio_export_v1", "render_in_place_v1",
                              "audio_event_edit_v1", "wav_import_v1", "wav_preflight_v1",
                              "part_stretch_control_v1", "registered_history_owner_v1", "mixer_channel_meters_v1",
-                             "master_loudness_v1", "existing_loudness_observation_v1",
+                             "master_loudness_v1", "existing_loudness_observation_v1", "native_meter_start_v1",
                              "project_row_frame_v1", "chord_item_identities_v1", "arranger_order_v1", "track_channel_map_v1", "automation_point_rows_v1", "automation_curves_v1",
                              "automation_points_inline_curves_v1", "automation_mixed_curves_v1",
                              "automation_plugin_lane_create_v1", "automation_track_channel_v1",
@@ -237,6 +241,7 @@ def advertised_features(chain: dict, *, trial: bool | None = None) -> dict:
                              "command_dispatch_v1", "midi_track_io_set_v1", "midi_output_routing_set_v1",
                              "midi_instrument_bindings_v1",
                              "part_resize", "part_resize_right_normal_v1", "part_slip", "part_stretch", "part_glue_v1", "part_shared_copy_v1", "part_split", "part_select", "clip_select_v1",
+                             "native_copy_paste_v1", "native_duplicate_tracks_v1",
                              "transaction_v1", "retain_v1"),
         "plugin_features": ("sdk_modulator_apply_v1", "modulator_slots_v1", "modulator_parameters_v1", "modulator_parameters_read_v1", "modulation_read_v1",
                             "modulation_add_v1", "modulation_set_v1", "modulation_remove_v1",
@@ -375,7 +380,8 @@ def status_capabilities16(raw: dict) -> dict:
     put("midi_part_shared_copy", flag(pr,"part_shared_copy_v1"))
     put("smf_headless_io", flag(part,"smf_import"), flag(part,"smf_export"))
     copy(mid, {"note_expression_read": "expression_points", "strum_read": "strum",
-               "strum_editor": "strum_editor_v1", "midi_shared_follow": "shared_follow_v1"})
+               "strum_editor": "strum_editor_v1", "midi_shared_follow": "shared_follow_v1",
+               "native_strum_settings": "native_strum_settings_v1"})
     # Do not infer an expression writer from a successful per-note census.
     batch = both(flag(pr,"midi_batch_edit_v1"), flag(mid,"edit_acquisition_confirmed"))
     put("midi_edit_delete", batch)
@@ -390,6 +396,7 @@ def status_capabilities16(raw: dict) -> dict:
     put("mixer_channel_meters", flag(pr,"mixer_channel_meters_v1"))
     put("master_loudness", flag(pr,"master_loudness_v1"))
     put("existing_loudness_observation", flag(pr,"existing_loudness_observation_v1"))
+    put("native_meter_start", flag(pr,"native_meter_start_v1"))
     slots = both(flag(mix,"compiled"), flag(mix,"slot_identity_v1"))
     for key in ("insert_slot_bypass", "insert_slot_power"):
         put(key, slots)
@@ -999,8 +1006,19 @@ def _marked_fields298(entry):
                 selection_part_source=entry["selection_part_source"], active_editor_verified=False)
 
 
+def _editor_fields476(entry):
+    from .host16_score import editor_marks476
+    if editor_marks476(entry):
+        return dict(selection_source=entry["editor_source"], current_context_index=None,
+                    editor_view_verified=False, active_editor_verified=False)
+    return {}
+
+
 def _editor_read_hint(frame: dict) -> str:
     reason = frame.get("error") or frame.get("reason")
+    if reason in ("no_midi_part_selected", "multiple_midi_parts_selected"):
+        return ("For the Lower Zone select one MIDI Part in the Project and mark events in that Part. "
+                "For a read by Part ID use scope='part_selection'.")
     if reason == "no_current_piano_editor_for_active_project":
         return ("The selection is unknown. A Key Editor in the Lower Zone may not be detected. "
                 "Use the upper-right arrow to open the Key Editor in a separate window, "
@@ -1010,8 +1028,8 @@ def _editor_read_hint(frame: dict) -> str:
         return ("More than one editor binding matched. The selection is unknown. "
                 "Keep a single Key Editor for this project with the intended Part active.")
     if reason == "requested_part_not_current_in_key_editor":
-        return ("The requested Part differs from the active Key Editor Part. "
-                "Activate the intended Part and check its selection before using editor_selection.")
+        return ("The requested Part does not match the current event selection. "
+                "Check the active Key Editor Part or the single selected Project Part for the Lower Zone.")
     if reason in ("editor_project_changed", "editor_context_changed_during_read", "editor_window_list_changed"):
         return "The active project or editor changed. Recheck the project, Part and selection."
     return "Open the Key Editor with the intended MIDI Part active, or use scope='part'."
@@ -1088,6 +1106,36 @@ def _part_entry(reply: dict, ref: str, only: ReadChainOnly) -> tuple[dict, list[
         from .host16_midi_details import merge
         events = merge(entry, events)
     return entry, events, origin
+
+
+def _note_points485(entry, row, note):
+    """Only direct values from this detail row. Never turn omitted rows into zero points."""
+    from .host16_part_tools import point_ticks485
+    snap=note.get("expression_snapshot")
+    data=row.get("direct_expression_rows")
+    if (row.get("note_expression") is not True or row.get("event_id")!=note.get("id")
+            or not isinstance(snap,dict) or snap.get("complete") is not True
+            or not isinstance(data,list) or not data or type(snap.get("points_seen")) is not int
+            or len(data)>snap["points_seen"]):
+        return
+    base=(entry.get("time_base") or {}).get("value")
+    seen,streams,points={note["id"]},set(),[]
+    for item in data:
+        if not isinstance(item,list) or len(item)!=5:
+            return
+        child,stream,param,pos,value=item
+        if (not all(isinstance(i,str) and _HEX.fullmatch(i) and int(i,16) for i in (child,stream))
+                or child==stream or child in seen or child in streams or stream in seen
+                or type(param) is not int or not 0<=param<=0xffffffff
+                or not _num(pos) or not _num(value) or not 0<=value<=1):
+            return
+        seen.add(child)
+        streams.add(stream)
+        points.append(dict(note_id=note["id"],point_id=child,stream_id=stream,parameter_id=param,
+                           stored_native_position=pos,normalized_value=value,
+                           **point_ticks485(note.get("project_start_tick"),pos,entry.get("time_source"),base)))
+    note["expression_snapshot"]=dict(snap,value_points=points,formal_time_available=False,
+                                     value_points_scope="direct_native_note_changes")
 
 
 def _tick(value):
@@ -1375,10 +1423,12 @@ def scoped_events(session, only, project, ref, node, tree, scope, extra):
             raise BridgeError("Selection marks and MIDI rows did not match the same Part. The selection is unknown.",
                               outcome="not_submitted", request_id=reply.get("id"))
     if editor:
+        from .host16_score import MARKS476, editor_marks476
         selected = entry.get("selected_event_ids")
         ids = [r["event_id"] for r in rows]
         if (entry.get("selection_scope") != "editor_selection" or entry.get("editor_selection_complete") is not True
                 or entry.get("editor_root") != project.root or entry.get("editor_part_id") != ref
+                or (entry.get("editor_source") == MARKS476 and not editor_marks476(entry))
                 or not isinstance(selected, list) or selected != ids or len(set(ids)) != len(ids)):
             raise BridgeError("Cubase did not verify the editor selection with the MIDI snapshot.",
                               outcome="not_submitted")
@@ -1473,6 +1523,8 @@ def midi_read(session: MailboxSession, only: ReadChainOnly, part: str | None, *,
                 item["controller_name"] = name
         if details.available(only):
             details.enrich(r, item)
+            if detail and kind=="note" and "direct_expression_rows" in r:
+                _note_points485(entry, r, item)
             if kind == "cc":
                 item["muted"] = r["muted"]
         events.append(item)
@@ -1496,6 +1548,7 @@ def midi_read(session: MailboxSession, only: ReadChainOnly, part: str | None, *,
         raw.update(_marked_fields298(entry))
     elif scope == "editor_selection":
         raw["selection_scope"] = scope
+        raw.update(_editor_fields476(entry))
     if kind == "note":
         raw.update(notes=events, note_count=len(events))
         if page310:
@@ -1600,7 +1653,7 @@ def _page_bounds(session, only, refs, tempo, *, optional=False, project=None, no
 
 
 def arrangement_read(session: MailboxSession, only: ReadChainOnly, tracks: list[str] | None, offset: int,
-                     limit: int):
+                     limit: int, *, event_ids=None):
     """(page, grid, tempo): the arrangement page in the 15 item shape (the facade adds positions / at exactly as on
     15). MIDI parts of every track (nested), audio events and audio parts when the bridge lists them."""
     project = observe_project(session, only)
@@ -1641,6 +1694,9 @@ def arrangement_read(session: MailboxSession, only: ReadChainOnly, tracks: list[
                                  f"name: {names}.")
             chosen.update(hits)
         clips = [c for c in clips if c[1]["parent_event_ref"] in chosen]
+    if event_ids is not None:
+        from .arrangement486 import targets
+        clips,missing_ids=targets(clips,project,event_ids)
     page = clips[offset:offset + limit]
     # Only an audio-bearing page needs the detailed capture. A single selected
     # track can use the bridge's existing owner filter for events AND Parts.
@@ -1651,11 +1707,14 @@ def arrangement_read(session: MailboxSession, only: ReadChainOnly, tracks: list[
     if need_audio:
         from .host import HEX_HANDLE
         flags = (only.status.get("read_chain") or {}).get("audio_features") or {}
-        if tracks is not None and len(chosen)==1 and flags.get("details") is True:
-            ref = next(iter(chosen))
+        scopes=chosen if tracks is not None else ()
+        if event_ids is not None:
+            scopes={n["parent_event_ref"] for kind,n in page if kind in ("audio_event","audio_part")}
+        if len(scopes)==1 and flags.get("details") is True:
+            ref = next(iter(scopes))
             if isinstance(ref,str) and HEX_HANDLE.fullmatch(ref):
                 capture_track = ref
-        if len(page) < len(clips):
+        if event_ids is not None or len(page) < len(clips):
             from .host16_audio import sample
             wanted = {node["event_ref"] for kind,node in page if kind == "audio_event"}
             audio_events, audio_parts, audio_why = sample(session, project, only, track=capture_track, _page_refs=wanted)
@@ -1750,6 +1809,11 @@ def arrangement_read(session: MailboxSession, only: ReadChainOnly, tracks: list[
            "next_offset": offset + len(page) if more else None, "items": items,
            "unavailable_on_build": _unavailable(only, names, why)}
     from .host16_features import annotate_stack_items
+    if event_ids is not None:
+        out.update(requested_event_count=len(event_ids),missing_event_ids=missing_ids,
+                   event_order="unique requested IDs, then offset/limit")
+        if missing_ids:
+            out["event_id_note"]="IDs not found in this track scope. Check project and track, or use audio_event_read for Audio Part children."
     annotate_stack_items(tree, items, out)
     from .host16_stack_filters import annotate as annotate_filters
     annotate_filters(session.call, project, only, tree, out)
@@ -2484,6 +2548,19 @@ def project_overview(session: MailboxSession, only: ReadChainOnly, *, identity_o
         except BridgeError as exc:
             why["mixer"] = str(exc)
             names.append("mixer")
+            if include_inserts:
+                # Skip a join only when its mixer inputs are definitely unavailable.
+                # Leave ambiguous receipts and identity changes on their original path.
+                from .host16_context import _same_source
+                from .host16_outcomes import uncertain
+                raw = getattr(exc, "native_reply", None)
+                if (exc.outcome == "not_submitted" and not exc.pending_batch
+                        and (not raw or (_same_source(project, raw) and not uncertain(raw)
+                            and not any(raw.get(k) for k in ("pending_batch", "receipt_pending", "pending_receipt",
+                                                              "active_project_changed", "session_changed"))))):
+                    include_inserts = False
+                    names.extend(("inserts", "insert_scope_census"))
+                    why["inserts"] = why["insert_scope_census"] = "No mixer channel inventory. Slot counts were not read."
         if include_inserts:
             paged = _scopes(session, project, only)
             scopes = paged[0] if paged is not None else None

@@ -5,8 +5,8 @@ other than the project's, before writing anything), so a sample the search offer
 it itself into the project's Audio folder and imports that copy; the source file is only read.
 
 Reads RIFF/WAVE PCM 8/16/24/32-bit, IEEE float 32/64-bit and WAVE_FORMAT_EXTENSIBLE with either sub-format.
-Resampling: scipy.signal.resample_poly (polyphase, Kaiser window) when scipy is installed; otherwise the conversion is
-refused with a plain reason (nothing is written).
+Resampling uses a centered Kaiser polyphase filter. Short sample swaps use a bounded NumPy
+kernel. Other conversions use scipy.signal.resample_poly.
 """
 
 from __future__ import annotations
@@ -168,7 +168,7 @@ def free_path(folder: Path, stem: str, suffix: str = ".wav") -> Path:
     return cand
 
 
-def convert_wav(src: str | os.PathLike, dest_folder: str | os.PathLike, *, rate: int | None = None, wide: bool = False) -> dict:
+def convert_wav(src: str | os.PathLike, dest_folder: str | os.PathLike, *, rate: int | None = None, wide: bool = False, short_samples: bool = False) -> dict:
     """Write a bridge-compatible copy of `src` (at `rate` when given) into dest_folder; returns what was done.
 
     Mono/stereo only (Cubase's headless import takes no more channels). Raises WavFormatError/ImportError with a plain
@@ -190,12 +190,18 @@ def convert_wav(src: str | os.PathLike, dest_folder: str | os.PathLike, *, rate:
         except ImportError as exc:  # pragma: no cover - depends on the install
             raise ImportError("WAV conversion needs numpy, which is not installed") from exc
         if to_rate != h["sample_rate"]:
-            try:
-                from scipy.signal import resample_poly
-            except ImportError as exc:  # pragma: no cover - depends on the install
-                raise ImportError("sample-rate conversion needs scipy, which is not installed") from exc
             g = gcd(to_rate, h["sample_rate"])
-            resample = (resample_poly, to_rate // g, h["sample_rate"] // g)
+            up, down = to_rate // g, h["sample_rate"] // g
+            if short_samples:
+                from . import wav_short
+            if short_samples and wav_short.fits(frames, up, down):
+                resample = (wav_short.polyphase, up, down)
+            else:
+                try:
+                    from scipy.signal import resample_poly
+                except ImportError as exc:  # pragma: no cover - depends on the install
+                    raise ImportError("sample-rate conversion needs scipy, which is not installed") from exc
+                resample = (resample_poly, up, down)
     folder = Path(dest_folder)
     folder.mkdir(parents=True, exist_ok=True)
     fmt = _FLOAT if wide and h["format"] == "float" else _PCM

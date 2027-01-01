@@ -7,7 +7,7 @@
 //       complete_signal_path|complete_signal_path_master_fx:events=separate:sample_format=32f:mute_source_events=0|1:
 //       output_dir_hex=<utf8 hex>:range=full_source
 //       = the 15 p0_rip_headless chain on 16 (addresses: host16_project_profile.hpp, rows p.rip.*, generated from the exe FILE):
-//         eligible(track) -> default format == 5 -> detached RenderOptions -> source prep over the track's audio events / parts
+//         eligible(track) -> default format == 5 -> detached RenderOptions -> source prep over the track events / Parts
 //         -> flags (re-import results, mute sources) and render type, read back -> output folder (FNPath, directory kind), read
 //         back -> submit(label, options): ONE entry "Embedded Render Service" in the project history -> destructors.
 //       Verified by memory and disk, never by the return value alone: the new top entry (applied, the stock label, no redo),
@@ -66,7 +66,17 @@ static bool trackRows(uintptr_t root, std::vector<Row>& rows, const char*& why, 
             rows.push_back(std::move(r));
         } else if (events && n.kind == tr::Kind::Element && tr::parentRef(n) == source) {
             const auto elem = tr::tp::kElementClasses[n.cls].elem;
-            if (elem != tr::tp::Elem::AudioEvent && elem != tr::tp::Elem::AudioPart) continue;
+            const auto& parent=tr::nodeAt(tr::S(),tr::parentIndex(n));
+            if (parent.kind!=tr::Kind::Track) continue;
+            const char* role455=tr::shortClass(parent);
+            if (!role455) continue;
+            if (!strcmp(role455,"MAudioTrackEvent")) {
+                if (elem != tr::tp::Elem::AudioEvent && elem != tr::tp::Elem::AudioPart) continue;
+            } else {
+                if (strcmp(role455,"MInstrumentTrackEvent") && strcmp(role455,"MMidiTrackEvent")) continue;
+                if (elem!=tr::tp::Elem::MidiPart) continue;
+                if (!mr::isPartEvent(n.obj)) { why="render_source_midi_part_changed"; return false; }
+            }
             events->push_back(n.obj);
             if (length && n.geometry && std::isfinite(n.g[1]) && n.g[1] > 0) *length += n.g[1];
         }
@@ -372,8 +382,10 @@ static void opStart(FILE* f, const char* wire) {
     std::vector<Row> before, after; std::vector<uintptr_t> events; double length = 0; const char* why = nullptr;
     if (!trackRows(g.activeRoot, before, why, req.sourceTrack, &events, &length)) return refuse(f, why);
     const Row* source = findRow(before, req.sourceTrack);
-    if (!source || strcmp(source->type, "MAudioTrackEvent")) return refuse(f, "source_track_must_be_a_verified_MAudioTrackEvent");
-    if (events.empty()) return refuse(f, "source_track_has_no_renderable_audio_events");
+    if (!source) return refuse(f,"render_source_track_changed");
+    const bool music455=!strcmp(source->type,"MInstrumentTrackEvent") || !strcmp(source->type,"MMidiTrackEvent");
+    if (!music455 && strcmp(source->type,"MAudioTrackEvent")) return refuse(f,"render_source_requires_audio_instrument_or_midi");
+    if (events.empty()) return refuse(f,music455?"source_track_has_no_renderable_midi_parts":"source_track_has_no_renderable_audio_events");
     std::vector<std::wstring> filesBefore, filesAfter;
     ++ps.ripAttempts;
     run = Run{}; run.filesBefore = &filesBefore;

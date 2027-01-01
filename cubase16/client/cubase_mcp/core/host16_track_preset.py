@@ -444,9 +444,9 @@ class Readers:
         project = self.s.project
         if tree is None:
             tree = self.s.tree()
-        # Like project_overview, accept only proven tempo/signature non-list gaps.
+        # Inventory needs the track list, not payload classes inside a walked event list.
         # Retain the existing behavior of older trees without a completeness field.
-        if tree.get("formal_track_children_traversal_complete") is False and R.tree_issues(tree):
+        if tree.get("formal_track_children_traversal_complete") is False and R.tree_issues(tree, tracks_only=True):
             raise BridgeError("Track list incomplete. Unable to establish the track-preset inventory.")
         tracks = {}
         nodes = R._tracks(tree)

@@ -132,6 +132,7 @@ def verify_wav_against_baseline(
     owner: str | None = None,
     attempt: str | None = None,
     terminal: TerminalSignal = "UNKNOWN",
+    measure_loudness: bool = False,
 ) -> dict[str, Any]:
     """Verify newly created WAV output against its pre-export baseline with strict stability and RIFF checks."""
     if terminal not in ("UNKNOWN", "COMPLETED", "CANCELED", "FAILED"):
@@ -153,10 +154,10 @@ def verify_wav_against_baseline(
     }
     if baseline.existed:
         return {**receipt, "file": "PREEXISTING_REFUSED"}
-    return _read_and_validate_wav(baseline.path, receipt)
+    return _read_and_validate_wav(baseline.path, receipt, measure_loudness=measure_loudness)
 
 
-def inspect_wav_file(path: str | Path) -> dict[str, Any]:
+def inspect_wav_file(path: str | Path, *, measure_loudness: bool = False) -> dict[str, Any]:
     """Point-in-time structural RIFF/WAVE inspection of an existing `.wav` file (no pre-export baseline claim)."""
     p = Path(path)
     resolved = p.parent.resolve(strict=True) / p.name
@@ -167,7 +168,7 @@ def inspect_wav_file(path: str | Path) -> dict[str, Any]:
         try:
             found = single_file_in_folder(resolved, (".wav",))
         except ValueError:
-            return _inspect_wav_folder(resolved)
+            return _inspect_wav_folder(resolved, measure_loudness=measure_loudness)
         if isinstance(found, Path):
             picked_from_folder, resolved = str(resolved), found
     if resolved.suffix.lower() != ".wav":
@@ -179,13 +180,13 @@ def inspect_wav_file(path: str | Path) -> dict[str, Any]:
     }
     if picked_from_folder:
         receipt["picked_from_folder"] = picked_from_folder
-    return _read_and_validate_wav(resolved, receipt)
+    return _read_and_validate_wav(resolved, receipt, measure_loudness=measure_loudness)
 
 
 _FOLDER_INSPECT_LIMIT = 12
 
 
-def _inspect_wav_folder(folder: Path) -> dict[str, Any]:
+def _inspect_wav_folder(folder: Path, *, measure_loudness: bool = False) -> dict[str, Any]:
     """Point-in-time inspection of every .wav directly in `folder` (or, if none there, one level below)."""
     for pattern in ("*", "*/*"):
         files = sorted((f for f in folder.glob(pattern) if f.is_file() and f.suffix.lower() == ".wav"),
@@ -196,7 +197,7 @@ def _inspect_wav_folder(folder: Path) -> dict[str, Any]:
     for f in files[:_FOLDER_INSPECT_LIMIT]:
         receipt: dict[str, Any] = {"path": str(f), "context": "POINT_IN_TIME_INSPECT", "host_success_verified": False}
         try:
-            reports.append(_read_and_validate_wav(f, receipt))
+            reports.append(_read_and_validate_wav(f, receipt, measure_loudness=measure_loudness))
         except (OSError, ValueError) as exc:
             reports.append({**receipt, "file": "UNREADABLE", "error": str(exc)})
     return {"folder": str(folder), "context": "POINT_IN_TIME_INSPECT_FOLDER", "wav_count": len(files),
@@ -220,7 +221,13 @@ def single_file_in_folder(folder: Path, suffixes: tuple[str, ...]) -> Path | Non
     return None
 
 
-def _read_and_validate_wav(p: Path, receipt: dict[str, Any]) -> dict[str, Any]:
+from contextvars import ContextVar as _ContextVar
+# A caller can request just this successful inspection's original bytes. Never
+# reread a potentially replaced file when attaching an explicitly requested clip.
+_verified_clip = _ContextVar("verified_wav_clip", default=None)
+
+
+def _read_and_validate_wav(p: Path, receipt: dict[str, Any], *, measure_loudness: bool = False) -> dict[str, Any]:
     try:
         initial = p.lstat()
         if not stat.S_ISREG(initial.st_mode):
@@ -267,6 +274,14 @@ def _read_and_validate_wav(p: Path, receipt: dict[str, Any]) -> dict[str, Any]:
             out.update(export_levels(data, header))
         except (ImportError, ValueError, MemoryError, ArithmeticError):
             out["levels_unavailable"] = True
+    if measure_loudness:
+        try:
+            from ..core.loudness import measure_file
+            out["loudness"] = measure_file(p, data=data)
+        except Exception as exc:
+            out["loudness"] = {"status": "unavailable", "reason": str(exc), "source": "wav_file"}
+    if (capture := _verified_clip.get()) is not None:
+        capture[:] = [(out["path"], out["sha256"], data)]
     timbre = analyze_wav_timbre(data)
     if timbre is not None:
         out["timbre"] = timbre
@@ -331,13 +346,14 @@ class WavBaselineStore:
         owner: str | None = None,
         attempt: str | None = None,
         terminal: TerminalSignal = "UNKNOWN",
+        measure_loudness: bool = False,
     ) -> dict[str, Any]:
         b = self._entries.get(baseline_id)
         if b is None:
             raise ValueError(
                 f"Unknown baseline_id {baseline_id!r}. Capture a baseline with action='baseline' before exporting."
             )
-        result = verify_wav_against_baseline(b, owner=owner, attempt=attempt, terminal=terminal)
+        result = verify_wav_against_baseline(b, owner=owner, attempt=attempt, terminal=terminal, measure_loudness=measure_loudness)
         if baseline_id not in self._exports:
             return result
         evidence = self._exports[baseline_id]

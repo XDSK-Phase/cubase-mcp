@@ -151,7 +151,8 @@ static bool selectedOwnersHeld(const MidiFrame& before,const MidiFrame& after) {
         auto b=std::find_if(after.dest.begin(),after.dest.end(),connected);
         if (b==after.dest.end() || a->owner!=b->owner || b->owner!=link.owner ||
             a->vt!=b->vt || b->vt!=link.vt || a->bus!=b->bus || b->bus!=link.bus ||
-            a->instrument!=b->instrument || a->slot!=b->slot || a->insert!=b->insert ||
+            a->instrument!=b->instrument || a->slot!=b->slot || a->insert!=b->insert || a->mod461!=b->mod461 ||
+            (a->mod461 && (a->channels!=b->channels || b->channels!=link.channels)) ||
             (a->insertController && a->insertController!=b->insertController) ||
             (a->formalTrack && (a->formalTrack!=b->formalTrack || a->formalData!=b->formalData))) return false;
     }
@@ -254,6 +255,8 @@ static void setMidiOutput(FILE* f, const char* op, Text wire, MidiView view, uns
     static MidiFrame before, after;
     if (const char* why = guardedMidi(q, view, before)) return refuseWhy(f, "two_complete_snapshots_differ", why);
     if (before.outputLink.why) return refuseWhy(f, "routing_state_incomplete", before.outputLink.why);
+    for (const auto ref:e.targets) if (before.conflicts461(ref))
+        return mrefuse(f,"MIDI_destination_port_or_slot_conflict_no_execution");
     if (scoped314) {
         if (ports314.size()!=e.targets.size()) return mrefuse(f,"invalid_MIDI_output_scope");
         auto changed314=[&] {
@@ -287,7 +290,11 @@ static void setMidiOutput(FILE* f, const char* op, Text wire, MidiView view, uns
         ++ms.writes;
         known = !guardedMidi(q, view, after) && !after.outputLink.why; same = midiHeld(q, true);
         good = r.accepted && known && after.primary == before.primary && after.output.self.ref == before.output.self.ref && sameSet(refsOf(after.output), e.targets) && sameSet(refsOf(after.input), refsOf(before.input));
-        if (good && (scoped314 || view==MidiView::BoundInstruments))
+        if (good) for (const auto ref:e.targets) if (after.conflicts461(ref)) { good=false; break; }
+        const bool modTarget461=std::any_of(before.dest.begin(),before.dest.end(),[&](const MidiPeer& p) {
+            return p.mod461 && std::find(e.targets.begin(),e.targets.end(),p.ref)!=e.targets.end();
+        });
+        if (good && (scoped314 || view==MidiView::BoundInstruments || modTarget461))
             good = (same || midiHeld(q,false)) && selectedOwnersHeld(before,after);
         if (good) { ++ms.verified; }
         durable = journalDone(j, id, kind, good) && durable;

@@ -248,6 +248,7 @@ def read_lanes(studio, only, part=None, *, kind=None, scope="part", track=None, 
         out.update(R._marked_fields298(entry))
     elif scope == "editor_selection":
         out["selection_scope"] = scope
+        out.update(R._editor_fields476(entry))
     if entry.get("expected_part_reason"):
         out["expected_part_reason"]=entry["expected_part_reason"]
     if bounds := R._bounds(entry):
@@ -521,7 +522,7 @@ def edit_events(studio, only, edits, *, part=None, checkpoint=None, channels=Fal
         raise ValueError("Provide at least one MIDI edit.")
     tool="midi_set_event_channels" if channels else "midi_edit_lane_points"
     with studio.mailbox.session() as session, W.batch_scope.fresh_reads():
-        edit = W._Edit(session, only, part, tool)
+        edit = W._Edit(session, only, part, tool, event_fields_only=channels)
         rows, changed, unchanged = _edit_rows(edit, edits, channels)
         if not rows:
             return {"status":"no_change","part_id":edit.part_id,"operation_count":0,
@@ -604,7 +605,12 @@ def _add_lane_points(studio, only, points, *, part=None, default_channel=1, chec
     if not prepared:
         raise ValueError("Provide at least one MIDI control point.")
     with studio.mailbox.session() as session, W.batch_scope.fresh_reads():
-        edit = W._Edit(session, only, part, "midi_add_lane_points")
+        from .host16_midi_scope import PointGap483
+        try:
+            edit = W._Edit(session, only, part, "midi_add_lane_points")
+        except PointGap483 as gap:
+            from .host16_midi_program import fill_points483
+            return fill_points483(gap.target, points, default_channel, "midi_add_lane_points", checkpoint, None)
         rows, echo, wanted = [], [], []
         for spec, point in zip(prepared, points):
             f = spec.result_fields
@@ -626,7 +632,10 @@ def _add_lane_points(studio, only, points, *, part=None, default_channel=1, chec
             item["id"] = eid
             stored, _ = edit.stored_ticks(item["id"], match["tick"])
             added.append(item if stored is None else {**item, "project_tick": stored})
-        return W._check_assigned(W._shape(result, "added", added))
+        out = W._check_assigned(W._shape(result, "added", added))
+        if getattr(part, "fill_gap", False):
+            W._outside(edit, out, [item.get("id") for item in added])
+        return out
 
 
 def edit_defaults315(edits):

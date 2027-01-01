@@ -71,9 +71,10 @@ static bool readCurve(uintptr_t at, ac::Curve& c) {
                     return fail("audio_fade_point_values_unreadable");
                 if (!std::isfinite(x440) || !std::isfinite(y440))
                     return fail("audio_fade_point_nonfinite");
-                if (x440<previous440 || x440>c.length)
+                const bool final465=j+1==count440;
+                if (x440<previous440 || (x440>c.length && !final465))
                     return fail("audio_fade_point_order_or_span_unverified");
-                if ((!j && x440!=0.0) || (j+1==count440 && x440!=c.length))
+                if ((!j && x440!=0.0) || (final465 && !aj::sameFadeEnd465(x440,c.length)))
                     return fail("audio_fade_point_endpoints_unverified");
                 if (!j || j+1==count440) {
                     const unsigned endpoint440=j?1u:0u;

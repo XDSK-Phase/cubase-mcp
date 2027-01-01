@@ -92,9 +92,11 @@ def busy(reply: dict, only) -> BridgeError:
     if C.executed(reply):
         return BridgeError(f"{only.label} was busy after a possible submission. Inspect the result. Do not replay.",
                            outcome="unknown", request_id=reply.get("id"))
-    return BridgeError(f"Cubase is busy ({reply.get('busy_reason') or 'host busy'}): {only.label} yielded to the user "
-                       "and nothing was changed. Retry in a moment.", outcome="not_submitted",
-                       request_id=reply.get("id"))
+    exc = BridgeError(f"Cubase is busy ({reply.get('busy_reason') or 'host busy'}): {only.label} yielded to the user "
+                      "and nothing was changed. Retry in a moment.", outcome="not_submitted",
+                      request_id=reply.get("id"))
+    exc.host_busy = True
+    return exc
 
 
 @dataclass
@@ -1060,10 +1062,12 @@ class Ladder:
             self.stand_ready(op, whitelisted, save_directory=directory)
         else:
             self.stand_ready(op, whitelisted)
-        if writes and op in ("duplicate_shared_midi_part", "make_midi_part_independent", "audio_event_transpose_up", "audio_event_transpose_down", "audio_event_close_gaps"):
+        if writes and op in ("duplicate_shared_midi_part", "make_midi_part_independent", "audio_event_transpose_up", "audio_event_transpose_down", "audio_event_close_gaps", "replace_audio_clip"):
             return self.send(command, writes=True, checkpoint=checkpoint, allow_raise=False)
         if writes and op in ("dispatch_command","set_transport_locators") and ":expected_epoch=" in command:
             return self.send(command,writes=True,checkpoint=checkpoint,allow_raise=False)
+        if op in ("edit_strum_strength", "inspect_strum_strength"):
+            return self.send(command, writes=writes, checkpoint=checkpoint, allow_raise=False)
         if writes and command.startswith("dispatch_command:MIDI|") and (
                 ":strum_editor=" in command or ":strum_trial=" in command):
             return self.send(command, writes=True, checkpoint=checkpoint, allow_raise=False)
@@ -1074,11 +1078,15 @@ class Ladder:
         new = self._table is None
         table = self.table()
         level = table.level_for(operation, whitelisted)
+        if operation in ("inspect_strum_strength", "edit_strum_strength"):
+            level = max(5, level or 0)
         if level:
             if save_directory and level == 16 and operation == "save_native_project":
                 table = self._prepare_save_directory(table if new else self.table(fresh=True), save_directory)
                 new = True
-            self.ensure(level, _just_read=table if new else None)
+            # The clip tool reaches this as its only operation right
+            # after checking the same session's audio operation directory.
+            self.ensure(level, _just_read=table if new or operation == "replace_audio_clip" else None)
 
     def execute(self, category: str, name: str, extra: str = "", *, checkpoint=None) -> dict:
         table = self.table()

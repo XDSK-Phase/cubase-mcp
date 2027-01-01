@@ -11,6 +11,10 @@ struct MidiPeer {
     Label name, mixerName;
     std::string insertName;
     uintptr_t insertController = 0;
+    // Presentation only. Neither of these members is an address, a token or a write precondition.
+    std::string modLabel482;
+    char modClass482[33]{};
+    bool mod461 = false; // same local slot number, distinct folder
     // The optional join names only a positively identified project instrument.
     // A missing or ambiguous registration leaves the original port intact.
     uintptr_t formalTrack = 0, formalData = 0;
@@ -18,7 +22,7 @@ struct MidiPeer {
     bool operator==(const MidiPeer& b) const {
         return ref == b.ref && vt == b.vt && owner == b.owner && instrument == b.instrument && slot == b.slot &&
             flags == b.flags && counter == b.counter && insert == b.insert && bus == b.bus && channels == b.channels && serial == b.serial &&
-            insertController == b.insertController && insertName == b.insertName &&
+            mod461 == b.mod461 && insertController == b.insertController && insertName == b.insertName &&
             formalTrack == b.formalTrack && formalData == b.formalData && formalName == b.formalName &&
             named == b.named && hasCounter == b.hasCounter && external == b.external && name == b.name && mixerName == b.mixerName;
     }
@@ -52,12 +56,19 @@ struct MidiFrame {
     const char* destError = nullptr;
     MidiLink outputLink;   // why == nullptr: the output was read completely
     unsigned instrumentChannels = 0, emptySlots = 0, skippedSlots = 0;
-    bool insertsKnown = false;
+    bool insertsKnown = false, modWalk461 = false;
+    unsigned modSeen461 = 0, modGaps461 = 0;
+    // A positively contested port is different from an ordinary external connection.
+    std::vector<uintptr_t> modConflict461;
+    bool conflicts461(uintptr_t ref) const {
+        return std::find(modConflict461.begin(),modConflict461.end(),ref)!=modConflict461.end();
+    }
     bool operator==(const MidiFrame& b) const {
         auto same = [](const char* a, const char* z){ return a == z || (a && z && !strcmp(a, z)); };
         return primary == b.primary && data == b.data && playback == b.playback && holder == b.holder && mixer == b.mixer &&
             deviceRoot == b.deviceRoot && channel == b.channel && input == b.input && output == b.output &&
             outputLink == b.outputLink && sources == b.sources && dest == b.dest && topology == b.topology && same(sourcesError, b.sourcesError) &&
+            modConflict461 == b.modConflict461 && modWalk461 == b.modWalk461 && modSeen461 == b.modSeen461 && modGaps461 == b.modGaps461 &&
             same(destError, b.destError) && insertsKnown == b.insertsKnown && instrumentChannels == b.instrumentChannels && emptySlots == b.emptySlots && skippedSlots == b.skippedSlots;
     }
 };
@@ -115,7 +126,8 @@ static const char* findMidiTrack(const Request& q, MidiFrame& frame, bool withIn
     }
     return frame.primary ? nullptr : "track_ref_not_in_active_project_tree";
 }
-static bool collection(uintptr_t at, unsigned bound, std::vector<uintptr_t>& refs) {
+static bool collection(uintptr_t at, unsigned bound, std::vector<uintptr_t>& refs,
+                       std::vector<uintptr_t>* conflicts461=nullptr) {
     int32_t count = 0, capacity = 0; uintptr_t items = 0;
     if (!vtIs(at, 0x4825ab8) || !rdv(at + 0x10, capacity) || !rdv(at + 0x1c, count) || count < 0 ||
         capacity < count || static_cast<unsigned>(count) > bound || !rdv(at + 0x20, items) ||
@@ -129,8 +141,13 @@ static bool collection(uintptr_t at, unsigned bound, std::vector<uintptr_t>& ref
     auto sorted = refs;
     std::sort(sorted.begin(), sorted.end());
     int32_t countNow = 0; uintptr_t itemsNow = 0;
-    return std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end() && rdv(at + 0x1c, countNow) &&
-        count == countNow && rdv(at + 0x20, itemsNow) && items == itemsNow;
+    if (!rdv(at + 0x1c, countNow) || count!=countNow || !rdv(at + 0x20, itemsNow) || items!=itemsNow) return false;
+    const auto dup=std::adjacent_find(sorted.begin(),sorted.end());
+    if (dup==sorted.end()) return true;
+    if (conflicts461)
+        for (size_t i=1; i<sorted.size(); ++i)
+            if (sorted[i-1]==sorted[i]) conflicts461->push_back(sorted[i]);
+    return false;
 }
 static const char* midiClass(uintptr_t vt) {
     switch (vt - state.base) {
@@ -309,7 +326,93 @@ static const char* instruments(MidiFrame& frame, const mx::MixRoot*& observed) {
     return frame.skippedSlots ? "instrument_slot_or_input_unverified" : nullptr;
 }
 // The MIDI inputs of insert effects. Other slot, device and port classes are passed over, an unreadable one leaves the group out (15: vst-insert-event-inputs.hpp:18-55).
+// The same VstMidiInput collection and owner test as insertInputs. Only the folder and slot role differ.
+// Keep ordinary insert and instrument catalogs usable when a modulator is absent or unreadable.
+using ModFolders461 = std::vector<std::pair<uintptr_t,uintptr_t>>;
+static void modulatorInputs461(MidiFrame& frame, const ModFolders461& folders, bool labels) {
+    frame.modWalk461=true;
+    std::vector<uintptr_t> disputed;
+    for (const auto& entry:folders) {
+        const auto ch=entry.first,folder=entry.second;
+        const auto slots=mx::kids(folder);
+        if (!slots.ok) { ++frame.modGaps461; continue; }
+        for (unsigned k=0; k<slots.count; ++k) {
+            if (k>=static_cast<unsigned>(::host16_slot_kind::kModulatorSlots)) { ++frame.modGaps461; break; }
+            const auto slot=mx::childAt(slots,k);
+            uintptr_t device=0;
+            uint32_t mode=0, category=0;
+            if (!slot || !vtIs(slot,mf::kPluginSlotVt0) || !rdv(slot+mf::kSlotMode,mode) ||
+                !rdv(slot+::host16_slot_kind::kCategoryInSlot,category) ||
+                !::host16_slot_kind::modulator(mode,category) || !rdv(slot+mf::kSlotEffect,device)) {
+                ++frame.modGaps461; continue;
+            }
+            if (!device) continue;
+            const auto children=mx::kids(slot);
+            if (!children.ok || children.count!=1 || mx::childAt(children,0)!=device) {
+                ++frame.modGaps461; continue;
+            }
+            ++frame.modSeen461;
+            std::vector<uintptr_t> refs;
+            if (!vtIs(device,mf::kInternalEffectVt0) || !collection(device+0x270,1024,refs,&frame.modConflict461)) {
+                ++frame.modGaps461; continue;
+            }
+            if (refs.empty()) continue;
+            Target t{}; t.channel=ch; t.slotNode=slot; t.effect=device;
+            SlotIdentity identity{};
+            if (readSlotIdentity(t,false,identity) || identity.channel!=ch || identity.slot!=slot ||
+                identity.node!=device || identity.hardware || !identity.controller || !identity.cid.present()) {
+                ++frame.modGaps461; continue;
+            }
+            const auto serial=mx::serialFor(ch);
+            std::string display482;
+            if (labels && serial) md::modulatorLabel482(device,display482);
+            for (const auto ref:refs) {
+                MidiPeer p;
+                if (!vtIs(ref,0x4375cc8)) continue; // same exclusion as insertInputs
+                if (!serial || !peer(ref,p) || p.owner!=device) {
+                    if (p.owner && p.owner!=device) frame.modConflict461.push_back(ref);
+                    disputed.push_back(device);
+                    ++frame.modGaps461; continue;
+                }
+                // Neither a duplicate port nor a device reached via two slots authorizes an assignment.
+                bool duplicate=false;
+                for (const auto& prev:frame.dest) {
+                    if (prev.ref==ref || (prev.owner==device &&
+                         (!prev.mod461 || prev.instrument!=ch || prev.slot!=slot || prev.insert!=static_cast<int32_t>(k)))) {
+                        frame.modConflict461.push_back(ref);
+                        frame.modConflict461.push_back(prev.ref);
+                        if (prev.owner==device && (!prev.mod461 || prev.instrument!=ch ||
+                                prev.slot!=slot || prev.insert!=static_cast<int32_t>(k))) {
+                            for (const auto& link:frame.output.peers)
+                                if (link.owner==device) frame.modConflict461.push_back(link.ref);
+                        }
+                        disputed.push_back(prev.owner);
+                        duplicate=true;
+                        break;
+                    }
+                }
+                if (duplicate || frame.dest.size()>=1024) {
+                    disputed.push_back(device);
+                    ++frame.modGaps461; continue;
+                }
+                p.mod461=true; p.serial=serial; p.instrument=ch; p.slot=slot;
+                p.insert=static_cast<int32_t>(k); p.insertController=identity.controller;
+                if (labels) { identity.cid.print(p.modClass482); p.modLabel482=display482; }
+                labelAt(ch+mx::hm::kName,p.mixerName);
+                frame.dest.push_back(std::move(p));
+            }
+        }
+    }
+    if (!disputed.empty() || !frame.modConflict461.empty()) {
+        frame.dest.erase(std::remove_if(frame.dest.begin(),frame.dest.end(),[&](const MidiPeer& p) {
+            return frame.conflicts461(p.ref) || std::find(disputed.begin(),disputed.end(),p.owner)!=disputed.end();
+        }),frame.dest.end());
+    }
+    for (const auto& p:frame.dest) if (p.mod461) frame.topology.push_back(p.owner);
+}
+
 static bool insertInputs(MidiFrame& frame,bool labels) {
+    ModFolders461 folders;
     static mx::MixRoot root;
     if (mixerRoot(root) || frame.mixer != root.mixer) return false;
     const size_t before = frame.dest.size(), links = frame.topology.size();
@@ -320,7 +423,22 @@ static bool insertInputs(MidiFrame& frame,bool labels) {
         if (mx::classOf(ch) < 0) continue;
         const auto rows = mx::kids(ch); uintptr_t folder = 0;
         if (!rows.ok) return drop();
-        for (unsigned k = 0; k < rows.count; ++k) { const auto x = mx::childAt(rows, k); if (x && mx::classOf(x) >= 0 && mx::nameIs(x, "Inserts")) { folder = x; break; } }
+        uintptr_t modFolder=0;
+        bool complete=true;
+        for (unsigned k=0;k<rows.count;++k) {
+            const auto x=mx::childAt(rows,k);
+            if (!x) { complete=false; continue; }
+            if (mx::classOf(x)<0) continue;
+            static mx::MixName name;
+            if (!mx::readName(x,name)) { ++frame.modGaps461; continue; }
+            if (!folder && !strcmp(name.text,"Inserts")) folder=x;
+            if (!strcmp(name.text,"Modulators")) {
+                if (modFolder) complete=false;
+                modFolder=x;
+            }
+        }
+        if (!complete) ++frame.modGaps461;
+        else if (modFolder) folders.emplace_back(ch,modFolder);
         if (!folder) continue;
         const auto slots = mx::kids(folder);
         if (!slots.ok) return drop();
@@ -356,6 +474,7 @@ static bool insertInputs(MidiFrame& frame,bool labels) {
             }
         }
     }
+    modulatorInputs461(frame,folders,labels);
     return true;
 }
 static const char* captureMidi(const Request& q, MidiView view, MidiFrame& m) {
@@ -432,6 +551,7 @@ static uint64_t catalogDigest(const Request& q, MidiView view, const MidiFrame& 
     Hash h; h.add(q.root); h.add(q.track); h.add(view); h.add(m.data); h.add(m.playback); h.add(m.channel);
     auto hashPeer = [&](const MidiPeer& p) {
         h.add(p.ref); h.add(p.vt); h.add(p.owner); h.add(p.flags); h.add(p.bus); h.add(p.channels); h.add(p.instrument);
+        if (p.mod461) { h.add(p.mod461); h.add(p.insert); h.add(p.insertController); }
         if (view == MidiView::BoundInstruments) {
             if (p.insert>=0) { h.add(p.insertController); h.str(p.insertName); }
             h.add(p.formalTrack); h.add(p.formalData); h.add(p.formalName.size());
@@ -467,6 +587,7 @@ static uint64_t destinationScope314(uint64_t source,const MidiPeer& p) {
     Hash h; h.add(source); h.add(p.ref); h.add(p.vt); h.add(p.owner);
     h.add(p.instrument); h.add(p.slot); h.add(p.insert); h.add(p.bus); h.add(p.channels);
     h.add(p.formalTrack); h.add(p.formalData);
+    if (p.mod461) h.add(p.mod461);
     if (p.insert>=0) h.add(p.insertController);
     // A Windows port is identified by its actual device, not by a project track.
     if (p.hasCounter) { h.add(p.counter); h.str(p.name.raw); }
@@ -498,17 +619,21 @@ static void emitCatalog(FILE* f, const Request& q, MidiView view, const MidiFram
         if (view == MidiView::MME) { emitPeer(f, p); continue; }
         if (p.insert >= 0) {
             fputs("{\"port\":", f); emitPeer(f, p);
-            fprintf(f, ",\"port_ref\":\"%llx\",\"plugin_instance_ref\":\"%llx\",\"channel_device_ref\":\"%llx\",\"mixer_channel_id\":\"%llx-%u\",\"insert_slot_index\":%d,"
+            fprintf(f, ",\"port_ref\":\"%llx\",\"plugin_instance_ref\":\"%llx\",\"channel_device_ref\":\"%llx\",\"mixer_channel_id\":\"%llx-%u\",\"%s_slot_index\":%d,"
                 "\"native_input_bus_index\":%d,\"native_input_channel_count\":%d,\"mixer_node_name\":",
                 static_cast<unsigned long long>(p.ref), static_cast<unsigned long long>(p.owner), static_cast<unsigned long long>(p.instrument),
-                static_cast<unsigned long long>(p.instrument), p.serial, p.insert, p.bus, p.channels);
+                static_cast<unsigned long long>(p.instrument), p.serial, p.mod461?"modulator":"insert", p.insert, p.bus, p.channels);
             jsonName(f, p.mixerName.text, p.mixerName.ok);
             if (bound && p.serial && mx::handlesRoot==q.root && mx::epoch) {
-                fprintf(f,",\"insert_label_v1\":{\"channel\":\"%llx-%u\",\"slot\":\"%llx\",\"controller\":",
-                    static_cast<unsigned long long>(mx::epoch),p.serial,static_cast<unsigned long long>(p.slot));
+                fprintf(f,",\"%s_label_v1\":{\"channel\":\"%llx-%u\",\"slot\":\"%llx\",\"controller\":",
+                    p.mod461?"modulator":"insert",static_cast<unsigned long long>(mx::epoch),p.serial,static_cast<unsigned long long>(p.slot));
                 if (p.insertController) fprintf(f,"\"%llx\"",static_cast<unsigned long long>(p.insertController));
                 else fputs("null",f);
-                fputs(",\"name\":",f); jsonName(f,p.insertName,!p.insertName.empty());
+                const auto& name482=p.mod461?p.modLabel482:p.insertName;
+                fputs(",\"name\":",f); jsonName(f,name482,!name482.empty());
+                if (p.mod461 && p.modClass482[0]) {
+                    fputs(",\"class_id\":",f); js(f,p.modClass482);
+                }
                 fputs(",\"track_ref\":",f);
                 if (p.formalTrack) fprintf(f,"\"%llx\"",static_cast<unsigned long long>(p.formalTrack));
                 else fputs("null",f);
@@ -516,7 +641,7 @@ static void emitCatalog(FILE* f, const Request& q, MidiView view, const MidiFram
                 if (p.formalTrack && !p.formalName.empty()) jw(f,p.formalName.c_str()); else fputs("null",f);
                 fputc('}',f);
             }
-            fputs(",\"destination_kind\":\"insert_effect_midi_input\"}", f);
+            fputs(p.mod461?",\"destination_kind\":\"modulator_midi_input\"}":",\"destination_kind\":\"insert_effect_midi_input\"}", f);
             continue;
         }
         fputs("{\"port\":", f); emitPeer(f, p);
@@ -538,6 +663,8 @@ static void emitCatalog(FILE* f, const Request& q, MidiView view, const MidiFram
             "\"instrument_ports_seen\":%u,\"instrument_ports_joined\":%u",instrumentPorts,joined);
     else fputc(']',f);
     const bool mme = view == MidiView::MME;
+    if (!mme) fprintf(f,",\"modulator_inputs_v1\":{\"walked\":%s,\"occupied_seen\":%u,\"unverified\":%u}",
+                      jb(m.modWalk461),m.modSeen461,m.modGaps461);
     fprintf(f, ",\"snapshot_token\":\"%016llx\",\"snapshot_kind\":\"read_only_observation_digest\",\"snapshot_retained\":false,"
         "\"catalog_complete\":%s,\"catalog_source\":\"%s\",\"directory_walk_complete\":%s,\"catalog_issue\":",
         static_cast<unsigned long long>(digest), jb(mme && !m.destError),

@@ -2,6 +2,7 @@
 from importlib import import_module
 
 _ROUTES = {
+    'audio_event_edit': [('core.host16_copy_paste', 'available', 'route')],
     'automation_edit': [('core.host16_automation_rows', 'available', 'route')],
     'channel_strip_edit': [('core.host16_strip', 'available', 'route')],
     'channel_strip_read': [('core.host16_strip', 'available', 'route')],
@@ -16,12 +17,13 @@ _ROUTES = {
     'midi_routing_set': [('core.host16_signal', 'available', 'route')],
     'note_expression_edit': [('core.host16_expression_values', 'available', 'route')],
     'part_create': [('core.host16_part_create', 'available', 'route')],
-    'part_duplicate': [('core.host16_part_fill', 'available', 'route')],
-    'part_edit': [('core.host16_part_geometry', 'available', 'route')],
+    'part_duplicate': [('core.host16_copy_paste', 'available', 'route'), ('core.host16_part_fill', 'available', 'route')],
+    'part_edit': [('core.host16_copy_paste', 'available', 'route'), ('core.host16_part_geometry', 'available', 'route')],
     'parts_batch_move': [('core.host16_part_geometry', 'available', 'route')],
     'plugin_load': [('core.host16_plugin_load', 'available', 'route')],
     'plugin_remove': [('core.host16_plugin_load', 'available', 'route')],
     'plugin_slot_control': [('core.host16_strip', 'available', 'route'), ('core.host16_instrument_state', 'slot_available', 'slot_route')],
+    'project_copy_paste': [('core.host16_copy_paste', 'available', 'route')],
     'project_select': [('core.host16_part_geometry', 'available', 'route'), ('core.host16_track_view', 'available', 'route')],
     'project_view_range': [('core.host16_timecmd', 'available', 'route')],
     'routing_read': [('core.host16_mixer', 'routing_read_available', 'routing_read_route')],
@@ -30,7 +32,7 @@ _ROUTES = {
     'synth_patch': [('core.host16_synth_live', 'available', 'route')],
     'tempo_edit': [('core.host16_timecmd', 'available', 'route')],
     'time_signature_edit': [('core.host16_timecmd', 'available', 'route')],
-    'track_organize': [('core.host16_stack_filters', 'available', 'route'), ('core.host16_track_lifecycle', 'available', 'route'), ('core.host16_track_view', 'available', 'route')],
+    'track_organize': [('core.host16_copy_paste', 'available', 'route'), ('core.host16_stack_filters', 'available', 'route'), ('core.host16_track_lifecycle', 'available', 'route'), ('core.host16_track_view', 'available', 'route')],
     'track_preset': [('core.host16_track_preset', 'available', 'route')],
     'track_rename': [('core.host16_track_view', 'available', 'route')],
     'tracks_create': [('core.host16_track_lifecycle', 'available', 'route')],

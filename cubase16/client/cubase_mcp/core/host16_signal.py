@@ -415,6 +415,9 @@ def _named(rows):
     out = []
     for r in rows:
         r = dict(r)
+        if r.get("destination_kind") == "modulator_midi_input":
+            out.append(r)
+            continue
         if r.get("destination_kind") == "insert_effect_midi_input":
             port = ((r.get("port") or {}).get("native_stored_name") or {}).get("label")
             old = f"{r.get('mixer_node_name')}: Ins. {r['insert_slot_index'] + 1} - {port or 'MIDI Input'}"
@@ -469,6 +472,18 @@ def _midi(s, studio, track, destinations=None, *, mode="vst_instrument", input_p
         # preference. Two distinct Synth instances sharing a display name must
         # stay ambiguous even when only one happens to have bus zero.
         needle = wanted.strip().casefold()
+        # Never change an old instrument/insert name match by adding this new catalog.
+        # A modulator is addressed by its exact live ID, or its actual port_ref for a specific input.
+        if what == "vst_instrument destination" and re.match(
+                r"[0-9]+\.[0-9]+\.[0-9a-f]+\.[0-9a-f]+-[0-9]+\.modulator\.", needle):
+            matches = [r["port_ref"] for r in rows if r.get("destination_kind") == "modulator_midi_input"
+                       and r.get("plugin_id") == needle]
+            if len(matches) == 1:
+                return matches[0]
+            raise ValueError(f"{len(matches)} verified MIDI inputs for this modulator. "
+                             "Use a current modulator plugin_id with one input or a specific port_ref "
+                             "from midi_routing_read. Nothing was written.")
+        rows = [r for r in rows if r.get("destination_kind") != "modulator_midi_input"]
         direct = [r for r in rows if r.get("instrument_track_id") == wanted.strip()]
         same = direct or [r for r in rows if r.get("instrument_track_name") and
                           r["instrument_track_name"].casefold() == needle]

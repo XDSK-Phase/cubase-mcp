@@ -597,7 +597,7 @@ static const char* trialStrumTarget(const Deferred& d) {
     auto observe = [&] {
         NativeRegionCacheScope regions;
         mr::piano::Binding binding;
-        why = mr::piano::capture(mr::dir,binding);
+        why = mr::piano::captureEvents(mr::dir,binding);
         if (why) return;
         if (mr::piano::scoreSelection(binding,d.root,d.scorePart,current.token,
                                     &captured[0],current.count) != d.scoreSelection) {
@@ -610,7 +610,7 @@ static const char* trialStrumTarget(const Deferred& d) {
             }
         }
         mr::piano::Binding now;
-        if (mr::piano::capture(mr::dir,now) || !binding.same(now))
+        if (mr::piano::captureEvents(mr::dir,now) || !binding.same(now))
             why = "strum_trial_editor_changed";
     };
     if (!H16_GUARD(observe,"strum_trial_editor_check")) return "strum_trial_editor_read_fault";
@@ -2740,6 +2740,7 @@ struct Input {
     Op op;
     uintptr_t chain, section, item, anchor, anchorSection;
     unsigned entry;
+    unsigned expectedWhole454, extend454;
     double repeats;
 };
 // These are semantic objects, not an ABI. The adapter is responsible for
@@ -2798,6 +2799,25 @@ static bool parse(const char* wire,ranges420::Request420& q,Input& x) {
             integer(anchor,16,UINTPTR_MAX,x.anchor) && x.anchor &&
             integer(v,16,UINTPTR_MAX,x.anchorSection) && x.anchorSection>32;
     }
+    if (takePrefix(v,"extend_tail=")) {
+        if (!enableAppend || !enableRepeats || !q.track) return false;
+        std::string_view item, expected;
+        uintptr_t index=0, prior=0, more=0;
+        if (!split(v,',',list) || !split(v,',',item) || !split(v,',',event) ||
+            !split(v,',',entry) || !split(v,',',expected) ||
+            !integer(list,16,UINTPTR_MAX,x.chain) || !x.chain ||
+            !integer(item,16,UINTPTR_MAX,x.item) || !x.item ||
+            !integer(event,16,UINTPTR_MAX,x.section) || x.section<=32 ||
+            !integer(entry,10,tr::kMaxPerList,index) || !index ||
+            !integer(expected,10,2147483647u,prior) || prior<2 ||
+            !integer(v,10,2147483647u-prior,more) || more<2) return false;
+        x.entry=static_cast<unsigned>(index);
+        x.expectedWhole454=static_cast<unsigned>(prior);
+        x.extend454=static_cast<unsigned>(more);
+        x.op=Op::Repeats;
+        x.repeats=static_cast<double>(prior+more);
+        return true;
+    }
     if (takePrefix(v,"append=")) {
         if (!enableAppend) return false;
         x.op=Op::Append;
@@ -2844,6 +2864,16 @@ static const char* resolve(const Frame& v,const Input& x,Operation& op,Result& r
     }
     const auto* item=itemAt(v,*list,x.entry);
     if (!item) return "arranger_entry_not_found";
+    if (x.extend454) {
+        // Reuse the live target, never a request pointer or a stale ordinal.
+        if (v.active!=op.list || list->count!=x.entry || item->ref!=x.item ||
+            item->fraction!=0.0 || static_cast<double>(item->whole)!=x.expectedWhole454)
+            return "arranger_tail_changed_before_extension";
+        for (unsigned i=1;i<x.entry;++i) {
+            const auto* other=itemAt(v,*list,i);
+            if (!other || other->ref==item->ref) return "arranger_extension_item_ambiguous";
+        }
+    }
     const auto event=item->event+32;
     if ((x.section && x.section!=event) || data.index.at(event)<0 || !ranges420::belongs(data,event))
         return "arranger_entry_section_changed";
@@ -3293,6 +3323,22 @@ static void perform(FILE* f,const char* wire) {
                     if (current.items[observedList->first+i].ref==observedItem->ref) ++occurrences;
                 if (occurrences==1) {
                     fputs(",\"item_ref\":",f); harmony::hexId(f,observedItem->ref);
+                    // The receipt advertises just the supported case. A float
+                    // total alone could round whole+tiny_fraction to whole.
+                    if (op.op==Op::Append && r.changed && current.active==r.list &&
+                        observedItem->fraction==0.0 && r.entry==r.afterCount) {
+                        const auto* oldList=findList(before,r.list);
+                        const auto* old=(oldList && r.merged)?itemAt(before,*oldList,r.entry):nullptr;
+                        if (!r.merged && observedItem->whole==1)
+                            fputs(",\"whole_tail_v1\":\"new\"",f);
+                        else if (old && old->ref==observedItem->ref && old->event==observedItem->event &&
+                                 old->whole>0 && old->fraction==0.0 &&
+                                 repeatsOf(*observedItem)==repeatsOf(*old)+1.0)
+                            fputs(",\"whole_tail_v1\":\"merged\"",f);
+                    }
+                    if (x.extend454 && observedItem->ref==x.item)
+                        fprintf(f,",\"exact_extension_v1\":%s",jb(observedItem->fraction==0.0 &&
+                               static_cast<double>(observedItem->whole)==x.repeats));
                 }
             }
         }

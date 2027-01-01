@@ -10,7 +10,7 @@ from . import batch_scope
 
 # Keep arbitrary synth edits, strings, note labels and file names out of this grammar.
 TOOLS = frozenset("""
-transport_control tempo_edit markers_edit part_create part_edit part_duplicate audio_event_edit
+transport_control tempo_edit markers_edit part_create part_edit part_duplicate project_copy_paste audio_event_edit
 midi_read_notes midi_add_notes midi_compose midi_edit_notes midi_transform_notes note_expression_edit
 midi_delete_events midi_read_controls midi_add_controls midi_edit_controls
 midi_read_lanes midi_add_lane_points midi_edit_lane_points mixer_meters_read

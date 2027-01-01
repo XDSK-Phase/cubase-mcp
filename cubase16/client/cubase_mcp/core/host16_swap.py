@@ -51,7 +51,7 @@ class View(Live):
         from .. import facade16 as F16
         return F16._with_session(self._studio, self._only, "instrument_preset_load",
             lambda s: state.run(s, track, preset_path, checkpoint, expected_state=expected_state,
-                                expected_instance=expected_state["return_plugin_id"]))
+                                expected_instance=expected_state["return_plugin_id"], _rack_studio=self._studio))
 
     def automation_edit(self, target="plugin_parameter", action=None, **kwargs):
         from .. import facade as F

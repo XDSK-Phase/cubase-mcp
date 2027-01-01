@@ -1,492 +1,1059 @@
 {
-"source": "Parameter tables in the program files of Cubase 16.0.5.174; not seen live. plugin_parameters_read is the truth.",
-"sealed": "modulation-r2 a4bc851ebe5d",
-"modulators": {
-"10A2D66DDD605245A821F29A91CF3B71": {
-"name": "LFO",
-"audio_sidechain": false,
-"midi_input": true,
-"output_parameter_id": 1000,
-"settings": [
-{
-"parameter_id": 1,
-"title": "Waveform",
-"values": [
-"Sine",
-"Triangle",
-"Saw",
-"Pulse",
-"Ramp",
-"Log",
-"S & H 1",
-"S & H 2"
-]
-},
-{
-"parameter_id": 2,
-"title": "Frequency",
-"range": [
-0.01,
-30
-],
-"unit": "Hz"
-},
-{
-"parameter_id": 3,
-"title": "Note",
-"values": [
-"16",
-"12",
-"8",
-"7",
-"6",
-"5",
-"4",
-"3",
-"2",
-"1",
-"1/2",
-"1/4",
-"1/8",
-"1/16",
-"1/32",
-"1/1T",
-"1/2T",
-"1/4T",
-"1/8T",
-"1/16T",
-"1/32T",
-"1/1D",
-"1/2D",
-"1/4D",
-"1/8D",
-"1/16D",
-"1/32D"
-]
-},
-{
-"parameter_id": 20,
-"title": "Phase",
-"range": [
-0,
-360
-],
-"unit": "deg"
-},
-{
-"parameter_id": 21,
-"title": "Random Phase",
-"values": [
-"off",
-"on"
-]
-},
-{
-"parameter_id": 4,
-"title": "Sync Mode",
-"values": [
-"Frequency",
-"Note"
-]
-},
-{
-"parameter_id": 5,
-"title": "Shape",
-"range": [
-0,
-100
-],
-"unit": "%"
-},
-{
-"parameter_id": 6,
-"title": "Retrigger Mode",
-"values": [
-"Free",
-"Sync to Project Start",
-"MIDI"
-]
-},
-{
-"parameter_id": 50,
-"title": "Bypass",
-"values": [
-"off",
-"on"
-]
-},
-{
-"parameter_id": 101,
-"title": "Retrigger",
-"values": [
-"off",
-"on"
-]
-},
-{
-"parameter_id": 102,
-"title": "Hold Modulator Output",
-"values": [
-"off",
-"on"
-]
-}
-]
-},
-"FA926116218E9D4EB7A6521FD796780B": {
-"name": "Shaper",
-"audio_sidechain": false,
-"midi_input": true,
-"output_parameter_id": 1000,
-"settings": [
-{
-"parameter_id": 1,
-"title": "Mode",
-"values": [
-"Loop",
-"One-Shot"
-],
-"automatable": false
-},
-{
-"parameter_id": 2,
-"title": "Frequency",
-"range": [
-0.01,
-30
-],
-"unit": "Hz"
-},
-{
-"parameter_id": 3,
-"title": "Note",
-"values": [
-"16",
-"12",
-"8",
-"7",
-"6",
-"5",
-"4",
-"3",
-"2",
-"1",
-"1/2",
-"1/4",
-"1/8",
-"1/16",
-"1/32",
-"1/1T",
-"1/2T",
-"1/4T",
-"1/8T",
-"1/16T",
-"1/32T",
-"1/1D",
-"1/2D",
-"1/4D",
-"1/8D",
-"1/16D",
-"1/32D"
-]
-},
-{
-"parameter_id": 20,
-"title": "Phase",
-"range": [
-0,
-360
-],
-"unit": "deg"
-},
-{
-"parameter_id": 21,
-"title": "Random Phase",
-"values": [
-"off",
-"on"
-]
-},
-{
-"parameter_id": 4,
-"title": "Sync Mode",
-"values": [
-"Frequency",
-"Note"
-]
-},
-{
-"parameter_id": 6,
-"title": "Retrigger Mode",
-"values": [
-"Free",
-"Sync to Project Start",
-"MIDI"
-]
-},
-{
-"parameter_id": 50,
-"title": "Bypass",
-"values": [
-"off",
-"on"
-]
-},
-{
-"parameter_id": 101,
-"title": "Retrigger",
-"values": [
-"off",
-"on"
-]
-},
-{
-"parameter_id": 102,
-"title": "Hold Modulator Output",
-"values": [
-"off",
-"on"
-]
-},
-{
-"parameter_id": 103,
-"title": "Snap to Grid",
-"values": [
-"off",
-"on"
-]
-},
-{
-"parameter_id": 200,
-"title": "Curve",
-"note": "curve points: data, not a number. The ready-made shapes are buttons in the panel, by hand only. Copying settings to another Shaper leaves the curve out; for a shape by tool use the Step Modulator.",
-"automatable": false
-},
-{
-"parameter_id": 201,
-"title": "Grid Resolution",
-"range": [
-1,
-32
-],
-"automatable": false
-}
-]
-},
-"F3E819643B00034B8EBE4D7A6EA2253D": {
-"name": "Step Modulator",
-"audio_sidechain": false,
-"midi_input": true,
-"output_parameter_id": 1000,
-"settings": [
-{
-"parameter_id": 256,
-"title": "Number of Steps",
-"range": [
-2,
-32
-]
-},
-{
-"parameter_id": 257,
-"title": "Sync Mode",
-"values": [
-"Frequency",
-"Note"
-]
-},
-{
-"parameter_id": 258,
-"title": "Note",
-"values": [
-"1",
-"1/2",
-"1/4",
-"1/8",
-"1/16",
-"1/32",
-"1/64",
-"1/128",
-"1/256",
-"1T",
-"1/2T",
-"1/4T",
-"1/8T",
-"1/16T",
-"1/32T",
-"1/64T",
-"1/128T",
-"1/256T",
-"1D",
-"1/2D",
-"1/4D",
-"1/8D",
-"1/16D",
-"1/32D",
-"1/64D",
-"1/128D",
-"1/256D"
-]
-},
-{
-"parameter_id": 260,
-"title": "Frequency",
-"range": [
-0.01,
-30
-],
-"unit": "Hz"
-},
-{
-"parameter_id": 261,
-"title": "Retrigger Mode",
-"values": [
-"Free",
-"Sync to Project Start",
-"MIDI"
-]
-},
-{
-"parameter_id": 262,
-"title": "Slope",
-"values": [
-"No Slope",
-"Slope on Rising Edges",
-"Slope on Falling Edges",
-"Slope on All Edges"
-]
-},
-{
-"parameter_id": 263,
-"title": "Slope Amount",
-"range": [
-0,
-100
-],
-"unit": "%"
-},
-{
-"parameter_id": 264,
-"title": "Hold Modulator Output",
-"values": [
-"off",
-"on"
-]
-},
-{
-"parameter_id": 265,
-"title": "Retrigger",
-"values": [
-"off",
-"on"
-]
-},
-{
-"parameter_id": "266..297",
-"title": "Step 1..32",
-"range": [
--1,
-1
-]
-},
-{
-"parameter_id": 298,
-"title": "Bypass",
-"values": [
-"off",
-"on"
-]
-},
-{
-"parameter_id": 299,
-"title": "snap",
-"values": [
-"off",
-"on"
-],
-"automatable": false
-}
-],
-"recipe": "An exact shape on the grid: one plugin_parameters_set with Number of Steps, Sync Mode='Note', Note, Retrigger Mode='Sync to Project Start' and Step 1..n (parameter_id 265+n, normalized=(value+1)/2). Slope smooths the edges."
-},
-"55162173B5B74EB98C6B42CF7E03B6F5": {
-"name": "Macro Knob",
-"audio_sidechain": false,
-"midi_input": false,
-"output_parameter_id": 1000,
-"settings": [
-{
-"parameter_id": 1,
-"title": "Macro Knob",
-"range": [
--100,
-100
-],
-"unit": "%"
-},
-{
-"parameter_id": 3,
-"title": "Bypass",
-"values": [
-"off",
-"on"
-]
-}
-]
-},
-"99E97C464B60431E8CD41256A4BE9956": {
-"name": "Envelope Follower",
-"audio_sidechain": true,
-"midi_input": false,
-"output_parameter_id": 1000,
-"settings": [
-{
-"parameter_id": 1,
-"title": "Attack",
-"range": [
-0,
-100
-],
-"unit": "%",
-"note": "1 ms per percent: 10 % = 10 ms, 100 % = 100 ms, at least 0.5 ms. Probably a time constant (63 % of the way). Read in code, not seen live"
-},
-{
-"parameter_id": 2,
-"title": "Release",
-"range": [
-0,
-100
-],
-"unit": "%",
-"note": "15 ms per percent: 10 % = 150 ms, 25 % = 375 ms, 100 % = 1500 ms, at least 5 ms. Probably a time constant (63 % of the way). Read in code, not seen live"
-},
-{
-"parameter_id": 3,
-"title": "Threshold",
-"range": [
-0,
-100
-],
-"unit": "%"
-},
-{
-"parameter_id": 4,
-"title": "Gain",
-"range": [
--100,
-100
-],
-"unit": "%"
-},
-{
-"parameter_id": 5,
-"title": "Bypass",
-"values": [
-"off",
-"on"
-]
-}
-]
-}
-}
+ "source": "Cubase 16.0.5.174 factory definitions. Check actual titles and IDs on the current instance.",
+ "sealed": "modulation-r2 a4bc851ebe5d",
+ "modulators": {
+  "10A2D66DDD605245A821F29A91CF3B71": {
+   "name": "LFO",
+   "audio_sidechain": false,
+   "midi_input": true,
+   "output_parameter_id": 1000,
+   "settings": [
+    {
+     "parameter_id": 1,
+     "title": "Waveform",
+     "values": [
+      "Sine",
+      "Triangle",
+      "Saw",
+      "Pulse",
+      "Ramp",
+      "Log",
+      "S & H 1",
+      "S & H 2"
+     ]
+    },
+    {
+     "parameter_id": 2,
+     "title": "Frequency",
+     "range": [
+      0.01,
+      30
+     ],
+     "unit": "Hz"
+    },
+    {
+     "parameter_id": 3,
+     "title": "Note",
+     "values": [
+      "16",
+      "12",
+      "8",
+      "7",
+      "6",
+      "5",
+      "4",
+      "3",
+      "2",
+      "1",
+      "1/2",
+      "1/4",
+      "1/8",
+      "1/16",
+      "1/32",
+      "1/1T",
+      "1/2T",
+      "1/4T",
+      "1/8T",
+      "1/16T",
+      "1/32T",
+      "1/1D",
+      "1/2D",
+      "1/4D",
+      "1/8D",
+      "1/16D",
+      "1/32D"
+     ]
+    },
+    {
+     "parameter_id": 20,
+     "title": "Phase",
+     "range": [
+      0,
+      360
+     ],
+     "unit": "deg"
+    },
+    {
+     "parameter_id": 21,
+     "title": "Random Phase",
+     "values": [
+      "off",
+      "on"
+     ]
+    },
+    {
+     "parameter_id": 4,
+     "title": "Sync Mode",
+     "values": [
+      "Frequency",
+      "Note"
+     ]
+    },
+    {
+     "parameter_id": 5,
+     "title": "Shape",
+     "range": [
+      0,
+      100
+     ],
+     "unit": "%"
+    },
+    {
+     "parameter_id": 6,
+     "title": "Retrigger Mode",
+     "values": [
+      "Free",
+      "Sync to Project Start",
+      "MIDI"
+     ]
+    },
+    {
+     "parameter_id": 50,
+     "title": "Bypass",
+     "values": [
+      "off",
+      "on"
+     ]
+    },
+    {
+     "parameter_id": 101,
+     "title": "Retrigger",
+     "values": [
+      "off",
+      "on"
+     ]
+    },
+    {
+     "parameter_id": 102,
+     "title": "Hold Modulator Output",
+     "values": [
+      "off",
+      "on"
+     ]
+    }
+   ],
+   "output_read": {
+    "query": "id:1000",
+    "title": "__MOD:Out",
+    "read_only": true,
+    "unit": "%"
+   },
+   "phase_read": {
+    "query": "id:100",
+    "title": "Phase Monitor",
+    "read_only": true,
+    "unit": "%"
+   }
+  },
+  "FA926116218E9D4EB7A6521FD796780B": {
+   "name": "Shaper",
+   "audio_sidechain": false,
+   "midi_input": true,
+   "output_parameter_id": 1000,
+   "settings": [
+    {
+     "parameter_id": 1,
+     "title": "Mode",
+     "values": [
+      "Loop",
+      "One-Shot"
+     ],
+     "automatable": false
+    },
+    {
+     "parameter_id": 2,
+     "title": "Frequency",
+     "range": [
+      0.01,
+      30
+     ],
+     "unit": "Hz"
+    },
+    {
+     "parameter_id": 3,
+     "title": "Note",
+     "values": [
+      "16",
+      "12",
+      "8",
+      "7",
+      "6",
+      "5",
+      "4",
+      "3",
+      "2",
+      "1",
+      "1/2",
+      "1/4",
+      "1/8",
+      "1/16",
+      "1/32",
+      "1/1T",
+      "1/2T",
+      "1/4T",
+      "1/8T",
+      "1/16T",
+      "1/32T",
+      "1/1D",
+      "1/2D",
+      "1/4D",
+      "1/8D",
+      "1/16D",
+      "1/32D"
+     ]
+    },
+    {
+     "parameter_id": 20,
+     "title": "Phase",
+     "range": [
+      0,
+      360
+     ],
+     "unit": "deg"
+    },
+    {
+     "parameter_id": 21,
+     "title": "Random Phase",
+     "values": [
+      "off",
+      "on"
+     ]
+    },
+    {
+     "parameter_id": 4,
+     "title": "Sync Mode",
+     "values": [
+      "Frequency",
+      "Note"
+     ]
+    },
+    {
+     "parameter_id": 6,
+     "title": "Retrigger Mode",
+     "values": [
+      "Free",
+      "Sync to Project Start",
+      "MIDI"
+     ]
+    },
+    {
+     "parameter_id": 50,
+     "title": "Bypass",
+     "values": [
+      "off",
+      "on"
+     ]
+    },
+    {
+     "parameter_id": 101,
+     "title": "Retrigger",
+     "values": [
+      "off",
+      "on"
+     ]
+    },
+    {
+     "parameter_id": 102,
+     "title": "Hold Modulator Output",
+     "values": [
+      "off",
+      "on"
+     ]
+    },
+    {
+     "parameter_id": 103,
+     "title": "Snap to Grid",
+     "values": [
+      "off",
+      "on"
+     ]
+    },
+    {
+     "parameter_id": 200,
+     "title": "Curve",
+     "note": "Curve is a data block, often absent from the parameter table. Do not write a number.",
+     "automatable": false,
+     "panel_shapes": [
+      "ADSR",
+      "Ramp Down",
+      "Ramp Up",
+      "Ducker",
+      "Swell",
+      "Sweep",
+      "Bowl",
+      "Flat"
+     ]
+    },
+    {
+     "parameter_id": 201,
+     "title": "Grid Resolution",
+     "range": [
+      1,
+      32
+     ],
+     "automatable": false,
+     "note": "Grid control, not the curve. Can be absent from the controller."
+    }
+   ],
+   "output_read": {
+    "query": "id:1000",
+    "title": "__MOD:Out",
+    "read_only": true,
+    "unit": "%"
+   },
+   "phase_read": {
+    "query": "id:100",
+    "title": "Phase Monitor",
+    "read_only": true,
+    "unit": "%"
+   }
+  },
+  "F3E819643B00034B8EBE4D7A6EA2253D": {
+   "name": "Step Modulator",
+   "audio_sidechain": false,
+   "midi_input": true,
+   "output_parameter_id": 1000,
+   "settings": [
+    {
+     "parameter_id": 256,
+     "title": "Number of Steps",
+     "range": [
+      2,
+      32
+     ]
+    },
+    {
+     "parameter_id": 257,
+     "title": "Sync Mode",
+     "values": [
+      "Frequency",
+      "Note"
+     ]
+    },
+    {
+     "parameter_id": 258,
+     "title": "Note",
+     "values": [
+      "1",
+      "1/2",
+      "1/4",
+      "1/8",
+      "1/16",
+      "1/32",
+      "1/64",
+      "1/128",
+      "1/256",
+      "1T",
+      "1/2T",
+      "1/4T",
+      "1/8T",
+      "1/16T",
+      "1/32T",
+      "1/64T",
+      "1/128T",
+      "1/256T",
+      "1D",
+      "1/2D",
+      "1/4D",
+      "1/8D",
+      "1/16D",
+      "1/32D",
+      "1/64D",
+      "1/128D",
+      "1/256D"
+     ]
+    },
+    {
+     "parameter_id": 260,
+     "title": "Frequency",
+     "range": [
+      0.01,
+      30
+     ],
+     "unit": "Hz"
+    },
+    {
+     "parameter_id": 261,
+     "title": "Retrigger Mode",
+     "values": [
+      "Free",
+      "Sync to Project Start",
+      "MIDI"
+     ]
+    },
+    {
+     "parameter_id": 262,
+     "title": "Slope",
+     "values": [
+      "No Slope",
+      "Slope on Rising Edges",
+      "Slope on Falling Edges",
+      "Slope on All Edges"
+     ]
+    },
+    {
+     "parameter_id": 263,
+     "title": "Slope Amount",
+     "range": [
+      0,
+      100
+     ],
+     "unit": "%"
+    },
+    {
+     "parameter_id": 264,
+     "title": "Hold Modulator Output",
+     "values": [
+      "off",
+      "on"
+     ]
+    },
+    {
+     "parameter_id": 265,
+     "title": "Retrigger",
+     "values": [
+      "off",
+      "on"
+     ]
+    },
+    {
+     "parameter_id": "266..297",
+     "title": "Step 1..32",
+     "range": [
+      -1,
+      1
+     ]
+    },
+    {
+     "parameter_id": 298,
+     "title": "Bypass",
+     "values": [
+      "off",
+      "on"
+     ]
+    },
+    {
+     "parameter_id": 299,
+     "title": "snap",
+     "values": [
+      "off",
+      "on"
+     ],
+     "automatable": false
+    }
+   ],
+   "recipe": "An exact shape on the grid: one plugin_parameters_set with Number of Steps, Sync Mode='Note', Note, Retrigger Mode='Sync to Project Start' and Step 1..n (parameter_id 265+n, normalized=(value+1)/2). Slope smooths the edges.",
+   "output_read": {
+    "query": "id:1000",
+    "title": "__MOD:Out",
+    "read_only": true,
+    "unit": "%"
+   }
+  },
+  "55162173B5B74EB98C6B42CF7E03B6F5": {
+   "name": "Macro Knob",
+   "audio_sidechain": false,
+   "midi_input": false,
+   "output_parameter_id": 1000,
+   "settings": [
+    {
+     "parameter_id": 1,
+     "title": "Macro Knob",
+     "range": [
+      -100,
+      100
+     ],
+     "unit": "%"
+    },
+    {
+     "parameter_id": 3,
+     "title": "Bypass",
+     "values": [
+      "off",
+      "on"
+     ]
+    }
+   ],
+   "output_read": {
+    "query": "id:1000",
+    "title": "__MOD:Out",
+    "read_only": true,
+    "unit": "%"
+   }
+  },
+  "99E97C464B60431E8CD41256A4BE9956": {
+   "name": "Envelope Follower",
+   "audio_sidechain": true,
+   "midi_input": false,
+   "output_parameter_id": 1000,
+   "settings": [
+    {
+     "parameter_id": 1,
+     "title": "Attack",
+     "range": [
+      0,
+      100
+     ],
+     "unit": "%",
+     "note": "1 ms per percent: 10 % = 10 ms, 100 % = 100 ms, at least 0.5 ms. Probably a time constant (63 % of the way). Read in code, not seen live"
+    },
+    {
+     "parameter_id": 2,
+     "title": "Release",
+     "range": [
+      0,
+      100
+     ],
+     "unit": "%",
+     "note": "15 ms per percent: 10 % = 150 ms, 25 % = 375 ms, 100 % = 1500 ms, at least 5 ms. Probably a time constant (63 % of the way). Read in code, not seen live"
+    },
+    {
+     "parameter_id": 3,
+     "title": "Threshold",
+     "range": [
+      0,
+      100
+     ],
+     "unit": "%"
+    },
+    {
+     "parameter_id": 4,
+     "title": "Gain",
+     "range": [
+      -100,
+      100
+     ],
+     "unit": "%"
+    },
+    {
+     "parameter_id": 5,
+     "title": "Bypass",
+     "values": [
+      "off",
+      "on"
+     ]
+    }
+   ],
+   "output_read": {
+    "query": "id:1000",
+    "title": "__MOD:Out",
+    "read_only": true,
+    "unit": "%"
+   }
+  },
+  "419414D4DA3E5BD98F699EDA551B7DEE": {
+   "name": "ModScripter",
+   "settings": [],
+   "source": "ModScripter 1.2.0.148 factory declarations. script_index is not parameter_id. Resolve by title on the loaded instance.",
+   "note": "The loaded script defines the controls. Read the current instance.",
+   "midi_mapping": {
+    "scope": "ModScripter documentation. Requires a routed MIDI input. Check the assigned script and current ports.",
+    "input_cc": 1,
+    "custom_parameters_1_to_8_cc": [
+     16,
+     17,
+     18,
+     19,
+     80,
+     81,
+     82,
+     83
+    ]
+   }
+  },
+  "CF4F4D5649064C91B238A34F0A49E6B6": {
+   "name": "Attack Decay",
+   "settings": [
+    {
+     "script_index": 1,
+     "title": "Note",
+     "values": [
+      "16",
+      "12",
+      "8",
+      "7",
+      "6",
+      "5",
+      "4",
+      "3",
+      "2",
+      "1",
+      "1/2",
+      "1/4",
+      "1/8",
+      "1/16",
+      "1/32",
+      "1/64",
+      "1 T",
+      "1/2 T",
+      "1/4 T",
+      "1/8 T",
+      "1/16 T",
+      "1/32 T",
+      "1/64 T",
+      "1/2 D",
+      "1/4 D",
+      "1/8 D",
+      "1/16 D",
+      "1/32 D",
+      "1/64 D"
+     ],
+     "parameter_id": 3
+    },
+    {
+     "script_index": 2,
+     "title": "Curve Shape",
+     "unit": "",
+     "range": [
+      0,
+      100
+     ],
+     "parameter_id": 4
+    },
+    {
+     "script_index": 3,
+     "title": "Skew",
+     "unit": "%",
+     "range": [
+      0,
+      100
+     ],
+     "parameter_id": 5
+    },
+    {
+     "script_index": 4,
+     "title": "Retrigger Mode",
+     "values": [
+      "Free",
+      "Sync to Project Start"
+     ],
+     "parameter_id": 6
+    },
+    {
+     "script_index": 5,
+     "title": "Retrigger",
+     "values": [
+      false,
+      true
+     ],
+     "momentary": true,
+     "parameter_id": 7
+    }
+   ],
+   "source": "Cubase 16.0.5.174, stock instance. parameter_id is the observed control ID. script_index is the declaration order. Check the loaded titles for custom scripts."
+  },
+  "7D4A55F8DFF34EC7AD76CE978CF226B8": {
+   "name": "Crossfader",
+   "settings": [
+    {
+     "script_index": 1,
+     "title": "Modulator Input 1",
+     "unit": "%",
+     "range": [
+      0,
+      100
+     ],
+     "parameter_id": 3
+    },
+    {
+     "script_index": 2,
+     "title": "Crossfade",
+     "unit": "%",
+     "range": [
+      0,
+      100
+     ],
+     "parameter_id": 4
+    },
+    {
+     "script_index": 3,
+     "title": "Modulator Input 2",
+     "unit": "%",
+     "range": [
+      0,
+      100
+     ],
+     "parameter_id": 5
+    }
+   ],
+   "source": "Cubase 16.0.5.174, stock instance. parameter_id is the observed control ID. script_index is the declaration order. Check the loaded titles for custom scripts."
+  },
+  "6C7882ADC3344CB3983E96A8B9E8E797": {
+   "name": "Random",
+   "settings": [
+    {
+     "script_index": 1,
+     "title": "Model",
+     "values": [
+      "Perlin",
+      "Random Bezier",
+      "Random Lines",
+      "Lorenz Σ",
+      "Lorenz Ρ",
+      "Lorenz Β",
+      "Rössler X",
+      "Rössler Y",
+      "Rössler Z"
+     ],
+     "parameter_id": 3
+    },
+    {
+     "script_index": 2,
+     "title": "Speed",
+     "unit": "%",
+     "range": [
+      0,
+      100
+     ],
+     "parameter_id": 4
+    }
+   ],
+   "source": "Cubase 16.0.5.174, stock instance. parameter_id is the observed control ID. script_index is the declaration order. Check the loaded titles for custom scripts."
+  },
+  "B754A2D90E87429582EA5F13A9A99BA1": {
+   "name": "Sample & Hold",
+   "settings": [
+    {
+     "script_index": 1,
+     "title": "Modulator Input",
+     "unit": "%",
+     "range": [
+      0,
+      100
+     ],
+     "parameter_id": 3,
+     "note": "Visible input 3. The hidden input 1 has the same name."
+    },
+    {
+     "script_index": 2,
+     "title": "Sync Mode",
+     "values": [
+      false,
+      true
+     ],
+     "parameter_id": 4
+    },
+    {
+     "script_index": 3,
+     "title": "Note",
+     "values": [
+      "16",
+      "12",
+      "8",
+      "7",
+      "6",
+      "5",
+      "4",
+      "3",
+      "2",
+      "1",
+      "1/2",
+      "1/4",
+      "1/8",
+      "1/16",
+      "1/32",
+      "1/64",
+      "1 T",
+      "1/2 T",
+      "1/4 T",
+      "1/8 T",
+      "1/16 T",
+      "1/32 T",
+      "1/64 T",
+      "1/2 D",
+      "1/4 D",
+      "1/8 D",
+      "1/16 D",
+      "1/32 D",
+      "1/64 D"
+     ],
+     "parameter_id": 5
+    },
+    {
+     "script_index": 4,
+     "title": "Frequency",
+     "unit": "Hz",
+     "range": [
+      0,
+      30
+     ],
+     "parameter_id": 6
+    },
+    {
+     "script_index": 5,
+     "title": "Retrigger Mode",
+     "values": [
+      "Free",
+      "Sync to Project Start"
+     ],
+     "parameter_id": 7
+    },
+    {
+     "script_index": 6,
+     "title": "Retrigger",
+     "values": [
+      false,
+      true
+     ],
+     "momentary": true,
+     "parameter_id": 8
+    }
+   ],
+   "source": "Cubase 16.0.5.174, stock instance. parameter_id is the observed control ID. script_index is the declaration order. Check the loaded titles for custom scripts.",
+   "note": "The audio sidechain overrides Modulator Input. Sync Mode selects Note or Frequency."
+  },
+  "20DD60F1B2854733AA28D0EBDEB0D486": {
+   "name": "Morph LFO",
+   "settings": [
+    {
+     "script_index": 1,
+     "title": "Note (LFO 1)",
+     "values": [
+      "16",
+      "12",
+      "8",
+      "7",
+      "6",
+      "5",
+      "4",
+      "3",
+      "2",
+      "1",
+      "1/2",
+      "1/4",
+      "1/8",
+      "1/16",
+      "1/32",
+      "1/64",
+      "1 T",
+      "1/2 T",
+      "1/4 T",
+      "1/8 T",
+      "1/16 T",
+      "1/32 T",
+      "1/64 T",
+      "1/2 D",
+      "1/4 D",
+      "1/8 D",
+      "1/16 D",
+      "1/32 D",
+      "1/64 D"
+     ],
+     "parameter_id": 3
+    },
+    {
+     "script_index": 2,
+     "title": "Waveform (LFO 1)",
+     "values": [
+      "Sine",
+      "Triangle",
+      "Saw",
+      "Ramp",
+      "Square",
+      "Pulse"
+     ],
+     "parameter_id": 4
+    },
+    {
+     "script_index": 3,
+     "title": "Waveform (LFO 2)",
+     "values": [
+      "Sine",
+      "Triangle",
+      "Saw",
+      "Ramp",
+      "Square",
+      "Pulse"
+     ],
+     "parameter_id": 5
+    },
+    {
+     "script_index": 4,
+     "title": "Morph",
+     "unit": "%",
+     "range": [
+      -100,
+      100
+     ],
+     "parameter_id": 6
+    },
+    {
+     "script_index": 5,
+     "title": "Retrigger Mode",
+     "values": [
+      "Free",
+      "Sync to Project Start"
+     ],
+     "parameter_id": 7
+    },
+    {
+     "script_index": 6,
+     "title": "Phase (LFO 1)",
+     "unit": "deg",
+     "range": [
+      0,
+      360
+     ],
+     "parameter_id": 8
+    },
+    {
+     "script_index": 7,
+     "title": "Phase (LFO 2)",
+     "unit": "deg",
+     "range": [
+      0,
+      360
+     ],
+     "parameter_id": 9
+    },
+    {
+     "script_index": 8,
+     "title": "Retrigger",
+     "values": [
+      false,
+      true
+     ],
+     "momentary": true,
+     "parameter_id": 10
+    },
+    {
+     "script_index": 9,
+     "title": "Note (LFO 2)",
+     "values": [
+      "16",
+      "12",
+      "8",
+      "7",
+      "6",
+      "5",
+      "4",
+      "3",
+      "2",
+      "1",
+      "1/2",
+      "1/4",
+      "1/8",
+      "1/16",
+      "1/32",
+      "1/64",
+      "1 T",
+      "1/2 T",
+      "1/4 T",
+      "1/8 T",
+      "1/16 T",
+      "1/32 T",
+      "1/64 T",
+      "1/2 D",
+      "1/4 D",
+      "1/8 D",
+      "1/16 D",
+      "1/32 D",
+      "1/64 D"
+     ],
+     "parameter_id": 17
+    },
+    {
+     "script_index": 10,
+     "title": "Sync Note",
+     "values": [
+      false,
+      true
+     ],
+     "parameter_id": 18
+    }
+   ],
+   "source": "Cubase 16.0.5.174, stock instance. parameter_id is the observed control ID. script_index is the declaration order. Check the loaded titles for custom scripts."
+  },
+  "BA4FCC8442AF498F98995F8C68833519": {
+   "name": "Wavefold LFO",
+   "settings": [
+    {
+     "script_index": 1,
+     "title": "Note",
+     "values": [
+      "16",
+      "12",
+      "8",
+      "7",
+      "6",
+      "5",
+      "4",
+      "3",
+      "2",
+      "1",
+      "1/2",
+      "1/4",
+      "1/8",
+      "1/16",
+      "1/32",
+      "1/64",
+      "1 T",
+      "1/2 T",
+      "1/4 T",
+      "1/8 T",
+      "1/16 T",
+      "1/32 T",
+      "1/64 T",
+      "1/2 D",
+      "1/4 D",
+      "1/8 D",
+      "1/16 D",
+      "1/32 D",
+      "1/64 D"
+     ],
+     "parameter_id": 3
+    },
+    {
+     "script_index": 2,
+     "title": "Shape",
+     "unit": "%",
+     "range": [
+      0,
+      100
+     ],
+     "parameter_id": 4
+    },
+    {
+     "script_index": 3,
+     "title": "Fold",
+     "unit": "",
+     "range": [
+      0,
+      6
+     ],
+     "parameter_id": 5
+    },
+    {
+     "script_index": 4,
+     "title": "Phase",
+     "unit": "deg",
+     "range": [
+      0,
+      360
+     ],
+     "parameter_id": 6
+    },
+    {
+     "script_index": 5,
+     "title": "Retrigger Mode",
+     "values": [
+      "Free",
+      "Sync to Project Start"
+     ],
+     "parameter_id": 7
+    },
+    {
+     "script_index": 6,
+     "title": "Retrigger",
+     "values": [
+      false,
+      true
+     ],
+     "momentary": true,
+     "parameter_id": 8
+    }
+   ],
+   "source": "Cubase 16.0.5.174, stock instance. parameter_id is the observed control ID. script_index is the declaration order. Check the loaded titles for custom scripts."
+  }
+ }
 }

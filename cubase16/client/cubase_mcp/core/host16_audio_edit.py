@@ -85,7 +85,8 @@ UNDOS = {e.undo: op for op, e in EDITS.items()}
 ACKS = {e.acknowledge: op for op, e in EDITS.items() if e.acknowledge}
 UNFADE = "remove_crossfade"
 SAMPLER296 = "create_sampler_track_from_audio_event"
-OPS = READS | set(EDITS) | set(RETAINS) | set(UNDOS) | set(ACKS) | {UNFADE, SAMPLER296}
+REPLACE_CLIP = "replace_audio_clip"
+OPS = READS | set(EDITS) | set(RETAINS) | set(UNDOS) | set(ACKS) | {UNFADE, SAMPLER296, REPLACE_CLIP}
 # A reply that speaks about the project or the bridge, not about one event: the other events would get the same answer.
 _CALL_WIDE = re.compile(r"(?i)active_(root|project)|expected_(pid|root)|matching_PID|receipts?_required|pending|history")
 READABLE = "arrangement_read and audio_event_read do work on 16."
@@ -103,7 +104,7 @@ def refusal_of(table: dict, only, op: str) -> tuple[str, str | None] | None:
     rows = [r for r in table.get("operation_levels") or () if isinstance(r, dict) and r.get("operation") == op]
     named = next((r for r in table.get("refused_operations") or ()
                   if isinstance(r, dict) and r.get("operation") == op), None)
-    if op in (UNFADE, SAMPLER296):
+    if op in (UNFADE, SAMPLER296, REPLACE_CLIP):
         # Never rely on a name-only 15 capability, mixed protocol rows or a
         # refusal shadowed by a row. available_now may still be false before W11.
         if named is not None:
@@ -136,6 +137,8 @@ def works_now(session) -> str:
         served.append(UNFADE)
     if serves(session, SAMPLER296):
         served.append("create_sampler_track")
+    if serves(session, REPLACE_CLIP):
+        served.append("replace_clip")
     return READABLE + (f" Audio edits this bridge serves now: {', '.join(served)}." if served else
                        " This edit is done by hand there.")
 
@@ -263,6 +266,11 @@ class AudioLane:
     def call(self, op: str, command: str, writes: bool, checkpoint) -> dict:
         if op == TREE:
             return self.tree()
+        if op == REPLACE_CLIP:
+            if not writes:
+                raise BridgeError(f"{op} requires a write call.", outcome="not_submitted")
+            # A single immediate host command carries its own history entry.
+            return self.s.native(command, writes=True, checkpoint=checkpoint)
         if op in (UNFADE, SAMPLER296):
             # Immediate native history command, not a create/retain pair.
             # No recovery write, receipt, fallback, implicit selection or retry.
@@ -529,20 +537,49 @@ class AudioLane:
                 self.rows[r["event_id"]] = dict(r)
         self.rows[ref] = {"event_path": list(path), **row}
 
-    def _token_pages(self, nodes: list[dict], checkpoint, wanted) -> None:
+    def fill_display_names(self, target, nodes, checkpoint=None):
+        """Complete all missing peers before resolving a name, never a project ID."""
+        if (not isinstance(target, str) or not target or target == "@selected"
+                or target.startswith(self.s.project.id + ".")):
+            return
+        from .host16_reads import _PART_ID, is_audio_child_id
+        if _PART_ID.fullmatch(target) or is_audio_child_id(target):
+            return
+        missing = [n for n in nodes if not (isinstance(n.get("name"), str) and n["name"])
+                   and not n.get("_display_read459")]
+        if not missing:
+            return
+        caps = features(self.s.only)
+        if caps.get("clip_frame_v1") is not True:
+            return
+        self._token_pages(missing, checkpoint, (), display=True)
+
+    def _token_pages(self, nodes: list[dict], checkpoint, wanted, *, display=False) -> None:
         """Only when the build includes CAS tokens in bounds. Never infer write access from a read.
         Do not mix a partial page with single reads, or reuse rows after a stopped read.
         Each eventual mutation still carries the matching per-event state token.
         """
         import math
-        self._read_level()
+        if display:
+            # Reuse this session's observed read level and the same formal
+            # clip-frame projection as arrangement_read. No write tokens.
+            level = features(self.s.only).get("formal_read_level")
+            if type(level) is int and level > 0:
+                ladder = self.s.ladder
+                ladder.ensure(level, _just_read=ladder.table())
+                if (ladder.table().level_for(GEOMETRY) or 0) <= level:
+                    self._ready.add(GEOMETRY)
+        else:
+            self._read_level()
+        suffix = ":clip_frame=1" if display else ""
+        anchor = None
         base = f"{GEOMETRY}:{self.s.project.wire}:bounds="
         pending = {}
         at = 0
         while at < len(nodes):
             keys = []
             expected = {}
-            size = len(base)
+            size = len(base) + len(suffix)
             while at < len(nodes) and len(keys) < _BOUNDS_PAGE:
                 n = nodes[at]
                 ref, path, parent = n["event_ref"], n["event_path"], n.get("parent_event_ref")
@@ -562,7 +599,7 @@ class AudioLane:
                 raise BridgeError("The audio event identity does not fit in the host request.", outcome="not_submitted")
             if checkpoint is not None:
                 checkpoint()
-            reply = self.send(base + ",".join(keys))
+            reply = self.send(base + ",".join(keys) + suffix)
             def stale(why):
                 raise BridgeError(f"Cubase could not verify the selected audio events ({why}). "
                                   "Refresh arrangement_read.", outcome="not_submitted", request_id=reply.get("id"))
@@ -576,6 +613,15 @@ class AudioLane:
                     or not isinstance(rows, list) or len(rows) != len(keys)
                     or reply.get("observed_Audio_events") != len(keys)):
                 stale(reply.get("error") or "incomplete bounds or different project")
+            if display:
+                from .host16_reads import _ok_reply
+                stamp = reply.get("clip_frame_history"), reply.get("clip_frame_tree")
+                if (not _ok_reply(reply, self.s.project) or reply.get("serialization_called") is not False
+                        or reply.get("references_balanced") is not True
+                        or any(not isinstance(k, str) or not re.fullmatch("[0-9a-f]{1,16}", k) for k in stamp)
+                        or anchor is not None and stamp != anchor):
+                    stale("audio display names changed during lookup")
+                anchor = stamp
             for row in rows:
                 ref = row.get("event_id") if type(row) is dict else None
                 if type(ref) is not str or ref not in expected or row.get("event_ref") != ref:
@@ -584,6 +630,12 @@ class AudioLane:
                 if (row.get("parent_event_ref") != parent or row.get("event_path") != path
                         or any(type(n) is not int for n in row["event_path"])):
                     stale("event moved")
+                if display:
+                    if (ref in pending or row.get("clip_frame_verified") is not True
+                            or row.get("state_token_unavailable")):
+                        stale("incomplete clip display identity, use the exact event ID")
+                    pending[ref] = row.get("name")
+                    continue
                 if ref in wanted and (row.get("complete_known_payload") is not True or row.get("write_eligible") is not True
                         or row.get("geometry_read_eligible", True) is not True or row.get("state_token_unavailable")
                         or not isinstance(row.get("state_token"), str)
@@ -598,6 +650,15 @@ class AudioLane:
                     "event_id": ref, "event_path": path, "project_start_seconds": start, "project_end_seconds": end})
             if expected:
                 stale("missing event")
+        if display:
+            # Only publish after every page agreed. Never let this read
+            # authorize a write or bypass the normal target-token read.
+            for node in nodes:
+                name = pending[node["event_ref"]]
+                node["_display_read459"] = True
+                if isinstance(name, str) and name:
+                    node.update(name=name, name_source="native_event_display")
+            return
         self.rows.update(pending)
 
     def _pages(self, nodes: list[dict], checkpoint=None) -> None:
@@ -1241,11 +1302,17 @@ def event_detail(session, only, event: str) -> dict | None:
         if exc.outcome != "not_submitted":
             raise
         return None                          # the bridge does not open that read now: the present, partial answer
-    path, ref = CubaseStudio._match_audio_event(project, event, s.audio.nodes())
+    nodes = s.audio.nodes()
+    s.audio.fill_display_names(event, nodes)
+    path, ref = CubaseStudio._match_audio_event(project, event, nodes)
     s.audio.from_rows = False
     # An explicit detail read needs one event. Peers are only needed to plan edits.
     s.audio.prime([ref], peers=False)
     out = dict(read_audio_event(s, project, path, ref, details=False))
+    if not out.get("name") and not event.startswith(project.id + "."):
+        node = next((n for n in nodes if n["event_ref"] == ref), {})
+        if node.get("name_source") == "native_event_display" and node.get("name"):
+            out.update(name=node["name"], name_source="native_event_display")
     out.pop("state_token", None)
     target = s.audio.rows[ref]
     from .host16_audio import pitch_fields407, stretch_fields435

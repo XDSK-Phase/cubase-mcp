@@ -197,7 +197,7 @@ static Verdict verify(const EditReq& e, const PartFrame& before, const mr::MRow*
         if (pos < 0 || used[pos]) { v.why = "existing_event_missing_after_edit"; return v; }
         used[pos] = true;
         mr::MRow want = x;
-        if (row) { projectFields(*row, want); ++v.changed; }
+        if (row) { projectFields(*row, want); ++v.changed; v.tail458.note(static_cast<unsigned>(pos)); }
         const bool moved = row && row->hasTick && !tickBits(want.local, x.local);
         if (!moved) {
             if (pos <= previous) { v.why = "stationary_event_order_changed"; return v; }
@@ -226,7 +226,7 @@ static Verdict verify(const EditReq& e, const PartFrame& before, const mr::MRow*
             v.why = "inserted_event_not_found_with_the_requested_content"; return v;
         }
         if (!ticksExactOf(want, a[pos])) v.ticksExact = false;
-        used[pos] = true; ++v.inserted;
+        used[pos] = true; ++v.inserted; v.tail458.note(static_cast<unsigned>(pos));
     }
     for (unsigned i = 0; i < after.count; ++i) if (!used[i]) { v.why = "unexpected_event_after_edit"; return v; }
     if (v.deleted + v.inserted + v.changed != e.count) { v.why = "request_row_not_observed"; return v; }

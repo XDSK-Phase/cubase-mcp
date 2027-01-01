@@ -1,8 +1,9 @@
 #pragma once
 // Included inside mr. D156 editor-unit-selection-views.hpp / editor-active-context.hpp,
 // with the sealed R20-D rows.json ed.*, wm.*, uw.* and the existing 16 window-reader.
-// OD-2 (lower zone and several open Parts) still needs a visible sandbox comparison.
-// No UI activation, selection service calls or fallback to the Project selection.
+// A registered Key Editor supplies the current context. If none is registered,
+// captureEvents may use the selected events of one selected MIDI Part (R57, R59).
+// Selecting a Part alone never selects its notes. No visibility or focus claim.
 namespace piano {
 namespace lc = host16_lifecycle;
 constexpr lc::Type manager{0x471dce8, ".?AVUWindowManager@Steinberg@@", 0};
@@ -21,8 +22,9 @@ constexpr uintptr_t unitOwner = 0x28, unitViews = 0x38, unitContexts = 0x128, in
 struct Binding {
     uintptr_t window=0, controller=0, unit=0, view=0, ctx=0, primary=0;
     int index=-1, contexts=0;
+    bool eventMarks=false;
     bool same(const Binding& b) const {
-        return window==b.window && controller==b.controller && unit==b.unit && view==b.view &&
+        return eventMarks==b.eventMarks && window==b.window && controller==b.controller && unit==b.unit && view==b.view &&
                ctx==b.ctx && primary==b.primary && index==b.index && contexts==b.contexts;
     }
 };
@@ -260,9 +262,14 @@ static void emitLyricBinding(FILE* f, const Binding& b, uintptr_t root, uintptr_
 }
 static void emit(FILE* f,const Binding& b,uintptr_t root,const PartRead& part,const mt::Filter& filter) {
     fprintf(f,",\"selection_scope\":\"editor_selection\",\"editor_selection_complete\":true,"
-            "\"editor_root\":\"%llx\",\"editor_part_id\":\"%llx\",\"current_context_index\":%d,"
-            "\"editor_source\":\"current_PKeyEditViewer_part_and_native_selected_bit\",\"selected_event_ids\":[",
-            static_cast<unsigned long long>(root),static_cast<unsigned long long>(part.id),b.index);
+            "\"editor_root\":\"%llx\",\"editor_part_id\":\"%llx\",\"current_context_index\":",
+            static_cast<unsigned long long>(root),static_cast<unsigned long long>(part.id));
+    if (b.eventMarks)
+        fputs("null,\"editor_view_verified\":false,"
+              "\"editor_source\":\"single_selected_part_native_midi_event_marks\",\"selected_event_ids\":[",f);
+    else
+        fprintf(f,"%d,\"editor_source\":\"current_PKeyEditViewer_part_and_native_selected_bit\","
+                  "\"selected_event_ids\":[",b.index);
     bool comma=false;
     for (unsigned i=0;i<part.count;++i) {
         const auto& event=midiRows()[part.firstRow+i];
@@ -278,8 +285,9 @@ static void emit(FILE* f,const Binding& b,uintptr_t root,const PartRead& part,co
 static uint64_t scoreSelection(const Binding& b, uintptr_t root, uintptr_t part,
                                uint64_t bound, const MRow* rows, unsigned count) {
     if (!host16_live::strum_editor_commands || !root || !bound || !b.primary || b.primary + 0x20 != part ||
-        b.contexts != 1 || !count || !rows) return 0;
+        (!b.eventMarks && b.contexts != 1) || !count || !rows) return 0;
     mc::Fnv digest;
+    if (b.eventMarks) digest.add(uint32_t(0x4d41524b)); // distinct from a viewer/context
     digest.add(root); digest.add(part); digest.add(bound);
     digest.add(b.window); digest.add(b.controller); digest.add(b.unit);
     digest.add(b.view); digest.add(b.ctx); digest.add(b.index);

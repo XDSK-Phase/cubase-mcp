@@ -53,8 +53,13 @@ def _snapshot(session, plugin_id, ids):
     status = getattr(getattr(session, "only", None), "status", None)
     if not isinstance(status, dict) or not P.enabled(session.only, P.SNAPSHOT):
         raise Unavailable("No instance state reader on this connection.")
-    snap = P._read(session, P.SNAPSHOT, plugin_id, payload=True)
-    chunks = P.files.validate_snapshot(snap, requested=True)
+    flags = (status.get("read_chain") or {}).get("plugin_features") or {}
+    if ".instrument." in plugin_id and flags.get("instrument_display_copy_v1") is True:
+        snap = P._display_copy(session,plugin_id)
+        chunks = P.files.validate_snapshot(snap, requested=False, display_copy=True)
+    else:
+        snap = P._read(session, P.SNAPSHOT, plugin_id, payload=True)
+        chunks = P.files.validate_snapshot(snap, requested=True)
     cid = snap["class_id"].upper()
     if not chunks.get("Comp"):
         raise Unavailable("The live instance did not supply a stable component snapshot.")
@@ -133,15 +138,22 @@ def _worker():
                     child.wait()
                 t.join(2)
 
-def _matches(live, clone):
+def _matches(live, clone, *, kontakt=False):
     if not isinstance(clone, dict):
         return False
     for key in ("id","step_count","title","unit_id","units"):
         if live.get(key) is not None and clone.get(key)!=live[key]:
             return False
     a,b=live.get("normalized"),clone.get("normalized")
-    if not (_normal(a) and _normal(b) and (_wire(a)==_wire(b) or abs(a-b)<=1e-7)):
+    if not (_normal(a) and _normal(b)):
         return False
+    if _wire(a)!=_wire(b) and abs(a-b)>1e-7:
+        # On a Kontakt snapshot change its host automation position can still
+        # belong to the previous sound. Only match a bound instrument with a
+        # complete, identical nonempty display and identical parameter metadata.
+        if (not kontakt or not (live.get("display") or "").strip()
+                or any(live.get(key) is None for key in ("id","title","unit_id","step_count","units"))):
+            return False
     return not live.get("display") or str(live["display"]).strip()==str(clone.get("display","")).strip()
 
 class Samples:
@@ -228,6 +240,36 @@ def _plans(sample,row,items,automation):
 def _unresolved(why):
     return PI.Refusal("formatter_current_only: "+why+" Use a known normalized value (0..1) or read the current display.")
 
+def _kontakt_coordinate(sample, plan, live, clone, intent):
+    # A snapshot can leave the host coordinate at zero while Kontakt and
+    # the detached controller both display On. Sending that zero for Off
+    # would be elided as unchanged. Only use another position when the
+    # detached controller demonstrates *exactly* the same requested label.
+    # No exploratory value is ever sent to Cubase.
+    if (not isinstance(plan,PI.Plan) or sample.steps or plan.nearest_ok
+            or plan.expect[0]=="normalized"):
+        return plan
+    old,actual=live.get("normalized"),clone.get("normalized")
+    if not (_normal(old) and _normal(actual)) or abs(old-plan.normalized)>=1e-7 or abs(old-actual)<1e-7:
+        return plan
+    observed=sample.cache.get(_wire(plan.normalized), (None, ""))[1].strip()
+    if not observed or observed==str(live.get("display") or "").strip():
+        return plan
+    if PI.verify(plan,PI.with_units(observed,live.get("units")),plan.normalized,intent).get("status")!="exact":
+        return plan
+    # One adjacent sample on either side in the private formatter. Do
+    # not move a discrete step, change an explicit coordinate, or accept
+    # a position whose quantized value falls back onto the stale one.
+    values=[x for d in (1/4096,-1/4096) if 0<=(x:=_wire(plan.normalized+d))<=1]
+    for x,shown in sample(values):
+        if shown.strip()!=observed or abs(old-x)<1e-7:
+            continue
+        candidate=sample.steady(replace(plan,normalized=x))
+        if isinstance(candidate,PI.Plan) and abs(old-candidate.normalized)>=1e-7:
+            return candidate
+    return plan
+
+
 def _resolve(session,plugin_id,rows,requests,automation=False):
     # One bounded snapshot and one private plug-in instance per request. No
     # cache lives across edits; some displays depend on other knobs or presets.
@@ -243,14 +285,19 @@ def _resolve(session,plugin_id,rows,requests,automation=False):
                 raise Unavailable("The copy could not identify the requested parameter IDs.")
             for pid,items in requests.items():
                 row=rows[pid]
-                if not _matches(row,clones[pid]):
+                from ..kontakt_loader import KONTAKT_CLASS_ID
+                is_kontakt=message["class_id"]==KONTAKT_CLASS_ID and ".instrument." in plugin_id
+                if not _matches(row,clones[pid],kontakt=is_kontakt):
                     result[pid]={k:_unresolved("The live and offline controller did not match.") for k in items}
                     continue
                 sample=Samples(ask,pid,int(row.get("step_count") or 0))
-                plans=_plans(sample,row,items,automation)
+                matching_row=dict(row,normalized=clones[pid]["normalized"]) if is_kontakt else row
+                plans=_plans(sample,matching_row,items,automation)
                 for key,plan in plans.items():
                     if isinstance(plan,PI.Plan):
                         plans[key]=sample.steady(plan)
+                        if is_kontakt and not automation:
+                            plans[key]=_kontakt_coordinate(sample,plans[key],row,clones[pid],items[key])
                         if automation and isinstance(plans[key], PI.Plan):
                             point = plans[key]
                             plans[key] = replace(point, display=sample.cache.get(point.normalized, (None, None))[1])
@@ -308,8 +355,10 @@ def annotate_points297(session, plugin_id, pid, page):
         with _worker() as ask:
             first=ask(message)
             clones=first["rows"]
+            from ..kontakt_loader import KONTAKT_CLASS_ID
+            kontakt=message["class_id"]==KONTAKT_CLASS_ID and ".instrument." in plugin_id
             if (first.get("class_id")!=message["class_id"] or len(clones)!=1
-                    or not _matches(dict(meta,id=pid),clones[0])):
+                    or not _matches(dict(meta,id=pid),clones[0],kontakt=kontakt)):
                 raise Unavailable("Current controller and isolated VST3 state differ.")
             samples=Samples(ask,pid,meta["step_count"])
             samples(list(dict.fromkeys(p["normalized"] for p in rows)))

@@ -1011,12 +1011,15 @@ static void emitFolderFlag(FILE* f, const TNode& n, unsigned i) {
     fprintf(f, ",\"folder_expanded\":%s,\"folder_view_confirmed\":false", known ? jb(value) : "null");
     if (!known) fputs(",\"folder_expansion_error\":\"native_folder_state_changed_or_unreadable\"",f);
 }
-static void emitNode(FILE* f, const TNode& n, unsigned i) {
-    const char* kind = kind15(n);
-    if (n.kind == Kind::Track && tp::kTrackClasses[n.cls].name == tp::NameRule::ChannelOrChain) kind = "native_device_track_event";   // 16 names the class here (exact vtable and RTTI); 15 leaves it empty
-    if (n.kind == Kind::Track && !*kind) {
-        if (const auto* layer = mr::layerEvent204(tp::kTrackClasses[n.cls].rtti)) kind = layer->family;
+static const char* observedTrackFamily458(const tp::TrackClass& c) {
+    if (c.name == tp::NameRule::ChannelOrChain) return "native_device_track_event";
+    if (!*c.kind15) {
+        if (const auto* layer = mr::layerEvent204(c.rtti)) return layer->family;
     }
+    return c.kind15;
+}
+static void emitNode(FILE* f, const TNode& n, unsigned i) {
+    const char* kind = n.kind == Kind::Track ? observedTrackFamily458(tp::kTrackClasses[n.cls]) : kind15(n);
     const bool verified = *kind != 0;
     fprintf(f, "{\"event_ref\":\"%llx\",\"parent_event_ref\":\"%llx\",\"event_path\":", ref(n), parentRef(n));
     emitPath(f, n);

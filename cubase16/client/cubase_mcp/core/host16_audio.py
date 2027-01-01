@@ -287,7 +287,9 @@ def follow_starts(session, project, only, tree, tracks, track_ref, tempo):
 def part_details(project,row,only=None):
     """Observation is read-only. The scoped property edit obtains its own fresh proof."""
     from .host16_audio_edit import features
-    child_props=only is not None and features(only).get("part_child_properties") is True
+    feature_set=features(only) if only is not None else {}
+    child_props=feature_set.get("part_child_properties") is True
+    can_swap=feature_set.get("part_child_replace_clip") is True
     from .arrangement import _audio_part_children
     from .host import HEX_HANDLE
     import math
@@ -353,6 +355,8 @@ def part_details(project,row,only=None):
             # A read does not claim a particular Part is unlocked or independently owned.
             item.update(editable=None,supported_properties=["gain_db","muted"],
                         edit_action="set_properties",editability="checked_on_edit")
+            if can_swap:
+                item["supported_actions"]=["set_properties","replace_clip"]
         for key in ("native_start_raw","native_length_raw","native_offset_raw","length_domain","details_status",
                     "clip_descriptor_refreshed","source_clip","explicit_name_truncated"):
             if key in child:

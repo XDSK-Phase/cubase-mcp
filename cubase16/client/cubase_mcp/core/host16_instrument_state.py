@@ -141,7 +141,7 @@ def owner_for(s, ch, native, expected):
     return "", None
 
 
-def load(s, channel, path, checkpoint=None, *, expected_instance=None, **extra):
+def load(s, channel, path, checkpoint=None, *, expected_instance=None, _rack_studio=None, **extra):
     """One .vstpreset onto the instrument of one channel."""
     from .. import facade as F
     from ..adapters.midi_routing_ops import load_instrument_preset
@@ -153,6 +153,11 @@ def load(s, channel, path, checkpoint=None, *, expected_instance=None, **extra):
         owner, refusal = owner_for(s, ch, native, expected_instance)
         if refusal:
             return refusal
+        if _rack_studio is not None and getattr(_rack_studio, "_kontakt_rack_ledger", None):
+            from .host16_krefresh import whole_state
+            observer = whole_state(_rack_studio, s.project.id, ch, expected_instance, extra.get("expected_state"))
+            if observer is not None:
+                extra["_on_whole_state"] = observer
         out = dict(load_instrument_preset(Wire(s, native, owner), s.project, _REF, path, archives(s),
                                           checkpoint=checkpoint, **extra))
     finally:
@@ -163,7 +168,7 @@ def load(s, channel, path, checkpoint=None, *, expected_instance=None, **extra):
     return out
 
 
-def run(s, channel, preset_path, checkpoint=None, *, expected_state=None, expected_instance=None):
+def run(s, channel, preset_path, checkpoint=None, *, expected_state=None, expected_instance=None, _rack_studio=None):
     """The .vstpreset and .vital branches of 15's _instrument_preset_file_load (baseline-D156 facade.py:10891-10949)."""
     from .sound_library import STATE_APPLY_UNSUPPORTED, vstpreset_class
     source, extra = Path(preset_path), {} if expected_state is None else {"expected_state": expected_state}
@@ -173,7 +178,7 @@ def run(s, channel, preset_path, checkpoint=None, *, expected_state=None, expect
         blocked = STATE_APPLY_UNSUPPORTED.get(vstpreset_class(preset_path) or "")
         if blocked:
             raise ValueError(f"Nothing was written: {blocked} cannot take a .vstpreset through the VST3 state interface.")
-        return load(s, channel, source, checkpoint, **extra)
+        return load(s, channel, source, checkpoint, _rack_studio=_rack_studio, **extra)
     if not source.is_file():
         raise ValueError(f"Preset path must be an existing .vital file: {source}")
     from .state_snapshot import vital_file_to_vstpreset
@@ -309,7 +314,7 @@ def _here(studio, only):
             from .host16_plugin_editor import prepare_file313
             prepare_file313(studio)
             return read(lambda s: run(s, track, preset_path, checkpoint, expected_state=more.get("expected_state"),
-                                      expected_instance=more.get("expected_instance")))
+                                      expected_instance=more.get("expected_instance"), _rack_studio=studio))
 
         def _load_by_browser(self, *args, **kwargs):
             editor = _browser(only)

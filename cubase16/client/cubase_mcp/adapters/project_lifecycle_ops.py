@@ -73,6 +73,14 @@ def save_project_inplace_native(
         **({"save_scope": reply["save_scope"]} if "save_scope" in reply else {}),
         "dirty_before": reply.get("dirty_before"),
         "dirty_after": reply.get("dirty_after"),
+        **({
+            "dirty_scope": "arrangement_only",
+            "history_modified_before": reply.get("history_modified_before"),
+            "history_modified_after": reply.get("history_modified_after"),
+            "modified_note": ("dirty_* covers the arrangement flag. history_modified_* covers the root, "
+                              "undo history and Pool. project_history.modified also considers devices and windows. "
+                              "Use status and write_observed to tell whether this save completed."),
+        } if "history_modified_after" in reply else {}),
         **({"cubase_message": reply["cubase_message"]} if reply.get("cubase_message") else {}),
         "dialog_path_used": bool(reply.get("dialog_path_used")),
         "request_id": str(reply["id"]),

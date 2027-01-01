@@ -47,6 +47,22 @@ def start():
     from pathlib import Path
     from importlib import import_module, util
     root = Path(__file__).resolve().parent
+    if sys.flags.no_site:
+        if not sys.flags.isolated or root.name != "client":
+            raise RuntimeError("Use this release's isolated Codex entry with -I -B -S.")
+        import site
+        # Release and checkout each have exactly one local dependency directory.
+        venv = (root.parent.parent / "venv" if root.parent.name == "source"
+                else root.parent / ".venv16")
+        cfg = dict(line.split(" = ", 1) for line in
+                   (venv / "pyvenv.cfg").read_text(encoding="utf-8-sig").splitlines() if " = " in line)
+        # A venv created from a venv records its creator shortcut in executable.
+        # home identifies the real CPython install in both layouts.
+        if (not cfg.get("home") or not Path(cfg["home"]).is_absolute() or
+                not (Path(cfg["home"]) / "python.exe").samefile(sys.executable)
+                or cfg.get("version", "").split(".")[:2] != list(map(str, sys.version_info[:2]))):
+            raise RuntimeError("Start this release with its own base Python executable.")
+        site.addsitedir(str((venv / "Lib/site-packages").resolve(strict=True)))
     package = "_cubase16_listen_client"
     spec = util.spec_from_file_location(package, root / "__init__.py")
     client = util.module_from_spec(spec)

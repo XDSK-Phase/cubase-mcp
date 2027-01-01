@@ -244,13 +244,24 @@ def _parameters(s, native, slot, who):
             return rows
 
 
-def _values(s, native, slot, who, ids):
+def _values(s, native, slot, who, ids, *, final=False):
     """{id: the module's own text and value}. A text that cannot be read never fails the call it belongs to."""
     r = s.native(f"inspect_plugin_parameter_values:{native}:section=Strips:slot={slot}:child=0:ids={','.join(map(str, ids))}"
                  f":{s.project.wire}:node={who[0]}:controller={who[1]}")
     if (r.get("ok") is not True or r.get("same_instance_verified") is not True
             or not _same_module(s, native, slot, who, r)):
         raise BridgeError(str(r.get("error") or "the values could not be read"), request_id=r.get("id"))
+    if final:
+        from .host16_outcomes import uncertain
+        rows = r.get("parameters")
+        if (uncertain(r) or r.get("active_project_changed") or r.get("error") or r.get("receipt_pending")
+                or r.get("reply_truncated") or r.get("requested_rows_complete") is False
+                or r.get("operation", "inspect_plugin_parameter_values") != "inspect_plugin_parameter_values"
+                or r.get("read_only") is False or r.get("setter_called") or r.get("write_attempted")
+                or r.get("plugin_fault") or r.get("host_fault") or not isinstance(rows, list)
+                or len(rows) != len(ids) or not all(isinstance(p, dict) and type(p.get("id")) is int for p in rows)
+                or {p["id"] for p in rows} != set(ids)):
+            raise BridgeError("The final Channel Strip value read is incomplete or inconsistent.", request_id=r.get("id"))
     return {p["id"]: p for p in PD.mark_rows(s.turn, _strip_id(s, native, slot, who), [p for p in r.get("parameters") or [] if p.get("known")])}
 
 
@@ -270,8 +281,9 @@ def _read(s, channel, *, slot_index=None, include_parameters=False, include_opti
         _index(slot_index)
     _, ch, native = _channel(s, channel)
     modules = []
+    selections = _selections456(s, native) if slot_index is None else None
     for slot in range(SLOTS) if slot_index is None else (slot_index,):
-        sel, raw = _selection(s, native, slot)
+        sel, raw = selections[slot] if selections is not None else _selection(s, native, slot)
         if sel is None:
             modules.append({"slot_index": slot, "status": "unavailable", "module_name": None, "class_id": None, "child_count": 0,
                             "why": raw.get("error") or "the reply does not match the request"})
@@ -535,6 +547,29 @@ def _write(s, native, slot, who, change, row, checkpoint):
     return {**step, "error": r.get("error") or "Cubase did not verify the write", "outcome": "unknown" if unknown else "not_submitted"}
 
 
+def _strip_checked458(done, plans, known):
+    """Compare the same SDK sample used for display with the targets resolved before the setters."""
+    checked = {}
+    for pid in done:
+        plan, row = plans[pid], known.get(pid, {})
+        value = row.get("normalized")
+        if (row.get("known") is not True or row.get("data") or type(value) not in (int, float)
+                or not 0 <= value <= 1 or type(row.get("step_count")) is not int
+                or row["step_count"] != plan["step_count"]):
+            raise BridgeError("A Channel Strip parameter or its step count changed during the edit.")
+        # A mode switch can change plain units. If the plug-in does not return the
+        # projected value, keep the original conversion check for the group.
+        if plan["requested_units"] == "plain":
+            plain, projected = row.get("plain"), plan.get("projected_plain")
+            if (type(plain) not in (float, int) or type(projected) not in (float, int)
+                    or not math.isfinite(plain) or not math.isfinite(projected)
+                    or not math.isclose(plain, projected, rel_tol=1e-6, abs_tol=1e-6)):
+                return None
+        # Never copy the preflight no_op flag, which described the old value.
+        checked[pid] = dict(before_normalized=value, planned_normalized=plan["planned_normalized"])
+    return checked
+
+
 def _set(s, mixer, ch, native, slot, parameters, checkpoint):
     from ..facade import _automation_priority_answer
     from .param_display import decorate
@@ -607,7 +642,20 @@ def _set(s, mixer, ch, native, slot, parameters, checkpoint):
             return out                             # no further call to a module whose last write is unclear
     else:
         out["status"] = "applied" if done else "no_change"
-    if done:
+    seen = done + skipped
+    known = checked = None
+    if (done and not failed and all(type(rows[i].get("step_count")) is int
+            and rows[i].get("requested_units") in ("plain", "normalized") for i in done)):
+        # The display read already includes each actual normalized value. Use it
+        # once, including for groups over 16. Keep legacy plans for older bridges.
+        try:
+            known = _values(s, native, slot, who, sorted(seen), final=True)
+            checked = _strip_checked458(done, rows, known)
+        except (BridgeError, ValueError) as exc:
+            out.update(readback_matches_request=None, do_not_replay=True, readback_error=str(exc),
+                       display_note="Current strip values unavailable. The writes above were verified one by one.")
+            return _eq_facts(out) if sel.get("strip_eq") is True or sel.get("selected_class_id") == EQ else out
+    if done and checked is None:
         checked = {}
         for first in range(0, len(done), 16):
             part = [c for c in changes if c.parameter_id in done[first:first + 16]]
@@ -623,15 +671,16 @@ def _set(s, mixer, ch, native, slot, parameters, checkpoint):
                            readback_error=packet.get("error") or "The Channel Strip module or parameter list changed.")
                 return out
             checked.update(values)
-        if checked:
-            wrong = {str(i): (checked.get(i) or {}).get("before_normalized") for i in done if not O15._is_noop(checked.get(i))}
-            out["readback_matches_request"] = not wrong
-            if wrong:
-                out["readback_mismatch"] = wrong
-    seen = done + skipped
+    if checked:
+        wrong = {str(i): (checked.get(i) or {}).get("before_normalized") for i in done if not O15._is_noop(checked.get(i))}
+        out["readback_matches_request"] = not wrong
+        if wrong:
+            out["readback_mismatch"] = wrong
     if seen:
         try:
-            known, out["parameters"] = _values(s, native, slot, who, sorted(seen)), []
+            if known is None:
+                known = _values(s, native, slot, who, sorted(seen))
+            out["parameters"] = []
             for c in changes:
                 if c.parameter_id in known:
                     row = {"parameter_id": c.parameter_id, "requested_mode": c.mode, "requested": c.value}
@@ -644,24 +693,22 @@ def _set(s, mixer, ch, native, slot, parameters, checkpoint):
 
 
 def _eq_facts(out):
-    """15 facade.py:9640-9666: written and read back is not the same as audible. 16 always writes the EQ through the route that re-activates it."""
+    """Expose what the native command reported, without implying an audio test."""
     if out.get("status") not in ("applied", "partial"):
         return out
-    react = out.get("eq_reactivation")
-    audible = bool(react) and react.get("reactivated_module") is True
-    reason = str((react or {}).get("reactivation_error") or "the module was not re-activated")
-    fault = "host_fault" in reason or "session_tainted" in reason
-    if audible:
-        return {"fact": "EQ value written and read back; the EQ module was re-activated, so it is audible in the audio path.", "audible": True, **out}
-    if fault:
-        return {"fact": f"EQ value written, but resync hit a host exception and tainted the session ({reason}); restart Cubase before more writes.",
-                "audible": False, **out,
-                "warning": f"EQ resync hit a guarded host fault ({reason}); the bridge is tainted and refuses further writes until Cubase restarts."}
-    return {"fact": "EQ value written and read back, but the EQ module was NOT re-activated and may need re-activation to be audible: switch the EQ "
-                    "module off and on in the Channel Strip before export.", "audible": False, **out,
-            "warning": f"The EQ value is set (it reads back) but may not be audible yet: Cubase did not re-activate the EQ module after the write ({reason}). "
-                       + ("Switch the EQ module on, then repeat the edit." if "module_was_off_left_unchanged" in reason
-                          else "Switch the EQ module off and on in the Channel Strip (by hand), then export.")}
+    act = out.get("eq_reactivation") or {}
+    active = act.get("reactivated_module") is True
+    info = {**out, "audible": None, "reactivated": active}
+    if active:
+        return {**info, "fact": "EQ module re-activated. See the readback for each band."}
+    reason = str(act.get("reactivation_error") or "no activation reported")
+    if "host_fault" in reason or "session_tainted" in reason:
+        info["warning"] = f"EQ resync hit a host fault ({reason}). Restart Cubase before further writes."
+    elif "module_was_off_left_unchanged" in reason:
+        info["fact"] = "The EQ module was off and was left off. See per-band readback."
+    else:
+        info["warning"] = f"EQ settings read back but module activation is unconfirmed ({reason})."
+    return info
 
 
 # 15 replace_strip_module semantics: one occupied-slot change, never a clear/load pair.
@@ -901,3 +948,75 @@ def _edit(s, channel, slot_index, action, *, module=None, parameters=None, allow
     if action == "clear_module":
         return _clear(s, ch, native, slot, allow_foreground_ui, checkpoint)
     return _set(s, mixer, ch, native, slot, parameters, checkpoint)
+
+
+def _selections456(s, native):
+    """Use only the six independent read-only selection requests, never an option prepare or a setter."""
+    from . import transaction, host16_batch, host16_contract
+    only = getattr(s, "only", None)
+    if (not transaction.READ_BATCH or not host16_batch.serves(only, "read_batch")
+            or getattr(getattr(s,"turn",None),"tool",None) != "channel_strip_read"
+            or getattr(getattr(s,"_queue",None),"pending",False)
+            or not callable(getattr(getattr(s,"ladder",None),"stand_ready",None))):
+        return None
+    op = "inspect_strip_module_selection"
+    if not transaction.read_batchable(op):
+        return None
+    verbs = [f"{op}:{native}:section=Strips:slot={k}" for k in range(SLOTS)]
+    p = s.project
+    # Like host16_batch.call, prepare the listed operation first. Both
+    # declarations are level 0. Validate the original ok_count before the
+    # generic read helper can recompute it or negotiate a per-item retry.
+    s.ladder.stand_ready(op)
+    packet = s.native(transaction.encode_read_batch(verbs))
+    request = packet.get("id") if isinstance(packet,dict) else None
+
+    def bad(why):
+        raise BridgeError("Channel Strip read could not be verified: " + str(why),
+                          outcome="not_submitted", request_id=request)
+
+    def checked(row, required):
+        return all(type(row.get(k)) is type(v) and row.get(k)==v for k,v in required.items())
+
+    if (not isinstance(packet,dict) or type(request) is not int or request <= 0
+            or not checked(packet, dict(pid=p.pid,thread=p.thread,read_batch=True,read_only=True,
+                                        count=SLOTS,run=SLOTS,host_fault=False))
+            or packet.get("active_root",p.root)!=p.root or host16_contract.executed(packet)
+            or packet.get("reply_truncated") or packet.get("active_project_changed")
+            or not isinstance(packet.get("items"),list) or len(packet["items"]) != SLOTS):
+        bad((packet.get("error") if isinstance(packet,dict) else None) or "incomplete read_batch")
+    rows = packet["items"]
+    ok = sum(isinstance(r,dict) and r.get("ok") is True for r in rows)
+    if (not checked(packet, dict(ok_count=ok,ok=(ok==SLOTS)))
+            or packet.get("error") not in ((None, "") if ok==SLOTS else ("some_reads_failed_see_items",))):
+        bad("read_batch status and slot receipts disagree")
+    epoch,_,serial = native.partition("-")
+    result = []
+    for k,r in enumerate(rows):
+        # readOnce passes the OUTER request id verbatim. The slot and section
+        # are in the native selection reply; channel is fixed by this one list.
+        echoes = dict(id=request,pid=p.pid,thread=p.thread,active_root=p.root,track_id=native,
+                      channel_epoch=epoch,channel_serial=int(serial),slot=k,slot_index=k,
+                      section="Strips",operation=op,read_only=True,project_touched=False,host_calls_this_request=0)
+        if (not isinstance(r,dict) or type(r.get("ok")) is not bool
+                or host16_contract.executed(r) or r.get("active_project_changed") or r.get("reply_truncated")
+                or r.get("host_fault") or not checked(r,{key:v for key,v in echoes.items() if key in r})):
+            bad(f"slot {k} changed or has an inconsistent receipt")
+        if not r["ok"]:
+            from .mailbox import ModalDialogUp, MODAL_REFUSAL
+            if r.get("error")==MODAL_REFUSAL or r.get("modal_dialog_open"):
+                raise ModalDialogUp(request, r)
+            if r.get("error")=="host_busy":
+                from .host16_ladder import busy
+                raise busy(r, only)
+            if host16_contract.cause_of(r) is not None:
+                raise s.ladder.refuse_reply(f"channel_strip_read ({op})", r)
+            result.append((None,r))
+            continue
+        required = ("id","slot","section","read_only","active_root","project_touched","host_calls_this_request")
+        if (not all(key in r for key in required) or r.get("error")
+                or type(r.get("child_count")) is not int or r["child_count"] < 0
+                or not isinstance(r.get("status"),str)):
+            bad(f"slot {k} has incomplete module metadata")
+        result.append((r,r))
+    return result

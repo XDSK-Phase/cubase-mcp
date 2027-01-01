@@ -520,8 +520,12 @@ static bool setField(Bound205& guard, uintptr_t channel, unsigned slot, unsigned
         const EditUse use = editUse(now); edit254.use[slot] = use;
         if (use != EditUsed) return setNumber(guard, now.value[k], sp::Transpose, a.want[k]);
         if (heldNow(now)) return stopAt(kHeld, slot, k);
-        edit254.repair[slot] = repair;
-        return editTranspose(guard, channel, slot, now, a.want[k]);
+        // Begin can pump messages and stop before SetInt. Only report a
+        // repeat that actually reached the setter, never the repair intent.
+        edit254.sent = false;
+        const bool completed = editTranspose(guard, channel, slot, now, a.want[k]);
+        edit254.repair[slot] = repair && edit254.sent;
+        return completed;
     }
     if (!innerOk(now, k)) { wCall.gate = true; return false; }
     return setNumber(guard, now.value[k], sp::Range, a.want[k]);

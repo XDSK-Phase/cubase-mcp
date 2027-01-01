@@ -198,7 +198,7 @@ class Live:
         from .host16_plugin_editor import retire_for_state313
         retire_for_state313(self._studio)
         return self._on_session(lambda s: state.run(s, track, preset_path, checkpoint, expected_state=expected_state,
-                                                    expected_instance=target))
+                                                    expected_instance=target, _rack_studio=self._studio))
 
     # ---- automation of the instrument (reads)
     def automation_read(self, target, *, plugin_id=None, parameter_id=None, **more):

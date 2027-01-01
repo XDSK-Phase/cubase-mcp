@@ -131,10 +131,28 @@ def _refresh(edit, rows, stale):
     from . import batch_scope
     with batch_scope.fresh_reads():
         fresh = type(edit)(edit.session, edit.only, edit._original_part, edit.tool)
+    # Only a proven pre-dispatch refusal can reach this point. The
+    # event-only plan used no meter or tempo. Recheck its actual operation
+    # rows, then keep content.match's owner, PPQ, geometry and event checks
+    # and the new plan's native edit_context. Never relax timed requests.
+    fields_only = getattr(edit, "event_fields_only", False)
+    if fields_only:
+        allowed = {"midi_edit_notes": ({"n="}, {"pitch", "vel", "mute", "rel"}),
+                   "midi_transform_notes": ({"n="}, {"pitch", "vel"}),
+                   "midi_edit_controls": ({"c="}, {"value"}),
+                   "midi_set_event_channels": ({"n=", "c="}, {"ch"}),
+                   "midi_delete_events": ({"x"}, set())}
+        verbs, fields = allowed.get(edit.tool, ((), ()))
+        for wire in rows:
+            verb, key, *attrs = wire.split(",")
+            if not key or verb not in verbs or bool(attrs) != bool(fields):
+                raise stale
+            if any("=" not in a or a.partition("=")[0] not in fields for a in attrs):
+                raise stale
     if (fresh.part_id != edit.part_id or not token(fresh)
             or any(getattr(edit.project, name) != getattr(fresh.project, name)
                    for name in ("root", "pid", "thread", "build_id"))
-            or fresh.grid != edit.grid or fresh.tempo != edit.tempo
+            or (not fields_only and (fresh.grid != edit.grid or fresh.tempo != edit.tempo))
             or fresh.cohort == edit._plan_scope):
         raise stale
     targets = tuple(_targets(rows))

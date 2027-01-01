@@ -15,8 +15,6 @@ from . import host16_writes as W
 def available(only, name, args, kwargs):
     if not create.available(only, name, args, kwargs) or not W.has_writes(only):
         return False
-    if name == "midi_add_notes":   # notes with controls= stay one mixed edit of an existing Part
-        return not kwargs.get("controls")
     return True
 
 
@@ -505,6 +503,9 @@ def route(name, studio, only, args, kwargs):
             if part is None or not exc.track_id:
                 raise
             kwargs = dict(kwargs, part=None, track=exc.track_id)
+    # phrase482: resolve the full span once, including explicit CCs and repeated notes.
+    if name == "midi_add_notes" and (W.G.modern(only) or kwargs.get("controls")):
+        return own(studio, only, *args, **kwargs)
     # midi_compose already has the D156 track/Part disambiguation before any write.
     kwargs = dict(kwargs)
     controls = kwargs.pop("controls", None)

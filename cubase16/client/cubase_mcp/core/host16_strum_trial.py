@@ -32,6 +32,9 @@ def _snapshot(s, part=None):
         s.real, s.only, project, ref, None, None, scope, flags)
     part_id = f"{project.id}.{ref}"
     current = features.get("strum_editor_v1") is True
+    marks = R._editor_fields476(entry)
+    if marks and not current:
+        raise ValueError("Native Strum needs a current editor selection token for Part marks.")
     stamp = entry.get("strum_editor_selection" if current else "strum_trial_selection")
     if current and entry.get("strum_trial_selection", stamp) != stamp:
         raise ValueError("The Key Editor returned conflicting selection tokens.")
@@ -45,8 +48,8 @@ def _snapshot(s, part=None):
     if (reply.get("score_project_root") != project.root or
             not score._id(ref) or observed.get("state") != "served" or observed.get("unreadable") or
             not isinstance(stamp, str) or not re.fullmatch("[0-9a-f]{16}", stamp) or not int(stamp,16)):
-        raise ValueError("Native Strum needs one readable Key Editor Part with selected notes and a current "
-                         "selection token. No project-selection fallback.")
+        raise ValueError("Native Strum needs selected notes from one Part and a native selection token. "
+                         "Selecting the Part alone does not select its notes.")
     offsets = {row["id"]: row for row in observed["rows"]}
     notes, other = {}, {}
     for row in events:
@@ -62,6 +65,9 @@ def _snapshot(s, part=None):
         notes[eid] = note
     if not notes:
         raise ValueError("Select notes in the current Key Editor Part.")
+    if marks:
+        # Source must still match after dispatch. Never synthesize a window binding.
+        return ref, stamp, notes, (part_id, origin, None, None, other, marks)
     return ref, stamp, notes, (part_id, origin, entry.get("current_context_index"),
                               entry.get("editor_binding_stamp"), other)
 
@@ -138,7 +144,12 @@ def _perform204(s, action, *, part, event_ids, checkpoint, queue204):
                           "Use midi_read_notes(native_score=true) to inspect existing offsets.")
     with batch_scope.fresh_reads():
         before = _snapshot(s, part)
-    ref, stamp, notes, _ = before
+    ref, stamp, notes, evidence = before
+    if len(evidence) > 5:
+        out.update(evidence[5])
+    if event_ids is not None:
+        from .host16_midi_details import event_id as checked_event_id
+        event_ids=[checked_event_id(i,f"{s.project.id}.{ref}") for i in event_ids]
     if event_ids is not None and (len(event_ids) != len(notes) or set(event_ids) != notes.keys()):
         raise ValueError("event_ids must match the notes already selected in the Key Editor. No notes were selected or changed.")
     root = s.project.root
@@ -170,6 +181,9 @@ def _perform204(s, action, *, part, event_ids, checkpoint, queue204):
                 type(job.get("native_result")) is not int):
             return _review(out, ack.get("error") or "Command did not return a matching result.")
         if job["native_result"] != 0:
+            if out.get("editor_view_verified") is False:
+                out["hint"] = ("Check the selected notes first. In the Lower Zone the left Editor Inspector > Strum "
+                               "acts immediately. Do not send Apply again.")
             return _review(out, "Cubase returned a non-zero native result. Do not repeat the command.")
         out.update(command_executed=True)
         with batch_scope.fresh_reads():
@@ -239,6 +253,9 @@ def execute(s, action, *, part, event_ids, checkpoint):
     settled = False
     try:
         out = _perform204(s, action, part=part, event_ids=event_ids, checkpoint=checkpoint, queue204=queue)
+        if out.get("editor_view_verified") is False and out.get("outcome") == "not_submitted":
+            out["hint"] = ("In the Lower Zone use the left Editor Inspector > Strum. "
+                           "Adjustments act immediately on selected notes. Do not send Apply again.")
         if queue.get("strum_history_v1") is True and queue.get("queued") is True:
             if out.get("outcome") == "not_submitted" and out.get("dispatch_attempted") is False:
                 settled = True

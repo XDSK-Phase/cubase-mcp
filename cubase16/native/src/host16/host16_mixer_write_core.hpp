@@ -223,7 +223,13 @@ inline const char* parseInsertSwitch(const char* op, InsertSwitch& r) {
     else if (!strncmp(op, "inspect_insert_slot_controls:", 29)) { p = op + 29; r.inspect = true; }
     else return "invalid_insert_slot_request";
     if (!parseScope(p, r.s, false, "expected_root")) return "invalid_insert_slot_request";
-    if (!strncmp(p, ":section=Strips", 15)) { r.strips = true; p += 15; }
+    static constexpr char modSection461[] = ":section=Modulators";
+    const bool mod461 = !strncmp(p,modSection461,sizeof(modSection461)-1);
+    if (mod461) {
+        if (!r.inspect && !r.power) return "modulator_slot_power_only";
+        p+=sizeof(modSection461)-1;
+    }
+    else if (!strncmp(p, ":section=Strips", 15)) { r.strips = true; p += 15; }
     else if (!strncmp(p, ":section=Instrument", 19)) {
         if (!r.inspect && !r.power) return "instrument_power_only";
         r.instrument=true; p+=19;
@@ -232,6 +238,10 @@ inline const char* parseInsertSwitch(const char* op, InsertSwitch& r) {
     if (sscanf_s(p, ":slot=%d%n", &r.slot, &end) != 1 || !end || r.slot < 0 || r.slot > 63) return "invalid_insert_slot_request";
     { char c[24]; snprintf(c, sizeof(c), ":slot=%d", r.slot); if (static_cast<size_t>(end) != strlen(c) || strncmp(p, c, static_cast<size_t>(end))) return "invalid_insert_slot_request"; }
     p += end;
+    if (mod461) {
+        if (r.slot>=::host16_slot_kind::kModulatorSlots) return "modulator_slot_out_of_bounds";
+        r.slot+=::host16_slot_kind::kModulatorBase;
+    }
     if (r.instrument && r.slot!=0) return "instrument_slot_must_be_zero";
     if (r.inspect) return *p ? "invalid_insert_slot_request" : nullptr;
     const char* what = r.power ? "power" : "bypass";
@@ -261,6 +271,8 @@ inline const char* parseInsertSwitch(const char* op, InsertSwitch& r) {
         p+=end;
     }
     if (r.instrument && (!r.checkController || !r.slotToken)) return "instrument_slot_and_controller_tokens_required";
+    if (mod461 && (!r.checkController || !r.slotToken))
+        return "modulator_slot_and_controller_tokens_required";
     return nullptr;
 }
 

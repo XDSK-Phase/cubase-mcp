@@ -75,7 +75,7 @@ _CONTROL_METHODS_GUIDE = {
         "when": "Time-varying automation curve on a published Host Automation parameter (keeps track R enabled and preserves other curves).",
     },
     "midi_cc": {
-        "tool": "midi_add_controls / midi_edit_controls (cc=..., channel=slot_midi_channel)",
+        "tool": "midi_add_controls / midi_edit_controls (controller=..., channel=slot_midi_channel)",
         "when": "Time-varying MIDI CC (e.g., CC1 Dynamics / CC11 Expression / CC64 Sustain) scoped to the target Instrument's MIDI channel.",
     },
     "velocity_and_keyswitch": {
@@ -286,6 +286,10 @@ def _read_host_parameters(
                 return dict(_rack_page16=True, status="incomplete", reason="host_exited",
                             host_exited=True, request_id=str(exc.request_id), error=str(exc),
                             do_not_replay=True, automatic_retry_allowed=False)
+            if _rack_page16 and getattr(exc, "host_busy", False):
+                return dict(_rack_page16=True, status="incomplete", reason="host_busy",
+                            busy=True, request_id=str(exc.request_id), error=str(exc),
+                            offset=begin, scanned=len(rows), automatic_retry_allowed=False)
             if _rack_page16 and isinstance(exc, ModalDialogUp):
                 page = dict(_interrupted(exc), request_id=str(exc.request_id), modal_dialog_open=True, do_not_replay=True)
             elif _rack_page16 and getattr(exc, "outcome", None) in _PENDING:
@@ -632,6 +636,9 @@ def _inspect_one_track(
     ledger = ledger_for_instance(studio, project_id, track_ref, inst.get("plugin_id"))
     slots, state_stale = _merge_slots_inventory(ledger, live_info)
     authoritative = bool(live_info and live_info.slot_list_complete and live_info.encrypted is False)
+    if tinfo.get("_rack_read16") and (state_stale or authoritative):
+        from .core.host16_kpanel import invalidate_slots
+        invalidate_slots(ledger, slots, stale=state_stale, authoritative=authoritative)
     if state_stale and not authoritative:
         slots = []
     reported_count = len(slots)
@@ -677,6 +684,15 @@ def _inspect_one_track(
     midi_controls: list[dict[str, Any]] = []
     keyswitches: list[dict[str, Any]] = []
     host_by_id = {p["parameter_id"]: p for p in host_params.get("bound") or []}
+    query_ids454 = None
+    if tinfo.get("_rack_read16") and query and kind_filter in ("all","host"):
+        from .core.host16_param_selection import parse
+        try:
+            ids454 = parse(query)
+        except ValueError:
+            ids454 = []  # the parameter read already reports invalid input
+        if ids454 is not None:
+            query_ids454 = set(ids454).intersection(host_by_id)
 
     for s in slots:
         if kind_filter in ("all", "host"):
@@ -699,8 +715,9 @@ def _inspect_one_track(
                     "control_path": "plugin_parameters_set / automation_edit(target='plugin_parameter')",
                     "provenance": "host+file_metadata" if live_row else "file_metadata",
                 }
-                if not query or any(query.casefold() in str(item.get(k) or "").casefold()
-                                    for k in ("label", "page", "host_title")):
+                if ((type(hid) is int and hid in query_ids454) if query_ids454 is not None
+                        else not query or any(query.casefold() in str(item.get(k) or "").casefold()
+                                              for k in ("label", "page", "host_title"))):
                     nks_controls.append(item)
 
         prof_summary = s.get("performance_profile") or {}
@@ -718,7 +735,9 @@ def _inspect_one_track(
         # Custom explicit/observed bindings on this slot
         for b in s.get("custom_bindings") or []:
             if kind_filter == "all" or b.get("kind") == kind_filter:
-                if not query or query.casefold() in str(b.get("name") or "").casefold():
+                if (query_ids454 is not None and b.get("kind") == "host"
+                        and type(b.get("host_automation_id")) is int and b["host_automation_id"] in query_ids454
+                        or query_ids454 is None and (not query or query.casefold() in str(b.get("name") or "").casefold())):
                     if b.get("kind") == "midi_cc":
                         midi_controls.append(dict(b))
                     elif b.get("kind") == "host":
@@ -732,7 +751,14 @@ def _inspect_one_track(
 
     outputs = list(live_info.outputs) if live_info else []
     extra = {}
-    if read_panel:
+    if tinfo.get("_rack_read16"):
+        from .core.host16_kpanel import native_panel, note_labels, flag_stale
+        note_labels(ledger, slots, host_by_id, stale=state_stale)
+        flag_stale(ledger,nks_controls)
+        if read_panel:
+            extra["panel"] = native_panel(studio, inst, public_slots, host_params, nks_controls,
+                                          authoritative=authoritative, stale=state_stale)
+    elif read_panel:
         from .kontakt_panel import inspect_panel, _label_key
         panel = inspect_panel(studio, project_id, tinfo, inst, checkpoint=checkpoint)
         # Visible titles and a live instrument ID are independent evidence.
@@ -958,16 +984,21 @@ def _drop_rack_file(studio, tinfo, target, checkpoint, controls=None, *, panel=N
     return dict(result, confirmed_plugin_id=after["plugin_id"]), after
 
 
-def _snapshot_controls(studio, instance, finfo):
-    """Read only the host page containing the snapshot's published controls."""
+def _snapshot_controls(studio, instance, finfo, *, preparing=False):
+    """Read the snapshot's published controls by ID when supported, or use the legacy page."""
     if not instance.get("plugin_id") or not finfo:
         return {}
     ids = {p.host_automation_id for p in finfo.nks_parameters if p.host_automation_id >= 0}
     if not ids:
         return {}
     try:
-        page = studio.plugin_parameters_read(plugin_id=instance["plugin_id"], offset=min(ids),
-                                             limit=min(200, max(ids) - min(ids) + 1))
+        rows454 = None
+        if hasattr(type(studio), "_rack_read16"):
+            from .core.host16_kontakt import _published454
+            rows454 = _published454(studio, instance["plugin_id"], ids, preparing=preparing)
+        page = ({"parameters": rows454} if rows454 is not None else
+                studio.plugin_parameters_read(plugin_id=instance["plugin_id"], offset=min(ids),
+                                              limit=min(200, max(ids) - min(ids) + 1)))
         if page.get("plugin_id", instance["plugin_id"]) != instance["plugin_id"]:
             return {}
         return {row["parameter_id"]: (row.get("title") or row.get("name"), row["normalized"], row.get("display"))
@@ -975,7 +1006,15 @@ def _snapshot_controls(studio, instance, finfo):
                 if row.get("parameter_id") in ids and not row.get("read_only")
                 and not is_unbound_kontakt_host_param(row.get("title") or row.get("name"))
                 and isinstance(row.get("normalized"), (float, int))}
-    except (ValueError, RuntimeError, OSError):
+    except (ValueError, RuntimeError, OSError) as exc:
+        if (preparing and hasattr(type(studio), "_rack_read16")
+                and (isinstance(exc, ModalDialogUp) or getattr(exc, "host_exited", False)
+                     or getattr(exc, "host_busy", False)
+                     or getattr(exc, "outcome", None) in _PENDING
+                     or getattr(exc, "instrument_identity_conflict", False)
+                     or getattr(exc, "controller_class_conflict", False)
+                     or "same_tokens_other_class" in str(exc))):
+            raise
         return {}
 
 
@@ -1000,8 +1039,13 @@ def observe_drop_controls(session, project, witness):
     plugin_id, before = witness
     if not plugin_id or not before:
         return []
-    page = search_plugin_parameters(session, project, plugin_id, offset=min(before),
-                                    limit=min(200, max(before)-min(before)+1))
+    rows454 = None
+    if hasattr(type(session), "_inspect_rack_capture16"):
+        from .core.host16_kontakt import _published454
+        rows454 = _published454(session, plugin_id, before, project=project)
+    page = ({"plugin_id":plugin_id, "parameters":rows454} if rows454 is not None else
+            search_plugin_parameters(session, project, plugin_id, offset=min(before),
+                                     limit=min(200, max(before)-min(before)+1)))
     if page.get("plugin_id") != plugin_id:
         return []
     after = {row["parameter_id"]: (row.get("title") or row.get("name"), row["normalized"], row.get("display"))
@@ -1382,7 +1426,24 @@ def _load_snapshot_one_track(
         return res_ui
 
     # Only obtain an additional witness for a snapshot with public controls.
-    prior_controls = _snapshot_controls(studio, tinfo["_instance"], finfo)
+    try:
+        prior_controls = _snapshot_controls(studio, tinfo["_instance"], finfo, preparing=True)
+    except (ValueError, RuntimeError, OSError) as exc:
+        fail = (_interrupted(exc) if isinstance(exc, ModalDialogUp) else
+                dict(status="busy", busy=True, reason="host_busy",
+                     error="Cubase was busy while reading Kontakt controls. The snapshot was not sent.")
+                if getattr(exc, "host_busy", False) else
+                dict(status="busy", busy=True, error=str(exc)) if getattr(exc, "outcome", None) == "busy"
+                else dict(status="incomplete", error=str(exc)))
+        if getattr(exc,"host_exited",False):
+            fail.update(host_exited=True, reason="host_exited")
+        if getattr(exc,"request_id",None) is not None:
+            fail["request_id"] = str(exc.request_id)
+        fail.update(track=track_name, snapshot_submitted=False, written=bool(parent_res),
+                    automatic_retry_allowed=False, do_not_replay=True)
+        if parent_res:
+            fail.update(parent_result=parent_res, parent_loaded=True)
+        return fail
     res, inst_after = _drop_rack_file(studio, tinfo, target, checkpoint, prior_controls, panel=panel)
     out = enrich_kontakt_drop_result(
         studio,
@@ -1804,7 +1865,7 @@ def _map_or_unmap_control(
                     "track": track_name,
                     "slot": target_slot,
                     "binding": existing_cc,
-                    "control_path": f"midi_add_controls / midi_edit_controls (cc={cc_num}, channel={eff_ch})",
+                    "control_path": f"midi_add_controls / midi_edit_controls (controller={cc_num}, channel={eff_ch})",
                 }
             return {
                 "status": "conflict",
@@ -1833,7 +1894,7 @@ def _map_or_unmap_control(
                         "midi_cc": cc_num,
                         "midi_channel": eff_ch,
                         "control": prof_cc.to_dict(midi_channel=eff_ch),
-                        "control_path": f"midi_add_controls / midi_edit_controls (cc={cc_num})",
+                        "control_path": f"midi_add_controls / midi_edit_controls (controller={cc_num})",
                     }
                 return {
                     "status": "conflict",
@@ -1864,7 +1925,7 @@ def _map_or_unmap_control(
             "name": control_name or f"CC {cc_num}",
             "cc": cc_num,
             "midi_channel": eff_ch,
-            "control_path": f"midi_add_controls / midi_edit_controls (cc={cc_num})",
+            "control_path": f"midi_add_controls / midi_edit_controls (controller={cc_num})",
             "provenance": "observed",
         })
         return {
@@ -1897,7 +1958,7 @@ def _map_or_unmap_control(
                 f"Locate knob {control_name or '(target control)'!r} inside Instrument Slot {target_slot}.",
                 f"Either right-click the knob -> 'Learn MIDI CC# Automation' and send CC {cc_num}, "
                 f"OR open Side Pane -> 'Auto' -> 'MIDI Automation' and drag CC {cc_num} onto the knob.",
-                f"Then write the curve using midi_add_controls(cc={cc_num}, ...) on channel {eff_ch}.",
+                f"Then write the curve using midi_add_controls(controls=[{{'controller':{cc_num},'channel':{eff_ch},'position':'1:1','value':64}}]) using your own position and value.",
             ],
         },
     }
@@ -2098,7 +2159,7 @@ def run_kontakt_rack(
     *,
     track: str | list[str] | None = None,
     tracks: list[str] | None = None,
-    slot: int | str = 1,
+    slot: int | str | None = None,
     mode: str | None = None,
     sound_id: str | None = None,
     preset_path: str | None = None,
@@ -2108,6 +2169,8 @@ def run_kontakt_rack(
     output: str | None = None,
     key_range: dict[str, int] | None = None,
     routes: list[dict] | None = None,
+    controls: list | None = None,
+    receipt: str = "summary",
     control_name: str | None = None,
     host_automation_id: int | None = None,
     midi_cc: int | None = None,
@@ -2126,7 +2189,14 @@ def run_kontakt_rack(
 ) -> dict[str, Any]:
     """Unified Kontakt 8 Rack tool dispatcher (single track, batch list, or native @selected)."""
     valid_actions = ("inspect", "controls", "load_slot", "load_snapshot", "load_multi",
-                     "map_control", "unmap_control", "set_routing")
+                     "map_control", "unmap_control", "set_routing", "set_controls")
+    panel_targeted = slot is not None or mode=="single_slot"
+    if slot is None:
+        slot=1   # preserve the original default for every established rack action
+    if controls is not None and action not in ("inspect","controls","set_controls"):
+        raise ValueError("Use controls with inspect, controls or set_controls.")
+    if action == "set_controls" and not controls:
+        raise ValueError("set_controls needs a list of controls and values.")
     if action not in valid_actions:
         raise ValueError(f"Unsupported kontakt_rack action {action!r}; choose from {', '.join(valid_actions)}.")
 
@@ -2144,7 +2214,7 @@ def run_kontakt_rack(
         slot = slot.strip()
         if slot.isdecimal():
             slot = int(slot)
-        elif not slot or action not in ("load_slot", "load_snapshot","set_routing","controls","inspect") or mode == "append_slot":
+        elif not slot or action not in ("load_slot", "load_snapshot","set_routing","controls","inspect","set_controls") or mode == "append_slot":
             raise ValueError("Use an exact title for replacement, snapshot or set_routing.")
     if not isinstance(slot, str) and (type(slot) is not int or slot < 1):
         raise ValueError("Use the one-based Kontakt slot number.")
@@ -2157,6 +2227,11 @@ def run_kontakt_rack(
         else:
             raise ValueError("midi_channel must be 1..16 or 'omni'.")
 
+    panel_specs = None
+    if controls is not None:
+        from .core.host16_kpanel import parse_controls
+        panel_specs = parse_controls(controls, write=action=="set_controls",
+                    slot=slot if panel_targeted else None)
     def _run_one(tinfo: dict[str, Any]) -> dict[str, Any]:
         if action in ("inspect", "controls"):
             read = getattr(type(studio), "_rack_read16", None)
@@ -2171,7 +2246,7 @@ def run_kontakt_rack(
                     turn = current()
                     if turn is not None:
                         turn.modal_handoff()
-                return _host_page_report345(result, action, control_kind, query)
+                return result if panel_specs is not None else _host_page_report345(result, action, control_kind, query)
         return _dispatch_one(tinfo)
 
     def _dispatch_one(tinfo: dict[str, Any]) -> dict[str, Any]:
@@ -2187,6 +2262,11 @@ def run_kontakt_rack(
                             loaded_plugin=instance.get("plugin_name"), class_id=instance.get("class_id"))
             if instance["is_kontakt"]:
                 ledger_for_instance(studio, project_id, tinfo["track_ref"], instance.get("plugin_id"))
+        if panel_specs is not None:
+            from .core.host16_kpanel import perform, _short
+            value=perform(studio,project_id,tinfo,panel_specs,write=action=="set_controls",
+                          read_panel=read_panel,read_state=read_state,checkpoint=checkpoint)
+            return value if receipt=="full" else _short(value)
         if action == "inspect":
             return _inspect_one_track(
                 studio, project_id, tinfo,

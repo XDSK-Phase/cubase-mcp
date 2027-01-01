@@ -6,9 +6,28 @@ All releases below target **Cubase Pro 16.0.5.174 on Windows x64**. Build the ma
 
 | Version | Main change | `full` tools | Public bridge ID |
 | --- | --- | ---: | --- |
-| **0.10.3** | Tempo mode switching, WAV excerpts, MIDI export feedback, crossfades on pitched audio and returning to the previous project | 83 | `5ff8989da003d8b3` |
+| **1.0.0** | Native Part copies, sample replacement, 12 modulator types, notes with CC on empty tracks, Strum strength and WAV loudness | 84 | `0faf5f148a65993d` |
+| [0.10.3](https://github.com/XDSK-Phase/cubase-mcp/releases/tag/cubase16-v0.10.3) | Tempo mode switching, WAV excerpts, MIDI export feedback, crossfades on pitched audio and returning to the previous project | 83 | `5ff8989da003d8b3` |
 | [0.10.1](https://github.com/XDSK-Phase/cubase-mcp/releases/tag/cubase16-v0.10.1) | Native Track Presets save/load, Expression Map project import/assign, Arranger chain in-place repeats, articulated Note Expression fix, close & glue reliability, UX polish | 83 | `7ef89d3d494ad27d` |
 | [0.10.0](https://github.com/XDSK-Phase/cubase-mcp/releases/tag/cubase16-v0.10) | First Cubase 16 source release alongside Cubase 15 | 83 | `3c6be859ddf4a425` |
+
+## [1.0.0] - 2027-01-02
+
+### Arrangement and audio
+
+- `project_copy_paste` copies project items by ID and pastes them repeatedly or onto another track. `part_duplicate` now uses native whole-Part copying by default, including sustain and Note Expression. Excluding controllers explicitly still reconstructs the filtered events.
+- `audio_event_edit(action="replace_clip")` swaps one event, a chosen list, or occurrences of the same Pool clip. Different hits can receive different WAVs. Short sources may shorten events. Shared Part children change in all linked occurrences.
+- `midi_add_notes` can include CC. An empty track can receive a Part sized to the requested span. Standalone CC, bend and pressure writes can also resolve by track. Editing fully qualified note IDs from one Part does not require an editor.
+- `native_strum_settings` changes start and end strength in the Key Editor. Eight selected notes across two Parts changed together and reverted in one Undo. Use the separate editor window for this operation. The end section must be enabled there.
+
+### Modulation, patches and delivery
+
+- Load 12 modulator types, edit Shaper curves, ModScripter text and Step values. Route MIDI, connect multiple targets, reorder slots and copy settings. Fix an unnecessary wait after immediate connection publication. Custom names, every target and arbitrary script execution have not been verified.
+- Adjust published Kontakt panel controls and request concise panel summaries. Preset results now clarify how tracks join to mixer channels. A Sound Slot label may differ from an available articulation.
+- Prepare the loudness meter on first use. Add `measure_loudness=true` to measure completed WAVs directly. Select audio events by ID, request specific MIDI and plug-in columns, and distinguish arrangement and project modification flags.
+- Correct the Windows virtual-environment launch path for the dedicated Codex listener. Opt in to receive sample, verified WAV and patch audition audio, including explicit batch replies. Standard clients keep listening disabled. Reconnect existing sessions as described in the [quick start](QUICKSTART.md).
+
+Five production tests rated 79 tools. A separate project check brought coverage to 84 standard tools, with 363 recorded calls including batch steps. Mean experience score by tool was 9.32/10. Results span the release candidates. Functional coverage is tracked separately.
 
 ## [0.10.3] - 2027-01-01
 

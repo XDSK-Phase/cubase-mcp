@@ -15,6 +15,8 @@ def available(only, name, args, kwargs):
     if name != "plugin_slot_control" or (args[0] if args else kwargs.get("action")) not in MOVES:
         return False
     flags = ((getattr(only, "status", None) or {}).get("read_chain") or {}).get("plugin_features")
+    if kwargs.get("section") == "Modulators":
+        return isinstance(flags, dict) and flags.get("modulator_slot_move_v1") is True
     return (kwargs.get("section", "Inserts") == "Inserts" and isinstance(flags, dict)
             and flags.get("insert_slot_move_v1") is True)
 
@@ -28,7 +30,7 @@ def _observation310(s, command, writes, checkpoint):
     rid = int(digits) if digits.isascii() and digits.isdigit() and len(digits) <= 20 else 0
     if not (writes is True and checkpoint is None and turn.pending_receipt is None
             and p.supports(op) and turn.project_id == p.id and sep and 0 < rid < 2**64
-            and str(rid) == digits and scope.startswith(p.wire + ":track_id=")
+            and str(rid) == digits and scope.startswith((p.wire + ":track_id=", "section=Modulators:" + p.wire + ":track_id="))
             and plugin_ops._PENDING_RACK.get(p.id) == command):
         raise BridgeError("No matching insert observation pending. No rack command was sent.", outcome="not_submitted")
     if turn.uncertain_write is not None:
@@ -62,6 +64,7 @@ def _verify_observation310(s, receipt, reply):
     p = s.project
     if (reply.get("ok") is True and reply.get("receipt_released") is True
             and reply.get("operation") == "reconcile_insert_slot_move"
+            and (reply.get("section") == "Modulators") == scope.startswith("section=Modulators:")
             and reply.get("disposition") == "current_rack_observed_move_unconfirmed"
             and type(reply.get("id")) is int and 0 < reply["id"] < 2**64 and reply["id"] != rid
             and type(reply.get("operation_request_id")) is int and reply["operation_request_id"] == reply["id"]
@@ -84,11 +87,21 @@ def _verify_observation310(s, receipt, reply):
 class _Wire:
     """The session as 15's adapter uses it: every request of this family goes to the bridge as it is."""
 
-    def __init__(self, s):
+    def __init__(self, s, *, width=16, modulators=False):
         self._s = s
+        self.modulators = modulators
+        self.slot_count = width
 
     def call(self, command, *, writes=False, checkpoint=None):
-        return self._s.native(command, writes=writes, checkpoint=checkpoint)
+        reply = self._s.native(command, writes=writes, checkpoint=checkpoint)
+        if self.modulators and reply.get("ok") is True:
+            op = command.partition(":")[0]
+            rid = int(command.rpartition(":receipt=")[2]) if ":receipt=" in command else reply.get("id")
+            if (reply.get("section")!="Modulators" or reply.get("operation")!=op
+                    or type(rid) is not int or reply.get("receipt_id")!=rid):
+                raise BridgeError("Unconfirmed reply for this modulator rack. Do not repeat the move.",
+                                  outcome="unknown", request_id=reply.get("id"))
+        return reply
 
 
 def order(s, native, *, for_load=False):
@@ -234,11 +247,83 @@ def seen(inserts):
     return inserts
 
 
+def _modulator_order(s, action, channel, src, dst, checkpoint, expected, original):
+    from ..adapters.plugin_ops import _checked_frame, move_insert_slot
+    from . import host16_mixer as M, host16_features as G
+    m=M.Mixer(s)
+    ch=m.resolve(channel)
+    native=m.native(ch)
+    row=s.native(f"{FRAME}:section=Modulators:{s.project.wire}:track_id={native}")
+    width=row.get("slot_count")
+    if (row.get("ok") is not True or row.get("section")!="Modulators"
+            or row.get("track_id")!=native or row.get("read_only") is not True
+            or type(width) is not int or not 1<=width<=16 or row.get("move_available") is not True):
+        raise BridgeError(f"Modulator order unavailable for this channel ({row.get('error') or 'unverified folder'}).",
+                          outcome="not_submitted",request_id=row.get("id"))
+    if not all(type(i) is int and 0<=i<width for i in (src,dst)):
+        raise ValueError(f"Choose two slots from 0 through {width-1} on this channel.")
+    before=_checked_frame(row["instances"])
+    if any(i!="0" for i in before[width:]):
+        raise ValueError("Unexpected occupied slot outside this modulator rack.")
+    def expand(values):
+        if values is None:
+            return None
+        if not isinstance(values,(tuple,list)) or len(values)!=width:
+            raise ValueError(f"Use the {width} entries returned for this modulator rack.")
+        return _checked_frame([*values,*(["0"]*(16-width))])
+    if expected is not None and expand(expected)!=before:
+        raise ValueError("Modulator rack changed since the requested order was observed.")
+    if action=="restore_order" and (expected is None or original is None):
+        raise ValueError("Supply the restore_order object from this move.")
+    result=move_insert_slot(_Wire(s,width=width,modulators=True),s.project,ch,src,dst,action,
+                            expected_instances=before, original_instances=expand(original),checkpoint=checkpoint)
+    result.update(section="Modulators", slot_count=width)
+    if "note" in result:
+        result["note"]="Use the new plugin_ids from slots_after or inspect the channel again."
+    for data in (result, result.get("restore_order") or {}):
+        data["section"]="Modulators"
+        for key in ("before_instances","after_instances","after_device_ptrs","last_confirmed_instances","expected_instances","original_instances"):
+            if isinstance(data.get(key),list):
+                data[key]=data[key][:width]
+    if result.get("status")!="applied" or s.turn.uncertain_write is not None:
+        return result
+    # Refresh handles after a real move. Do not infer a controller ID from a destination slot.
+    try:
+        data=s.native(f"inspect_track_modulators:serial={native.rpartition('-')[2]}")
+        channel_row,=[r for r in data["channels"] if r.get("track_id")==native]
+        slots=channel_row["modulators"]["slots"]
+        if (data.get("ok") is not True or data.get("complete") is False or len(slots)!=width
+                or channel_row["modulators"].get("complete") is False
+                or sorted(r.get("slot") for r in slots)!=list(range(width))):
+            raise ValueError("Incomplete rack read.")
+        active=[]
+        for item in slots:
+            slot=item["slot"]
+            if item.get("occupied") is False and result["after_instances"][slot]=="0":
+                continue
+            if item.get("occupied") is not True:
+                raise ValueError("The live modulator order changed after the move.")
+            pid=G.plugin_id_of({**item,"section":"modulator","track_id":native},s.project.id)
+            if pid and pid.split(".")[-2]==result["after_instances"][slot]:
+                active.append(dict(slot_index=slot,plugin_id=pid,class_id=G._class_of_modulator(item,data)))
+            else:
+                raise ValueError("The refreshed plug-in handle does not match the moved modulator.")
+        result["slots_after"]=active
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, BridgeError) as exc:
+        result["slots_after_error"]=str(exc)[:160]
+    return result
+
+
 def route(name, studio, only, args, kwargs):
     from .. import facade16 as F16
 
     def call(action, channel, slot_index, *, section="Inserts", target_slot_index=None,
              expected_instances=None, original_instances=None, checkpoint=None, **_):
+        if section=="Modulators":
+            if any(v is not None for v in _.values()):
+                raise ValueError("Use slot_index, target_slot_index and the order fields only.")
+            return F16._with_session(studio,only,name,lambda s:_modulator_order(
+                s,action,channel,slot_index,target_slot_index,checkpoint,expected_instances,original_instances))
         return F16._with_session(studio, only, name, lambda s: run(
             s, action, channel, slot_index, target_slot_index, checkpoint,
             expected_instances=expected_instances, original_instances=original_instances))

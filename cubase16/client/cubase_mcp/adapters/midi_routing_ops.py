@@ -70,6 +70,7 @@ class InstrumentPresetResult(TypedDict):
     error: NotRequired[str]
     instrument_left_changed: NotRequired[bool]
     receipt_released: NotRequired[str]
+    kontakt_slot_cache: NotRequired[dict]
     match_basis: NotRequired[str]
     plugin_state: NotRequired[dict]
 
@@ -313,6 +314,7 @@ def load_instrument_preset(
     checkpoint: Callable[[], None] | None = None,
     expected_state: dict | None = None,
     from_capture: Callable | None = None,
+    _on_whole_state: Callable | None = None,
 ) -> InstrumentPresetResult:
     """Load a .vstpreset file onto an Instrument Track (capture -> apply_dirty -> settle keep=1)."""
     if not _HANDLE.fullmatch(track_ref):
@@ -499,6 +501,8 @@ def load_instrument_preset(
             _release_unsubmitted_capture(session, project, track_ref, cap, result)
         else:
             result["result_unknown"] = True
+            if _on_whole_state is not None:
+                _on_whole_state(cap, None, result)
         note = (f"Instrument preset receipt {receipt_id} may still be pending. Do not replay the load."
                 if result["receipt_pending"] else f"Released untouched instrument preset receipt {receipt_id}.")
         if isinstance(exc, BridgeError) and not cancelled_before_publish:
@@ -507,6 +511,10 @@ def load_instrument_preset(
             return result
         exc.add_note(note)
         raise
+    if _on_whole_state is not None:
+        # An attempted setter can change a rack even when inspect or settle
+        # subsequently fails. Never turn this local notice into a replay.
+        _on_whole_state(cap, applied, result)
     result["request_id"] = str(applied["id"])
     needs_reinspect = applied.get("post_notify_reinspect_required") is True
     if needs_reinspect:

@@ -319,7 +319,7 @@ def _load_times(out, target, op, reply, timing):
             out["slot_published_to_observed_us"] = round(matches[0] * 1000)
 
 
-def load(s, kind, channel, class_id, slot_index, checkpoint=None, silent=True, *, with_parameters=None, synth_guard=None):
+def load(s, kind, channel, class_id, slot_index, checkpoint=None, silent=True, *, with_parameters=None, synth_guard=None, copy_from=None):
     from . import plugin_load_readback
     page = plugin_load_readback.page_size(with_parameters)
     from .host16_mixer import Mixer, read_slots
@@ -351,6 +351,14 @@ def load(s, kind, channel, class_id, slot_index, checkpoint=None, silent=True, *
     _, before = _open(s, target)
     # A slot offered as empty may have filled since the inventory read. A later change is
     # caught in Cubase by section=Modulators without replace=1. Only effects use require_empty.
+    if copy_from is not None and slot_index is not None and not auto_mod and before["empty"] is False:
+        old = target.plugin_id(before)
+        if old.rsplit(".",2)[-2:] == copy_from.rsplit(".",2)[-2:]:
+            raise _not_sent("The source is now in the destination slot. Nothing was replaced.")
+        if before["class_id"] == class_id:
+            return dict(channel_id=ch,section=target.section,slot_index=slot_index,class_id=class_id,
+                        plugin_id=old,status="applied",outcome="unchanged",effect_verified=True,
+                        existing_instance_used=True,submitted=False)
     if auto_mod and before["empty"] is not True:
         return dict(channel_id=ch, section=target.section, slot_index=slot_index, class_id=class_id,
                     status="incomplete", outcome="not_submitted", submitted=False, result_unknown=False,
@@ -367,7 +375,7 @@ def load(s, kind, channel, class_id, slot_index, checkpoint=None, silent=True, *
         from . import sound_outcome
         sound_outcome.check_before_replace(channel, class_id, target, before)
     replacing = before["empty"] is not True   # as on 15: an occupied slot is replaced in place, by one change
-    _, back = _connections_of(s, native, slot_index, ch) if kind == "modulator" and replacing else (None, None)
+    captured482, back = _connections_of(s, native, slot_index, ch, target.plugin_id(before)) if kind == "modulator" and replacing else (None, None)
     track = _track(s, mixer, ch) if kind == "instrument" else None
     if synth_guard is not None:
         synth_guard.before16(target, before, track, checkpoint)
@@ -468,10 +476,8 @@ def load(s, kind, channel, class_id, slot_index, checkpoint=None, silent=True, *
     if replacing:
         out.update(replaced=reply.get("replaced"), replace_undo=reply.get("replace_undo") or "unknown", replace_undo_verified=False,
                    replaced_plugin_id=target.plugin_id(before))
-        if back is not None:
-            out["reconnect"] = back
-            out["note"] = ("The connections of the modulator that was here went with it. To connect the new one the same way, send reconnect.edits to mixer_edit."
-                           if back["edits"] else "The connections of the modulator that was here could not be kept as edits: see reconnect.not_covered.")
+        if captured482 is not None:
+            _connection_result482(s, out, captured482, back)
     from ..adapters import load_progress
     if load_progress.check_plugin_window(s, s.project, out, checkpoint):   # 15's wait while Cubase shows its loading window
         return out
@@ -527,7 +533,7 @@ def remove(s, channel, slot_index, kind, allow_foreground_ui, expected_plugin_id
         raise _not_sent("The expected plugin instance no longer occupies this slot. Nothing was removed. "
                         f"Read {target.listed_by} for the current selection.")
     out.update(status="incomplete", removed_plugin_id=held, removed_class_id=before["class_id"])
-    links, back = _connections_of(s, target.native, slot_index, ch) if kind == "modulator" else (None, None)
+    captured482, back = _connections_of(s, target.native, slot_index, ch, held) if kind == "modulator" else (None, None)
     what = f"{'the instrument' if kind == 'instrument' else 'modulator' if kind == 'modulator' else 'insert'} {before['class_id']}" + (
         "" if kind == "instrument" else f" from slot {slot_index}")
     if kind == "modulator":
@@ -553,18 +559,16 @@ def remove(s, channel, slot_index, kind, allow_foreground_ui, expected_plugin_id
                note="Removed. Its settings are not kept, and this is not a Cubase undo step: project_undo right after it would "
                     "revert the step before it, so that undo is refused. To bring the plug-in back, plugin_load it again.")
     if kind == "modulator":
-        out.update(connections_removed=links, undo_restores_plugin=None,
-                   note="Removed. Its settings are not kept. Whether Cubase lists this removal as a MixConsole step is not known, so do not count on an undo. "
-                        "To bring the modulator back, plugin_load it again" + (" and send reconnect.edits to mixer_edit." if back and back["edits"] else "."))
-        if back is not None:
-            out["reconnect"] = back
+        _connection_result482(s, out, captured482, back)
+        out.update(undo_restores_plugin=None,
+                   note="Removed. Settings are not kept. MixConsole undo for this action is unverified. Reload the original modulator with plugin_load if needed.")
     return out
 
 
 def _keep_way_back(out, back):
     """Cubase was asked and the end is not confirmed: the connections read before are handed over all the same, nobody can read them later."""
     if back is not None and out.get("submitted") is not False and out.get("outcome") != "not_applied":
-        out["reconnect"] = {**back, "note": "Only if the modulator that was here is gone: load one into this slot, then send these edits to mixer_edit."}
+        out["reconnect"] = {**back, "note": "Check the current slot and all routes first. These edits describe the former connections. Use only with the original type and corresponding slots."}
     return out
 
 
@@ -574,15 +578,25 @@ def _unanswered(out, turns):
     return _keep_way_back(out, back) if out.get("uncertain_operation") and "reconnect" not in out else out
 
 
-def _connections_of(s, native, slot_index, ch):
-    """(number of connections, the same as ready edits) of the modulator in this slot."""
-    links = next((r.get("routings_out") for r in _modulator_slots(s, native) if r.get("slot") == slot_index), None)
-    if links is None:
-        return None, {"edits": [], "not_covered": ["its connections could not be read"]}
-    if not links:
-        return links, None
+
+def _connections_of(s, native, slot_index, ch, expected):
     from .host16_modulation import removed_with
-    return links, removed_with(s, native, slot_index, ch)
+    captured = {}
+    back = removed_with(s, native, slot_index, ch, expected=expected, held=captured)
+    if not back["edits"] and not back.get("not_covered"):
+        back = None
+    return captured, back
+
+
+def _connection_result482(s, out, captured, back):
+    from .host16_modulation import check_detached482
+    result = check_detached482(s, captured, back)
+    out.update(connection_readback=result, connections_removed=result["removed"])
+    if back is not None:
+        out["reconnect"] = back
+        if back["edits"]:
+            back["note"] = ("For the original type and matching slots only. Check current routes before sending "
+                            "these edits to mixer_edit. Incoming links address the reloaded slot.")
 
 
 def _check_modulator_source(s, row):
@@ -632,6 +646,89 @@ def _modulators_open(only, what="plugin_load"):
 
 
 # ── the facade's routes: called with the tool's own arguments when available() is true ──
+def _copy_modulator(s, source_id, channel, slot, page, checkpoint):
+    """A fresh local SDK state transfer. No clipboard, source removal, link copying or UI."""
+    from tempfile import TemporaryDirectory
+    from pathlib import Path
+    from . import host16_presets as sdk, host16_preset_file as files, host16_insert_apply as apply
+    from .host16_mixer import Mixer
+    from . import plugin_load_readback
+
+    source_track, section, source_slot, _, _, _ = sdk._target(s, source_id)
+    if section != "Modulators" or not apply.modulator_enabled(s.only):
+        raise _not_sent("Use a current track modulator and a bridge with modulator state support.")
+    mixer = Mixer(s)
+    destination = mixer.resolve(channel)
+    state = sdk.snapshot(s, source_id, payload=True)
+    if slot == source_slot and mixer.native(destination) == source_track:
+        return dict(channel_id=destination, slot_index=slot, section=section, status="unchanged",
+                    outcome="unchanged", submitted=False, source_plugin_id=source_id,
+                    plugin_id=source_id, reason="same_slot", settings_copied=False)
+    cid = state["class_id"]
+    root = apply._root(s)
+    root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=root, prefix="copy-", ignore_cleanup_errors=True) as folder:
+        path = Path(folder) / "module.vstpreset"
+        preset = files.export_new(state, path)
+        if not preset["component_nonempty"]:
+            raise _not_sent("The source modulator did not provide usable settings.")
+        out = load(s, "modulator", destination, cid, slot, checkpoint, True, copy_from=source_id)
+        out.update(source_plugin_id=source_id, settings_copied=False, connections_copied=False,
+                   automation_copied=False, original_removed=False)
+        target = out.get("plugin_id")
+        if not (out.get("effect_verified") and out.get("status")=="applied" and target
+                and s.turn.pending_receipt is None and s.turn.uncertain_write is None):
+            return out
+        out["loaded"] = not out.get("existing_instance_used",False)
+        if out["loaded"] and not out.get("replaced_plugin_id"):
+            out["remove_copy"] = dict(kind="modulator", channel=destination, slot_index=out["slot_index"],
+                                      expected_plugin_id=target)
+        from . import host16_shape as shape
+        # Compare real parameter data, not the choice of compression for the same Shaper document.
+        def same_document(snapshot):
+            a=files.validate_snapshot(state, requested=True)
+            b=files.validate_snapshot(snapshot, requested=True)
+            return a.get("Cont")==b.get("Cont") and shape._document(a["Comp"])==shape._document(b["Comp"])
+        try:
+            if checkpoint:
+                checkpoint()
+            copied = apply.run(s, destination, out["slot_index"], preset_path=str(path), section=section,
+                               checkpoint=checkpoint, _copy_target=(target, cid, preset["file_sha256"]),
+                               _compare_shaper=same_document if cid==shape.SHAPER else None)
+        except Exception as exc:
+            out.update(status="incomplete", outcome="settings_unconfirmed", failed_stage="settings",
+                       error=str(exc), do_not_replay=True, automatic_retry_allowed=False)
+            if getattr(exc,"outcome",None)!="not_submitted" or s.turn.uncertain_write is not None:
+                out["result_unknown"] = True
+            if getattr(exc,"request_id",None) is not None:
+                out["settings_request_id"] = str(exc.request_id)
+            return out
+        out["settings"] = {k:copied[k] for k in (
+            "status","outcome","request_id","result_unknown","verified_target","already_at_target",
+            "matches_file","shaper_document_equal","setter_accepted","effect_scope","reason","error","restore","original_restored"
+        ) if k in copied}
+        if not (copied.get("status") in ("applied","unchanged") and copied.get("verified_target") is True
+                and not copied.get("result_unknown") and copied.get("plugin_id")==target):
+            out.update(status="incomplete", outcome="settings_unconfirmed", failed_stage="settings",
+                       result_unknown=bool(copied.get("result_unknown")), do_not_replay=True,
+                       automatic_retry_allowed=False, error=copied.get("error") or "Settings unconfirmed.")
+            return out
+        if copied.get("matches_file") is not True and copied.get("shaper_document_equal") is not True:
+            out.update(settings_copied=None, settings_applied=True, audio_verified=False,
+                       settings_scope="applied_equivalence_unconfirmed", automatic_retry_allowed=False,
+                       note="Settings applied. The module returned a different state. Do not repeat the load.")
+        else:
+            out.update(settings_copied=True, settings_scope="processor_state", audio_verified=False)
+        if out.get("existing_instance_used"):
+            out.update(status=copied["status"], outcome=copied["outcome"],
+                       submitted=bool(copied.get("mutation_submitted")))
+            if "restore" in copied:
+                out["restore"]=copied["restore"]
+        if page is not None and s.turn.pending_receipt is None and s.turn.uncertain_write is None:
+            plugin_load_readback.attach(out, page, session16=s)
+        return out
+
+
 def _plugin_load(studio, only, kind, channel, plugin, *, slot_index=None, suppress_editor_window=True,
                  with_parameters=None, checkpoint=None, keep_previous=False, synth_guard=None):
     from .. import facade as F, facade16 as F16
@@ -647,19 +744,23 @@ def _plugin_load(studio, only, kind, channel, plugin, *, slot_index=None, suppre
             plugins.STRIP_MODULE_CIDS | plugins._INSERT_REFUSED):
         raise ValueError(F._not_insert_message(plugin))
     from .host16_plugin_reports import resolve_for_load
+    source = F._PLUGIN_ID_RE.fullmatch(plugin) if kind=="modulator" and isinstance(plugin,str) else None
     if kind == "modulator":
         _modulators_open(only)
         suppress_editor_window = True       # Cubase's own route for a modulator opens no window
         from .host16_modulation import class_of
-        class_id, resolved_label = class_of(plugin)
+        class_id, resolved_label = (None,None) if source else class_of(plugin)
     else:
         class_id, resolved_label = resolve_for_load(studio._resolve_plugin_class_id, plugin, kind)
     turns = []
     out = F16._with_session(studio, only, "plugin_load", lambda s: turns.append(s.turn) or _named(
-        s, lambda x: load(x, kind, channel, class_id, slot_index, checkpoint, suppress_editor_window,
+        s, lambda x: _copy_modulator(x, plugin, channel, slot_index, page, checkpoint) if source else
+        load(x, kind, channel, class_id, slot_index, checkpoint, suppress_editor_window,
                           **({"synth_guard": synth_guard} if synth_guard is not None else {}),
                           **({"with_parameters": page} if page is not None else {}))))
     out = _unanswered(out, turns)
+    if source:
+        class_id = out.get("class_id")
     if suppress_editor_window and "editor_window_suppressed" in out and out["editor_window_suppressed"] is not True:
         out["editor_window_suppressed_reason"] = (
             "The load asked for a closed plug-in window, but the window is open or could not be read. editor_open says which.")

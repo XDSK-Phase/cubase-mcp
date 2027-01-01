@@ -151,7 +151,7 @@ inline bool parseInt(const char* s, size_t n, long long lo, long long hi, long l
 // f+,poly_pressure,<tick>,<value>,<channel>,<key>[,mute=0|1]
 // f=,<id>[,value=...][,key=...][,tick=...][,ch=...][,mute=...]
 // s+,<tick>,<hex>[,mute=0|1]   s=,<id>[,tick=...][,mute=...][,hex=...]
-// c= and f= accept curve=linear|hold|bezier[,x=...][,y=...][,w=...]
+// c+, c=, f+ and f= (except program) accept curve=linear|hold|bezier[,x=...][,y=...][,w=...]
 // n+ and n= accept rel=0..127. n= and c= accept ch=0..15.
 // All note / CC / family rows can carry mute=0|1. One row per event.
 enum class RowOp : uint8_t { InsertNote, InsertCC, Delete, ModifyNote, ModifyCC, InsertFamily, ModifyFamily, InsertSysex, ModifySysex };
@@ -276,13 +276,16 @@ inline const char* parseRow(const char* s, size_t n, Row& r) {
         const size_t kl = static_cast<size_t>(eq - f[i]); const char* val = eq + 1; const size_t vl = fl[i] - kl - 1;
         auto key = [&](const char* t) { return kl == strlen(t) && !memcmp(f[i], t, kl); };
         auto arg = [&](const char* t) { return vl == strlen(t) && !memcmp(val, t, vl); };
+        const bool insertCurveField = (cc || (family && r.family != Family::Program)) &&
+            (key("curve") || key("x") || key("y") || key("w"));
         if (key("mute")) {
             if (r.hasMute || (!arg("0") && !arg("1"))) return "mute_0_or_1_once";
             r.hasMute = true; r.mute = arg("1");
         } else if (note && key("rel")) {
             if (r.hasRelease || !parseInt(val, vl, 0, 127, v)) return "release_0_to_127_once";
             r.hasRelease = true; r.release = static_cast<int>(v);
-        } else if (insert) return "insert_named_fields_are_mute_and_note_rel";
+        } else if (insert && !insertCurveField)
+            return "insert_named_fields_are_mute_note_rel_and_controller_curve";
         else if (!sysex && key("ch")) {
             if (r.hasChannel || !parseInt(val, vl, 0, 15, v)) return "channel_0_to_15_once";
             r.hasChannel = true; r.channel = static_cast<int>(v);
