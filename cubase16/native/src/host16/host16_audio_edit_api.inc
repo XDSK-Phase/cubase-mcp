@@ -94,7 +94,7 @@ static const Track& trackOf(const Target& t);
 static bool toNative(const Track& t, double seconds, double& stored);     // project seconds -> stored position of the track
 static bool toSeconds(const Track& t, double stored, double& seconds);
 static bool formalTime(const Track& t, uintptr_t reference, const char* getter, double& seconds);   // "e.ev.startSec" / "e.ev.lengthSec" / "e.ev.endSec"
-static const char* emptyVolumeModel(const Target& t);                     // nullptr = proven empty (or none); split and duplicate need it
+static const char* duplicateVolumeOwner(const Target& t);                 // identity only; Cubase carries the contents
 static uintptr_t fixedTarget(const char* id);                             // shared fixed-address gate; 0 = refused
 static uintptr_t allocate(size_t bytes);                                  // the host's operator new; zeroed
 // {vtable pair, event primary, owner, value at +0x38}. Written only into memory allocate() returned.

@@ -998,9 +998,20 @@ class Session16:
         # host16_plugin_param_core.hpp parseSlot accepts the literal strip0..strip5.
         # Keep writes with channel_strip_edit. A bare number is ALWAYS an Insert.
         if (section == "Strips" and type(index) is int and 0 <= index < 6
-                and self.turn.tool == "plugin_parameters_read"
                 and features(self.only).get("channel_strip_read_v1") is True):
-            return f"strip{index}"
+            if self.turn.tool == "automation_edit":
+                # This admits only the SDK proof for the turn's own slot.
+                # The normal automation writer retains the track, key and
+                # node/controller proof through preview and commit.
+                from .host16_plugin_lane import strip_keyed
+                from ..facade import _PLUGIN_ID_RE
+                parsed = _PLUGIN_ID_RE.fullmatch(self.turn.plugin_id or "")
+                if (parsed and parsed["kind"]=="strip" and parsed["slot"]==str(index)
+                        and parsed["ch"].startswith(self.project.id+".") and strip_keyed(self.only)):
+                    return f"strip{index}"
+            if self.turn.tool in ("plugin_parameters_read", "automation_read"):
+                return f"strip{index}"
+            raise self.ladder.refuse(self.turn.tool, "strip_controller_scope_unavailable")
         if section == "Modulators" and (type(index) is not int or not 0 <= index < SLOT_COUNT):
             raise self.ladder.refuse(f"{self.turn.tool} of a track modulator", "invalid_plugin_slot")
         if section == "Modulators" and features(self.only).get("modulator_parameters_v1") is True:

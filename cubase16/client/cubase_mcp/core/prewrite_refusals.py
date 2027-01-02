@@ -29,8 +29,8 @@ ADAPTER_HANDLED: dict[str, frozenset[str]] = {
     "set_transport_playback": frozenset({"transport_precondition_changed",
                                          "transport_active_project_unavailable_or_changed"}),
     # audio_event_ops.explain_audio_edit_refusal words the volume-model refusals (deploy 33: fades are copied natively).
-    "duplicate_audio_event": frozenset({"source_audio_duplicate_requires_exact_owned_empty_volume_curve_model"}),
-    "split_audio_event": frozenset({"source_audio_split_requires_exact_owned_empty_volume_curve_model"}),
+    "duplicate_audio_event": frozenset({"source_audio_duplicate_requires_exact_owned_empty_volume_curve_model", "source_audio_duplicate_volume_curve_owner_unverified"}),
+    "split_audio_event": frozenset({"source_audio_split_requires_exact_owned_empty_volume_curve_model", "source_audio_split_volume_curve_owner_unverified"}),
     # d58py: audio_event_ops._extend_audio_event clamps to the reply's extend.max_end_seconds / min_start_seconds.
     "edit_audio_event_geometry": frozenset({"Audio_extend_beyond_clip_bounds"}),
     # track_ops.remove_project_tracks re-previews once on this code.

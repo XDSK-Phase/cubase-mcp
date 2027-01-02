@@ -506,7 +506,7 @@ static const char* duplicateCheck() {
     for (unsigned i = 0; i < job.targets; ++i) {
         const Target& t = job.target[i];
         if (!ac::sampleDomain(t.before)) return at(i, "source_payload_unreadable_or_time_stretched_or_not_sample_domain");
-        if (const char* why = emptyVolumeModel(t)) return at(i, why);
+        if (const char* why = duplicateVolumeOwner(t)) return at(i, why);
         for (unsigned k = req.item[i].first; k < req.item[i].first + req.item[i].positions; ++k) {
             if (!toNative(trackOf(t), req.position[k], copyNative[k]) || !toSeconds(trackOf(t), copyNative[k], copySeconds[k])) return at(i, failure());
             if (copySeconds[k] < 0 || copySeconds[k] > ac::kMaxSeconds) return at(i, "finite_duplicate_position_required");
@@ -522,10 +522,8 @@ static bool detachedPayload(uintptr_t copy, ac::Frame& f) {
     r.object = copy; r.event = copy + ttp::kGeneric;
     if (!is(copy, kEventVt) || !is(r.event, kEventGenericVt) || !rdv(copy + ttp::kOwner, r.owner) || r.owner ||
         !ac::scope::rawFields(r, Reader{}) || !std::isfinite(r.snap)) return false;
-    if (r.model) {
-        uintptr_t model = 0;
-        if (!emptyModelServed() || !modelEmpty(copy, ModelPhase::Detached, &model) || model != r.model) return false;
-    }
+    if (r.model && (!emptyModelServed() ||
+        !ownedVolumeModel(r,copy+ttp::kGeneric,ModelPhase::Detached))) return false;
     if (!readFade(r.fadeIn, 0, f.fade[0]) || !readFade(r.fadeOut, 1, f.fade[1]) ||
         !readAttributes(f) || !readOwnText(copy + 0xa8, f.text)) return false;
     // D156 treats an idle fade wrapper and an empty attributes list as absent.
@@ -593,8 +591,8 @@ static const char* duplicatePrecommit() {
     if (job.creates != req.positions) return changed;
     for (unsigned i = 0; i < job.targets; ++i) {
         const auto& s = job.target[i].before.raw;
-        uintptr_t model = 0;
-        if (s.model && (!emptyModelServed() || !modelEmpty(s.object, ModelPhase::Source, &model) || model != s.model)) return at(i, changed);
+        if (s.model && (!emptyModelServed() ||
+            !ownedVolumeModel(s,job.target[i].id,ModelPhase::Source,&sourceEnds[i]))) return at(i, changed);
         for (unsigned n = req.item[i].first; n < req.item[i].first + req.item[i].positions; ++n) {
             const Created& c = job.created[n];
             if (!c.clone || c.source != i || c.id != c.after.raw.event || !detachedPayload(c.after.raw.object, now) ||
@@ -610,7 +608,9 @@ static const char* duplicateCompare() {
         const Created& n = job.created[c]; const ac::Frame& s = job.target[n.source].before; copy = n.after;
         if (!((copy.raw.flags ^ s.raw.flags) & kCopyFlags & ~kCopyReported)) copy.raw.flags = s.raw.flags;
         if (const char* d = differenceById312(s, copy, ac::kIdentity | ac::kStart | ac::kStartMode | ac::kFadeIn | ac::kFadeOut | ac::kAttributes | ac::kSnap)) return at(n.source, d);
-        if (s.raw.model && (copy.raw.model == s.raw.model || !modelEmpty(n.id - ttp::kGeneric, ModelPhase::Bound))) return at(n.source, "copy_volume_curve_object_is_not_its_own_empty_one");
+        if (s.raw.model && (copy.raw.model==s.raw.model ||
+            !ownedVolumeModel(copy.raw,n.id,ModelPhase::Bound,&cloneEnds[c])))
+            return at(n.source,"copy_volume_curve_owner_unverified");
         // differenceById312 above already checked the stored length and duration
         // domain. Subtracting late project positions loses precision and can reject
         // an exact 0.84 s copy. The destination start is the new value to check.
@@ -633,8 +633,15 @@ static void duplicateMembers(FILE* f, bool submitted) {
     fprintf(f, ",\"copies_omitted\":%u,\"copies\":[", rows ? 0u : job.creates);
     for (unsigned c = 0; made && rows && c < job.creates; ++c) {
         const Created& n = job.created[c]; fputs(c ? ",{\"source_event_ref\":" : "{\"source_event_ref\":", f); emitRef(f, job.target[n.source].id); fputs(",\"event_ref\":", f); emitRef(f, n.id);
-        fprintf(f, ",\"start_seconds\":%.17g,\"end_seconds\":%.17g,\"start_mode_set_by_host\":%u,\"carried\":{\"fade_in\":%s,\"fade_out\":%s,\"attributes\":%d,\"locked\":%s,\"grouped\":%s,\"crossfade_linked\":%s}}", n.after.seconds.start, n.after.seconds.end,
+        fprintf(f, ",\"start_seconds\":%.17g,\"end_seconds\":%.17g,\"start_mode_set_by_host\":%u,\"carried\":{\"fade_in\":%s,\"fade_out\":%s,\"attributes\":%d,\"locked\":%s,\"grouped\":%s,\"crossfade_linked\":%s", n.after.seconds.start, n.after.seconds.end,
                 n.after.raw.priorityStart, jb(ac::hasFade(n.after, 0)), jb(ac::hasFade(n.after, 1)), n.after.attributes, jb((n.after.raw.flags & ac::kLocked) != 0), jb((n.after.raw.flags & ac::kGrouped) != 0), jb(ac::linked(n.after)));
+        if (job.target[n.source].before.raw.model) {
+            fputs(",\"volume_curve\":{\"via\":\"host_clone\",\"point_values_verified\":false",f);
+            if (sourceEnds[n.source]==CurveEnds::Both && cloneEnds[c]==CurveEnds::None)
+                fputs(",\"observation\":\"source_list_has_endpoints_copy_list_empty\"",f);
+            fputc('}',f);
+        }
+        fputs("}}",f);
     }
     fputc(']', f);
 }

@@ -1066,7 +1066,10 @@ class Ladder:
             return self.send(command, writes=True, checkpoint=checkpoint, allow_raise=False)
         if writes and op in ("dispatch_command","set_transport_locators") and ":expected_epoch=" in command:
             return self.send(command,writes=True,checkpoint=checkpoint,allow_raise=False)
-        if op in ("edit_strum_strength", "inspect_strum_strength"):
+        if op in ("set_midi_note_selection", "edit_strum_strength", "inspect_strum_strength",
+                  "inspect_transpose_settings", "edit_transpose_settings",
+                  "inspect_length_settings", "edit_length_settings",
+                  "inspect_scale_settings", "edit_scale_settings"):
             return self.send(command, writes=writes, checkpoint=checkpoint, allow_raise=False)
         if writes and command.startswith("dispatch_command:MIDI|") and (
                 ":strum_editor=" in command or ":strum_trial=" in command):
@@ -1078,7 +1081,10 @@ class Ladder:
         new = self._table is None
         table = self.table()
         level = table.level_for(operation, whitelisted)
-        if operation in ("inspect_strum_strength", "edit_strum_strength"):
+        if operation in ("set_midi_note_selection", "inspect_strum_strength", "edit_strum_strength",
+                         "inspect_transpose_settings", "edit_transpose_settings",
+                         "inspect_length_settings", "edit_length_settings",
+                         "inspect_scale_settings", "edit_scale_settings"):
             level = max(5, level or 0)
         if level:
             if save_directory and level == 16 and operation == "save_native_project":

@@ -1033,6 +1033,7 @@ def _shape(res: dict, key: str, rows: list) -> dict:
     from .midi_fast import _shape as shape15
     result = shape15(res, key, rows)
     for field in ("stored_ticks_exact", "do_not_replay", "pending_receipt", "shared_copy", "delete_order",
+                  "native_score_changes", "lyric_event_changes",
                   "part_verification", "one_host_undo_step", "history_ownership", "shared_copy_after",
                   "submitted", "session_changed", "state_unknown", "restored_before_state", "host_calls_this_request",
                   "rollback_submitted", "rolled_back", "effect_verified", "history_entry_is_ours",

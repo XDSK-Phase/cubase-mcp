@@ -3521,6 +3521,7 @@ static const char* audioObservationHealth() {
 // The arrangement family's own receipts (including P9 when present) are checked by partScope.
 #include "host16_part_split16.inc"
 #include "host16_part_select16.inc"
+#include "host16_note_selection.inc"
 #include "host16_audio_unfade.inc"
 // In wr, after host16_audio_unfade.inc. See the P318 review for registration evidence.
 // No new host target or slot. A Part selection is an input to these two Edit commands.
@@ -4007,6 +4008,7 @@ static bool writeOwns(const char* op, size_t n) {
     if (wr::p5::create33::owns(op,n)) return true;
     if (wr::ai::owns(op, n)) return true;   // P9 b2
     if (wr::tcmd::owns(op, n)) return true;
+    if (n == sizeof("set_midi_note_selection") - 1 && !memcmp(op, "set_midi_note_selection", n)) return true;
     if (wr::autoWriteOwns(op, n) || wr::trackWriteOwns(op, n)) return true;   // R18-A, R18-B
     if (wr::pr::owns(op, n)) return true;   // R18-D: the project operations (wired + named refusals)
     return mixerWriteOwns(op, n);   // R18-C
@@ -4038,6 +4040,7 @@ static void writeDispatch(FILE* f, const char* op, size_t n) {
     if (is("load_track_preset_file")) return neon450::opLoadTrackPresetFile(f, op);
     if (is("save_track_preset_file")) return neon450::opSaveTrackPresetFile(f, op);
     if (is("replace_audio_clip")) return clipSwap459::apply(f,op);
+    if (is("set_midi_note_selection")) return pr::notePick::handle(f, argsOf(op));
     if (is("native_copy_paste_events")) return copy453::opNativeCopyPasteEvents(f, op);
     if (is("native_to_real_copy")) return copy453::opNativeToRealCopy(f, op);
     if (is("native_clipboard_copy")) return copy453::opNativeClipboardCopy(f, op);

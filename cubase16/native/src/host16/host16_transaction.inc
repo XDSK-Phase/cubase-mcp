@@ -448,7 +448,8 @@ static bool mustWitness312(const char* op, size_t n) {
             "edit_project_chords", "edit_midi_lyrics", "edit_arranger_sections", "edit_arranger_chain", "create_marker", "edit_marker", "delete_marker", "delete_midi_parts", "move_midi_parts_by_delta",
             "edit_midi_part_geometry", "size_midi_parts_moves_contents", "slip_midi_parts_by_delta",
             "stretch_midi_part_content", "split_midi_part", "glue_midi_parts", "apply_16_midi_edit", "create_midi_part",
-            "replace_audio_clip", "native_copy_paste_events", "native_to_real_copy", "native_clipboard_paste"})
+            "replace_audio_clip", "native_copy_paste_events", "native_to_real_copy", "native_clipboard_paste",
+            "set_midi_note_selection", "edit_transpose_settings", "edit_length_settings", "edit_scale_settings"})
         if (strlen(id)==n && !memcmp(op,id,n)) return true;
     return false;
 }

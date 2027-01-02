@@ -1075,7 +1075,20 @@ class _UnsettledWrite(ToolError):
         # A direct plugin request is logged on publication, before the adapter can
         # report a pre-setter refusal. Keep the actual write log intact for retry guards.
         rid = detail.get("request_id")
+        # Only the last publication of this exact, verified pre-call refusal.
+        # Keep the real ledger and every earlier action, including duplicate IDs.
+        lane_proof = getattr(error, "_refused_ensure_lane", None)
         if (earlier and not side_effect and isinstance(error, BridgeError) and error.outcome == "not_submitted"
+                and error.pending_batch is None and type(error.request_id) is int and error.request_id > 0
+                and type(lane_proof) is tuple and len(lane_proof) == 3
+                and lane_proof[:2] == ("ensure_channel_automation_lane", rid)
+                and earlier[-1] == f"ensure_channel_automation_lane (request {rid})"
+                and not any(str(item).endswith(f" (request {rid})") for item in earlier[:-1])):
+            earlier = earlier[:-1]
+            detail.update(operation=lane_proof[0], request_outcome="not_submitted", native_error=lane_proof[2])
+            if not earlier:
+                detail.update(written=False, submitted=False, result_unknown=False)
+        elif (lane_proof is None and earlier and not side_effect and isinstance(error, BridgeError) and error.outcome == "not_submitted"
                 and not error.pending_batch and rid and rid.isascii() and rid.isdecimal() and int(rid) > 0
                 and earlier[-1] in (f"set_plugin_parameters (request {rid})", f"set_plugin_parameter (request {rid})",
                                     f"export_midi_file_headless (request {rid})")
@@ -1368,7 +1381,7 @@ _EMPTY_TO_NONE_BY_TOOL: dict[str, frozenset[str]] = {
     "sidechain_connect": frozenset({"source_channel"}),
     "mixer_send_edit": frozenset({"destination"}),
     "tracks_group_to_folder": frozenset({"folder_name"}),
-    "project_select": frozenset({"range_action"}),
+    "project_select": frozenset({"range_action", "part", "note_action", "project_id"}),
     "track_organize": frozenset({"track", "target_folder", "before_track", "scope"}),
     "arrangement_read": frozenset({"track"}),
     "project_history": frozenset({"request_id", "cursor"}),
@@ -1384,7 +1397,7 @@ _EMPTY_TO_NONE_BY_TOOL: dict[str, frozenset[str]] = {
     "note_expression_edit": frozenset({"part", "note_id"}),
     "midi_add_notes": frozenset({"part", "track"}),
     "midi_edit_notes": frozenset({"part", "track", "part_at"}),
-    "midi_transform_notes": frozenset({"part", "track", "part_at", "start", "end", "anchor"}),
+    "midi_transform_notes": frozenset({"part", "track", "part_at", "start", "end", "anchor", "key_note", "old_ref_key_note", "root_key"}),
     "midi_delete_events": frozenset({"part", "track", "part_at", "start", "end"}),
     "midi_add_controls": frozenset({"part", "track", "part_at"}),
     "midi_edit_controls": frozenset({"part", "track", "part_at", "start", "end"}),
@@ -1402,18 +1415,49 @@ def _apply_arg_aliases(name: str, args: dict[str, Any], *, partial: bool = False
         if "parameters" in args and args["parameters"] in (None, []):
             args = {k: v for k, v in args.items() if k != "parameters"}
     if (name == "midi_transform_notes" and args.get("preview")
-            and (on15 or args.get("action") != "strum"
+            and (on15 or args.get("action") not in ('strum', 'delete_identical_notes', 'trim_overlaps_same_pitch', 'trim_overlaps_by_onset', 'nudge', 'nudge_start', 'nudge_end', 'reverse_onsets', 'trim_start', 'trim_end', 'quantize_lengths')
                  and not (partial and _batch.find_refs(args.get("action"))))):
-        raise ValueError("preview=true requires Cubase 16 and action='strum'. No edit sent.")
+        raise ValueError("Use preview on 16 with strum, cleanup, trim, nudge, reverse_onsets or quantize_lengths. No edit sent.")
     if not on15 and name == "midi_transform_notes":
         action = args.get("action")
+        _transpose_only = ("use_range", "use_scale_correction", "top_note", "bottom_note", "key_note", "old_ref_key_note", "old_scale_number")
+        _length_only = ("legato_mode",)
+        _scale_only = ("root_key", "show_scale_guides", "snap_pitch_editing", "snap_live_input", "use_chord_track", "chord_track_mode")
+        if action == "native_transpose_settings":
+            if args.get("semitones") is not None and type(args["semitones"]) is not int and not (
+                    partial and _batch.find_refs(args["semitones"])):
+                raise ValueError("Use an integer for semitones.")
+            allowed = ("action", "part", "semitones", "scale_number", "preview", *_transpose_only)
+            extra = [k for k, v in args.items() if v is not None and k not in allowed]
+            if extra:
+                raise ValueError(f"native_transpose_settings does not take {', '.join(extra)}. No edit sent.")
+        elif not (partial and _batch.find_refs(action)) and any(args.get(k) is not None for k in _transpose_only):
+            raise ValueError("Use transpose preference fields with native_transpose_settings.")
+        if action == "native_length_settings":
+            allowed = ("action", "part", "legato_mode", "preview")
+            extra = [k for k, v in args.items() if v is not None and k not in allowed]
+            if extra:
+                raise ValueError(f"native_length_settings does not take {', '.join(extra)}. No edit sent.")
+        elif not (partial and _batch.find_refs(action)) and any(args.get(k) is not None for k in _length_only):
+            raise ValueError("Use legato_mode with native_length_settings.")
+        if action == "native_scale_settings":
+            allowed = ("action", "part", "scale_number", "preview", *_scale_only)
+            extra = [k for k, v in args.items() if v is not None and k not in allowed]
+            if extra:
+                raise ValueError(f"native_scale_settings does not take {', '.join(extra)}. No edit sent.")
+        elif not (partial and _batch.find_refs(action)) and any(args.get(k) is not None for k in _scale_only):
+            raise ValueError("Use Scale Assistant fields with native_scale_settings.")
+        if (action not in ("native_transpose_settings", "native_scale_settings")
+                and not (partial and _batch.find_refs(action))
+                and args.get("scale_number") is not None):
+            raise ValueError("Use scale_number with native_transpose_settings or native_scale_settings.")
         if action == "native_strum_settings":
-            allowed = ("action", "part", "event_ids", "start_strength_pct", "end_strength_pct", "preview")
+            allowed = ("action", "part", "event_ids", "start_strength_pct", "end_strength_pct", "preview", "strum_fields", "max_spread", "keep_end", "start_enabled", "end_enabled", 'start_slope_pct', 'end_slope_pct', 'target_position_pct')
             extra = [k for k, v in args.items() if k not in allowed and v is not None]
             if extra:
                 raise ValueError(f"native_strum_settings does not take {', '.join(extra)}. No edit sent.")
         elif (not (partial and _batch.find_refs(action)) and
-              (args.get("start_strength_pct") is not None or args.get("end_strength_pct") is not None)):
+              any(args.get(k) is not None for k in ("start_strength_pct", "end_strength_pct", "strum_fields", "max_spread", "keep_end", "start_enabled", "end_enabled", 'start_slope_pct', 'end_slope_pct', 'target_position_pct'))):
             raise ValueError("Strength percentages require action='native_strum_settings'. No edit sent.")
     # The SDK fills transform defaults after this point. Only raw arguments
     # distinguish an omitted setting from an explicit strength=1 or slope=0.
@@ -1426,6 +1470,14 @@ def _apply_arg_aliases(name: str, args: dict[str, Any], *, partial: bool = False
             raise ValueError(f"{args['action']} cannot use {', '.join(extra)}. No Strum command was sent. "
                              "Use the current Key Editor selection, optionally checked by part and event_ids. "
                              "Apply uses the current panel settings. For calculated note timing use action='strum'.")
+    if name == "project_select" and any(args.get(k) is not None for k in ("note_ids", "note_action", "part", "project_id")):
+        if on15:
+            raise ValueError("Per-note selection requires Cubase 16.")
+        if not partial:
+            from .core.host16_note_selection import validate
+            validate(args.get("note_ids"), args.get("add", False),
+                     *(args.get(k) for k in ("tracks", "parts", "audio_events", "audio_parts", "time_range", "range_action")),
+                     note_action=args.get("note_action"))
     if name == "project_select" and args.get("range_action") is not None:
         if on15:
             raise ValueError("project_select range_action requires Cubase 16.")
@@ -2451,6 +2503,13 @@ def create_server(
     def _range404_contract(fn):
         if midi16:
             fn.__doc__ += (
+                " For MIDI notes in the Key Editor use note_ids from midi_read_notes with part=part_id (or full Part-qualified note IDs), "
+                "or omit part for the current editor. [] clears without deleting notes; add=true extends. "
+                "Optional note_action selects replace, add, remove, toggle, clear, all, or invert (clear/all/invert take no note_ids). "
+                "Optional project_id checks the active project. Do not combine note selection with track, clip or range selectors. "
+                "Returns verified note_ids and qualified_note_ids without touching Undo history. "
+                "Read with midi_read_notes(scope='editor_selection') or midi_read_notes(part=part_id, scope='part_selection').")
+            fn.__doc__ += (
                 ' On Cubase 16 use time_range without object selectors, e.g. {"start":"2:1","end":"4:1"}'
                 ' (or "2s", "tick:960") or "locators" for the current loop.'
                 ' Uses Range Tool then Select in Loop. The next edit requiring clip selection may activate Object Selection and leave it active.'
@@ -2463,9 +2522,11 @@ def create_server(
         else:
             from inspect import signature
             sig = signature(fn, eval_str=True)
-            fn.__signature__ = sig.replace(parameters=[p for p in sig.parameters.values() if p.name not in ("time_range","range_action")])
+            fn.__signature__ = sig.replace(parameters=[p for p in sig.parameters.values() if p.name not in ("time_range","range_action","part","note_ids","note_action","project_id")])
             fn.__annotations__.pop("time_range", None)
             fn.__annotations__.pop("range_action", None)
+            for item in ("part", "note_ids", "note_action", "project_id"):
+                fn.__annotations__.pop(item, None)
         return fn
 
     @server.tool(annotations=destr if midi16 else wr_idem, structured_output=True)
@@ -2478,8 +2539,18 @@ def create_server(
         audio_parts: list[str] | None = None,
         time_range: TimeRange404 | Literal["locators"] | None = None,
         range_action: Literal["insert_silence", "split_range", "crop_range"] | None = None,
+        part: str | None = None,
+        note_ids: list[str] | str | None = None,
+        note_action: Literal["replace", "add", "remove", "toggle", "clear", "all", "invert"] | None = None,
+        project_id: str | None = None,
     ) -> dict[str, Any]:
         """Select tracks (including Group/FX) or MIDI parts by ID/name. audio_events and audio_parts take track-level IDs from project_overview.audio_items and replace the combined audio selection. [] clears audio, add=True extends. Omit parts to keep MIDI, parts=[] for audio only. Nonempty parts replace clips on combined-selection bridges. Returns actual IDs including grouped selections."""
+        if note_ids is not None or note_action is not None or part is not None or project_id is not None:
+            from .core.host16_note_selection import validate
+            validate(note_ids, add, tracks, parts, audio_events, audio_parts, time_range, range_action,
+                     note_action=note_action)
+            return _run(studio.project_select, part=part, note_ids=note_ids, note_action=note_action,
+                        project_id=project_id, add=add, checkpoint=check_cancelled)
         return _run(studio.project_select, tracks=tracks, parts=parts, audio_events=audio_events, audio_parts=audio_parts, add=add,
                     checkpoint=check_cancelled, **({"time_range": time_range} if time_range is not None else {}),
                     **({"range_action": range_action} if range_action is not None else {}))
@@ -2820,7 +2891,7 @@ def create_server(
         fade_out_seconds: Annotated[float, Field(ge=0.0, le=1_000_000.0)] | None = None,
         repeat: Repeat | None = None,
     ) -> dict[str, Any]:
-        """For Audio Part children, use full audio_part_events IDs with set_properties only (gain_db and/or muted) when editable_properties is present. Audio event: move/trim_left: new start, trim_right: new end (lists pair up), set_properties/set_fades (event list ok; gain_db -60..+24, muted; fades s, 0 clears), split (position list cuts in time order, returns piece_ids, stops at first unverified cut), crossfade (right_event). remove_crossfade uses Audio > Remove Fades only for an isolated pair with no outer fades. Select exactly those track-level events first via project_select(audio_events=[left_id,right_id], parts=[]), then event=left_id and right_event=right_id. duplicate: a copy per position; repeat = a series from each position (else after the event); an event list copies as a group. For supported event volume curves, carried reports the original point count preserved by Cubase."""
+        """For Audio Part children, use full audio_part_events IDs with set_properties only (gain_db and/or muted) when editable_properties is present. Audio event: move/trim_left: new start, trim_right: new end (lists pair up), set_properties/set_fades (event list ok; gain_db -60..+24, muted; fades s, 0 clears), split (position list cuts in time order, returns piece_ids, stops at first unverified cut), crossfade (right_event). remove_crossfade uses Audio > Remove Fades only for an isolated pair with no outer fades. Select exactly those track-level events first via project_select(audio_events=[left_id,right_id], parts=[]), then event=left_id and right_event=right_id. duplicate: a copy per position; repeat = a series from each position (else after the event); an event list copies as a group. Cubase carries event curves on copies and splits. See carried for available details. Split point counts can change."""
         return _run(
             studio.audio_event_edit,
             event,
@@ -2897,6 +2968,10 @@ def create_server(
         return fn
 
     def _note_detail(fn):
+        if midi16:
+            fn.__doc__ = (fn.__doc__ or "") + (
+                " On 16 note_ids contains the returned page only. Use project_select(part=part_id, "
+                "note_ids=note_ids) to highlight those notes in the Key Editor.")
         # Keep the original 15 signature. Direct, batch and script calls
         # share the same 16-only argument model, as for _joint_midi below.
         if not midi16:
@@ -3088,30 +3163,86 @@ def create_server(
 
     def _editor_strum(fn):
         if midi16:
-            fn.__annotations__["action"] = "Literal[TransformKind, 'native_strum_reset', 'native_strum_apply', 'native_strum_settings']"
+            fn.__annotations__["action"] = "Literal[TransformKind, 'native_strum_reset', 'native_strum_apply', 'native_strum_settings', 'native_transpose_settings', 'native_length_settings', 'native_scale_settings', 'delete_identical_notes', 'trim_overlaps_same_pitch', 'trim_overlaps_by_onset', 'nudge', 'nudge_start', 'nudge_end', 'reverse_onsets', 'trim_start', 'trim_end', 'quantize_lengths']"
             fn.__doc__ = (fn.__doc__ or "") + (
-                " On 16 use part plus event_ids from midi_read_notes.note_ids to edit in the background. "
-                "No editor or selection needed. Full IDs from one Part can supply the Part for ordinary note edits. "
-                "Only native_strum_* uses the editor. native_strum_reset clears native Strum offsets on the current Key Editor selection. "
-                "native_strum_apply uses panel values only. For explicit timing use strum (no native Reset). Apply can clear offsets "
-                "(strum_effect=cleared_offsets). Sliders act immediately. "
-                "Do not apply again after dragging. Apply and Reset do not read the panel. Omit part for the active Key Editor. "
-                "For the Lower Zone, select one Project MIDI Part and mark notes in it. If Cubase refuses the command, "
-                "use the left Editor Inspector > Strum. Adjustments take effect immediately. "
-                "Optional event_ids must match its entire selected note set. A chord or several chords use one command. "
-                "Compare changed[].before/observed in project ticks and selected_note_ids. No measured change can still add a Cubase Undo step. "
-                "Check offsets with midi_read_notes(scope='editor_selection', native_score=true)."
-                " For action='strum', preview=true returns the calculated note plan without editing. "
-                "It does not simulate the native Strum panel. Omit preview to edit directly."
-                " native_strum_settings reads the Key Editor Strum panel. Use the separate Key Editor window for percentages. Enable the end section there to hear end changes. To change it set start_strength_pct=37 "
-                "and/or end_strength_pct=-40 (-100..100 %, decimals allowed). Takes effect immediately. Do not follow with Apply. For chords in multiple Parts omit part and event_ids. Read selected_count_total and qualified_note_ids across Parts. For one Part, optional part and event_ids check the selection without changing it. Read start_strength_pct and end_strength_pct for actual settings.")
+                '\n16 · Background edits. Use part and optional event_ids or a start/end range. Full midi_read_notes.note_ids from one Part can supply part. No editor or UI selection needed.\n'
+                'transpose edits pitches. Optional pitch_range=[low,high] folds by octave after scale snap. legato approaches the next selected onset minus gap_ticks (default 1, negative overlaps). strength=0.5 goes halfway. Last chord stays.\n'
+                'Preview with preview=true or edit directly. nudge, nudge_start and nudge_end take signed shift_ticks. reverse_onsets mirrors starts. trim_overlaps_same_pitch or trim_overlaps_by_onset shortens within each channel (gap_ticks default 0). trim_start and trim_end use anchor or cut_line=[{pitch,position},{pitch,position}]. quantize_lengths uses grid_division and strength 0..1, keeping starts. delete_identical_notes removes exact duplicates, retaining distinct values.\n'
+                'strum writes timing at current note positions. Add end_strength and optional end_slope (-1..1) for two-edge curves. Use strength=0 for releases alone, end_strength=0 for attacks alone. Positive releases end lower notes first. fixed_note_ends anchors releases. preview=true is optional. Undo with Cubase Undo.\n'
+                '16 · Separate Key Editor. native_transpose_settings reads or sets Transpose Inspector preferences without transposing notes: semitones, use_range, use_scale_correction, top_note/bottom_note (0..127), key_note/old_ref_key_note (0..11 or C..B), scale_number/old_scale_number. '
+                'native_length_settings reads Key Editor Length state (legato_mode, read-only legato_sliding/overlap) and sets legato_mode without modifying notes. '
+                'native_scale_settings reads or sets Scale Assistant preferences without quantizing notes: root_key (0..11 or C..B), scale_number, show_scale_guides, snap_pitch_editing, snap_live_input, use_chord_track (requires a Chord Track with events), chord_track_mode (0..2).\n'
+                'native_strum_settings acts immediately on selected notes. For releases alone set start_enabled=false, end_enabled=true, end_strength_pct=25. Only explicit switches change activation. Read strengths by default. Add strum_fields for start_enabled, end_enabled, start_slope_pct, end_slope_pct, target_position_pct, keep_end or max_spread. See before/after for switches. Top-level flags report strength availability. Set any directly. Strengths (start_strength_pct, end_strength_pct), slopes and position use -100..100. max_spread takes 1/64, 1/32, 1/16, 1/8 or 1/4. It is set first and alone does not retime notes. For multiple Parts omit part/event_ids and read qualified_note_ids. For one Part optional event_ids must match all selected notes.\n'
+                "Do not follow a panel edit with Apply. native_strum_apply uses existing settings and can clear offsets. native_strum_reset clears native offsets only. Both target selected notes and may add an Undo step even if timing stays. For Lower Zone commands select one Project Part and notes in it. Inspect offsets via midi_read_notes(scope='editor_selection',native_score=true).")
             from inspect import Parameter, signature
             from functools import wraps
             sig = signature(fn, eval_str=True)
 
             @wraps(fn)
-            def plan(*args, preview=False, start_strength_pct=None, end_strength_pct=None, **kwargs):
+            def plan(*args, preview=False, start_strength_pct=None, end_strength_pct=None,
+                     start_slope_pct=None, end_slope_pct=None, target_position_pct=None, max_spread=None, strum_fields=None, keep_end=None, start_enabled=None, end_enabled=None, shift_ticks=None, cut_line=None, pitch_range=None, **kwargs):
                 action = args[0] if args else kwargs.get("action")
+                t_prefs = {k: kwargs.pop(k) for k in ("use_range", "use_scale_correction", "top_note", "bottom_note", "key_note", "old_ref_key_note", "old_scale_number") if k in kwargs}
+                l_prefs = {k: kwargs.pop(k) for k in ("legato_mode",) if k in kwargs}
+                s_prefs = {k: kwargs.pop(k) for k in ("root_key", "show_scale_guides", "snap_pitch_editing", "snap_live_input", "use_chord_track", "chord_track_mode") if k in kwargs}
+                scale_num = kwargs.pop("scale_number", None)
+                other_panel = (shift_ticks, cut_line, pitch_range, start_strength_pct,
+                               end_strength_pct, start_slope_pct, end_slope_pct, target_position_pct, max_spread, strum_fields,
+                               keep_end, start_enabled, end_enabled, kwargs.get("event_ids"), kwargs.get("end_strength"), kwargs.get("end_slope"))
+                if action == "native_transpose_settings":
+                    if preview or any(v is not None for v in (*other_panel, *l_prefs.values(), *s_prefs.values())):
+                        raise ValueError("Use only part and transpose preference fields with native_transpose_settings.")
+                    return _run(studio.midi_transform_notes, action, part=kwargs.get("part"),
+                                semitones=kwargs.get("semitones"), scale_number=scale_num,
+                                checkpoint=check_cancelled, **t_prefs)
+                if any(v is not None for v in t_prefs.values()):
+                    raise ValueError("Transpose settings require native_transpose_settings.")
+                if action == "native_length_settings":
+                    if preview or scale_num is not None or kwargs.get("semitones") is not None or any(v is not None for v in (*other_panel, *s_prefs.values())):
+                        raise ValueError("Use only part and legato_mode with native_length_settings.")
+                    return _run(studio.midi_transform_notes, action, part=kwargs.get("part"),
+                                checkpoint=check_cancelled, **l_prefs)
+                if any(v is not None for v in l_prefs.values()):
+                    raise ValueError("Length settings require native_length_settings.")
+                if action == "native_scale_settings":
+                    if preview or kwargs.get("semitones") is not None or any(v is not None for v in other_panel):
+                        raise ValueError("Use only part and Scale Assistant fields with native_scale_settings.")
+                    return _run(studio.midi_transform_notes, action, part=kwargs.get("part"),
+                                scale_number=scale_num, checkpoint=check_cancelled, **s_prefs)
+                if any(v is not None for v in s_prefs.values()):
+                    raise ValueError("Scale Assistant settings require native_scale_settings.")
+                if scale_num is not None:
+                    raise ValueError("Use scale_number with native_transpose_settings or native_scale_settings.")
+                if kwargs.get("semitones") is None:
+                    kwargs.pop("semitones",None)
+                elif not -127 <= kwargs["semitones"] <= 127:
+                    raise ValueError("Use -127 to 127 semitones for a note transform.")
+                edges={k:kwargs.pop(k) for k in ("end_strength","end_slope") if k in kwargs}
+                edges={k:v for k,v in edges.items() if v is not None}
+                if edges and (action!="strum" or "end_strength" not in edges):
+                    raise ValueError("Use end_strength and optional end_slope with action='strum'.")
+                contour = dict(start_slope_pct=start_slope_pct,end_slope_pct=end_slope_pct,
+                               target_position_pct=target_position_pct,max_spread=max_spread,strum_fields=strum_fields,keep_end=keep_end,
+                               start_enabled=start_enabled,end_enabled=end_enabled)
+                if action != "native_strum_settings" and any(x is not None for x in contour.values()):
+                    raise ValueError("Strum panel fields require native_strum_settings.")
+                if pitch_range is not None and action != "transpose":
+                    raise ValueError("Use pitch_range with transpose.")
+                if action in ('delete_identical_notes', 'trim_overlaps_same_pitch', 'trim_overlaps_by_onset', 'nudge', 'nudge_start', 'nudge_end', 'reverse_onsets', 'trim_start', 'trim_end', 'quantize_lengths'):
+                    if start_strength_pct is not None or end_strength_pct is not None:
+                        raise ValueError("Strength percentages require native_strum_settings.")
+                    x=sig.bind(*args, **kwargs).arguments
+                    return _run(studio.midi_transform_notes,action,part=x.get("part"),event_ids=x.get("event_ids"),
+                                start=x.get("start"),end=x.get("end"),gap_ticks=x.get("gap_ticks") or 0,
+                                shift_ticks=shift_ticks,anchor=x.get("anchor"),cut_line=cut_line,preview=preview,checkpoint=check_cancelled,
+                                **({"grid_division": x.get("grid_division","1/16"), "strength": x.get("strength",1)}
+                                   if action=="quantize_lengths" else {}))
+                if cut_line is not None:
+                    raise ValueError("Use cut_line with trim_start or trim_end.")
+                if shift_ticks is not None:
+                    raise ValueError("Use shift_ticks with nudge, nudge_start or nudge_end.")
+                if kwargs.get("gap_ticks",1) is None:
+                    kwargs.pop("gap_ticks")
                 if action == "native_strum_settings":
                     if preview:
                         raise ValueError("Omit the strengths to read the panel. No edit sent.")
@@ -3119,9 +3250,18 @@ def create_server(
                     bound = sig.bind(*args, **kwargs)
                     return _run(studio.midi_transform_notes, action, part=bound.arguments.get("part"),
                                 event_ids=bound.arguments.get("event_ids"), start_strength_pct=start_strength_pct,
-                                end_strength_pct=end_strength_pct, checkpoint=check_cancelled)
+                                end_strength_pct=end_strength_pct, checkpoint=check_cancelled, **contour)
                 if start_strength_pct is not None or end_strength_pct is not None:
                     raise ValueError("Strength percentages require action='native_strum_settings'. No edit sent.")
+                if pitch_range is not None:
+                    if preview:
+                        raise ValueError("Transpose does not support preview.")
+                    bound = sig.bind(*args, **kwargs)
+                    return _run(studio.midi_transform_notes, **bound.arguments, pitch_range=pitch_range, checkpoint=check_cancelled)
+                if edges:
+                    bound=sig.bind(*args,**kwargs)
+                    return _run(studio.midi_transform_notes,**bound.arguments,**edges,
+                                preview=preview,checkpoint=check_cancelled)
                 if not preview:
                     return fn(*args, **kwargs)
                 bound = sig.bind(*args, **kwargs)
@@ -3132,8 +3272,31 @@ def create_server(
 
             pct = Annotated[float, Field(ge=-100, le=100, strict=True, allow_inf_nan=False)] | None
             strengths = [Parameter(k, Parameter.KEYWORD_ONLY, default=None, annotation=pct)
-                         for k in ("start_strength_pct", "end_strength_pct")]
-            plan.__signature__ = sig.replace(parameters=[*sig.parameters.values(),
+                         for k in ("start_strength_pct", "end_strength_pct", 'start_slope_pct', 'end_slope_pct', 'target_position_pct')]
+            strengths.append(Parameter("strum_fields",Parameter.KEYWORD_ONLY,default=None,annotation=list[str] | None))
+            strengths.extend(Parameter(k,Parameter.KEYWORD_ONLY,default=None,annotation=Annotated[float, Field(ge=-1,le=1,strict=True,allow_inf_nan=False)] | None) for k in ("end_strength","end_slope"))
+            strengths.append(Parameter("max_spread",Parameter.KEYWORD_ONLY,default=None,annotation=Annotated[str, Field(strict=True)] | None))
+            strengths.extend(Parameter(k,Parameter.KEYWORD_ONLY,default=None,annotation=Annotated[bool, Field(strict=True)] | None) for k in ("start_enabled", "end_enabled"))
+            strengths.append(Parameter("keep_end",Parameter.KEYWORD_ONLY,default=None,annotation=Annotated[bool, Field(strict=True)] | None))
+            strengths.extend(Parameter(k,Parameter.KEYWORD_ONLY,default=None,
+                             annotation=Annotated[bool,Field(strict=True)] | None) for k in ("use_range","use_scale_correction","legato_mode","show_scale_guides","snap_pitch_editing","snap_live_input","use_chord_track"))
+            strengths.extend(Parameter(k,Parameter.KEYWORD_ONLY,default=None,
+                             annotation=Annotated[int,Field(strict=True,ge=0,le=127)] | None) for k in ("top_note","bottom_note"))
+            strengths.extend(Parameter(k,Parameter.KEYWORD_ONLY,default=None,
+                             annotation=Annotated[int,Field(strict=True,ge=0,le=11)] | str | None) for k in ("key_note","old_ref_key_note","root_key"))
+            strengths.extend(Parameter(k,Parameter.KEYWORD_ONLY,default=None,
+                             annotation=Annotated[int,Field(strict=True,ge=0,le=4096)] | None) for k in ("scale_number","old_scale_number"))
+            strengths.append(Parameter("chord_track_mode",Parameter.KEYWORD_ONLY,default=None,
+                             annotation=Annotated[int,Field(strict=True,ge=0,le=2)] | None))
+            exposed=[p.replace(default=None,annotation=int | None) if p.name=="gap_ticks" else
+                     p.replace(default=None,annotation=Annotated[int,Field(ge=-(2**31),le=2**31-1)] | None) if p.name=="semitones" else p
+                     for p in sig.parameters.values()]
+            plan.__signature__ = sig.replace(parameters=[*exposed,
+                Parameter("pitch_range",Parameter.KEYWORD_ONLY,default=None,
+                          annotation=Annotated[list[Annotated[int,Field(strict=True,ge=0,le=127)]],Field(min_length=2,max_length=2)] | None),
+                Parameter("cut_line",Parameter.KEYWORD_ONLY,default=None,annotation=list[dict] | None),
+                Parameter("shift_ticks",Parameter.KEYWORD_ONLY,default=None,
+                          annotation=Annotated[float,Field(strict=True,allow_inf_nan=False)] | None),
                 Parameter("preview", Parameter.KEYWORD_ONLY, default=False, annotation=bool), *strengths])
             return plan
         return fn

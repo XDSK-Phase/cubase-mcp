@@ -25,9 +25,10 @@ _PROGRAM_CHANGE = 1 << 15             # 15: plugin-automation-section-core.hpp:8
 def _served(s, parsed, plugin_id):
     if parsed["kind"] == "instrument":
         return route(s, plugin_id, lane=True)
-    if parsed["kind"] not in ("insert", "modulator") or not enabled(s.only, lane=True):
+    if parsed["kind"] not in ("insert", "modulator", "strip") or not enabled(s.only, lane=True):
         return False
-    s._plugin_slot("Modulators" if parsed["kind"] == "modulator" else "Inserts", int(parsed["slot"]))
+    from .host16_values import _SECTIONS
+    s._plugin_slot(_SECTIONS[parsed["kind"]], int(parsed["slot"]))
     if not parsed["ch"].startswith(s.project.id + ".") or not _token(parsed["node"]) or not _token(parsed["ctrl"]):
         raise _fail("Expected a current project and an explicit instance ID.")
     return True
@@ -76,7 +77,8 @@ def _lookup(s, parsed, key):
                         f":owner_node={parsed['node']}:owner_controller={parsed['ctrl']}{history}")
     error = reply.get("error") if isinstance(reply, dict) else None
     if error in _CHANGED:
-        raise BridgeError(f"The plug-in instance or its automation changed ({error}). Refresh plugins_read_slots.",
+        refresh = "channel_strip_read" if parsed["kind"]=="strip" else "plugins_read_slots"
+        raise BridgeError(f"The plug-in instance or its automation changed ({error}). Refresh {refresh}.",
                           request_id=reply.get("id"), outcome="not_submitted")
     ok = every or error != NO_LANE
     found = reply.get("owner_lookup") if isinstance(reply, dict) else None
@@ -158,7 +160,10 @@ def _all(s, parsed, plugin_id, *, for_return=False):
     from .host16_session import FIRST_PLUGIN_KEY
     from . import param_display
     reply, present = _lookup(s, parsed, "all")
-    if for_return and reply.get("reply_truncated"):
+    strip = parsed["kind"] == "strip"
+    if strip and not R._automation_reply_matches(reply, s.project):
+        raise _fail("Channel Strip automation ownership changed during the read.", reply)
+    if (for_return or strip) and reply.get("reply_truncated"):
         raise _fail("Incomplete owner inventory (reply_truncated).", reply)
     lanes = reply.get("lanes")
     if (not isinstance(lanes, list) or present != bool(lanes)
@@ -192,7 +197,7 @@ def _all(s, parsed, plugin_id, *, for_return=False):
                       "writer_eligible": bool(meta) and meta["can_automate"] and not (
                           meta["read_only"] or meta["hidden"] or p["flags"] & _PROGRAM_CHANGE), "_at": meta.get("index", count)})
     found.sort(key=lambda q: q.pop("_at"))            # 15 lists them in the plug-in's own order
-    out = {"plugin_id": plugin_id, "section": {"instrument": "Instrument", "modulator": "Modulators"}.get(parsed["kind"], "Inserts"), "parameter_count": count,
+    out = {"plugin_id": plugin_id, "section": {"instrument":"Instrument", "modulator":"Modulators", "strip":"Strips"}.get(parsed["kind"],"Inserts"), "parameter_count": count,
            "automated_parameters": found, "lanes_not_checkable": 0, "request_ids": requests, "read_only": True,
            "read_only_scope": "this_call"}
     if for_return:
@@ -205,6 +210,16 @@ def _all(s, parsed, plugin_id, *, for_return=False):
             out["lanes_not_checkable"] = 1  # one inventory gap, not an inferred count of lanes
             out["uncovered_tracks"] = reply["owner_lookup"].get("tracks_not_covered")
         return out
+    if strip:
+        # This walk identifies the owner first. A coverage gap does not tell
+        # how many additional parameters there are or whether they have points.
+        out["owner_inventory_complete"] = reply["owner_lookup"]["complete"]
+        if not out["owner_inventory_complete"]:
+            out["lanes_not_checkable"] = 1  # one inventory gap, as in for_return
+            out["uncovered_tracks"] = reply["owner_lookup"].get("tracks_not_covered")
+        missing = [pid for pid in ids if pid not in rows]
+        if missing:
+            out["unresolved_parameter_ids"] = missing
     said = _unseen(reply["owner_lookup"]).strip()
     if reply["owner_lookup"]["complete"] is not True:
         said = ("A track of a kind this bridge cannot look into exists. The lanes above are on the track that carries this plug-in's "

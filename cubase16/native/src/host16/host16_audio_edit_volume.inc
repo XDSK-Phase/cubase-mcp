@@ -10,7 +10,7 @@ static bool emptyModelServed() {
     return kEmptyVolumeModelProfile;
 #endif
 }
-static constexpr const char* kModelResolver = "E-A4: inspect_audio_event_geometry:...:volume_model=<event> on 16 for one untouched event, one with a drawn volume curve and one with the curve removed";
+static constexpr const char* kModelResolver = "inspect_audio_event_properties: event, clip and volume model owner must agree";
 static constexpr uintptr_t kModelVt = 0x41b6950, kObserverListVt = 0x4192350, kPointListVt = 0x41df468, kMemberArrayVt = 0x4825ab8;
 static constexpr unsigned kModelWords = 34;   // 272 bytes
 enum class ModelPhase : unsigned char { Source, Detached, Bound };   // an event in the project / a clone not yet added / a clone after the edit
@@ -52,6 +52,15 @@ static unsigned modelFailures(const ModelRead& m, ModelPhase phase, uintptr_t ro
     return failedChecks;
 }
 
+static bool hostCurveOwner(const ModelRead& m, unsigned bad) {
+    static_assert(kModelCheckCount==12,"review the model tests");
+    static_assert(kModelChecks[2][0]=='b' && kModelChecks[10][0]=='p',"review contents mask");
+    // E-A4 hand-drawn: a point list and base attributes. A cleared curve
+    // can still have base attributes. Neither is ownership evidence.
+    constexpr unsigned contents=(1u<<2)|(1u<<10);
+    return m.eventOk && m.clipOk && m.classOk && m.read &&
+           m.at(0)==state.base+kModelVt && !(bad & ~contents);
+}
 // p0_audio_event_properties_operations.inc::emitVolumeModel, restricted to
 // the header, list and attributes mapped on 16. Never follow point links.
 struct CurvePropertySnapshot {
@@ -125,8 +134,8 @@ static void emitVolumeProperties(FILE* f) {
     if (known && count)
         fputs(",\"point_values_verified\":false,\"point_issue\":\"volume_point_layout_unverified_on_16\"",f);
     fprintf(f,",\"source_model_qualified\":%s,\"flags\":\"%x\",\"class_rva\":\"%llx\"",
-            jb(!v.bad),m.low(0x50),static_cast<unsigned long long>(kModelVt));
-    if (v.bad) {
+            jb(hostCurveOwner(m,v.bad)),m.low(0x50),static_cast<unsigned long long>(kModelVt));
+    if (v.bad && !hostCurveOwner(m,v.bad)) {
         fputs(",\"check\":",f);
         js(f,!known ? "model_point_list" : m.at(0x10) ? "model_base_attributes_present" :
              count ? "volume_point_layout_unverified_on_16" : "model_not_qualified");
@@ -151,16 +160,29 @@ static const char* modelState(const ModelRead& m, unsigned bad) {
     if (!bad) return "empty";
     return classAt(m.object + 0x98, kPointListVt, ".?AVCmIDLinkedList@Steinberg@@") && m.low(0xa8) && objectAddressOk(m.at(0xb0)) ? "has_points" : "not_proven";
 }
-static bool modelEmpty(uintptr_t event, ModelPhase phase, uintptr_t* object = nullptr) {   // no object, or proven empty
-    static ModelRead m; readModel(event, m); if (object) *object = m.object;
-    return m.eventOk && (!m.object || !modelFailures(m, phase));
+// Called only for a model present in the captured frame. No links
+// followed. Endpoint presence is informational, never a content verdict.
+enum class CurveEnds : unsigned char { Unknown, None, Both };
+static CurveEnds sourceEnds[ac::kMaxTargets], cloneEnds[ac::kMaxCreated];
+static bool ownedVolumeModel(const ac::scope::Raw& r, uintptr_t eventId, ModelPhase phase,
+                             CurveEnds* ends=nullptr) {
+    if (!r.model || !r.clip || !r.object || r.event!=eventId || r.object+ttp::kGeneric!=eventId) return false;
+    static ModelRead m;
+    readModel(r.object,m);
+    if (m.object!=r.model || m.clip!=r.clip || !hostCurveOwner(m,modelFailures(m,phase))) return false;
+    if (ends) {
+        const auto head=m.at(0xb0), tail=m.at(0xb8);
+        *ends=!head && !tail ? CurveEnds::None :
+              head && tail && objectAddressOk(head) && objectAddressOk(tail) ? CurveEnds::Both : CurveEnds::Unknown;
+    }
+    return true;
 }
-static const char* emptyVolumeModel(const Target& t) {
+static const char* duplicateVolumeOwner(const Target& t) {
     if (!t.before.raw.model) return nullptr;
-    // Only duplicate checks its copies' curve objects too, so only duplicate is let through. Another kind adds itself with its own check.
-    if (job.kind == ac::Kind::Duplicate && emptyModelServed() && modelEmpty(t.id - ttp::kGeneric, ModelPhase::Source)) return nullptr;
-    job.resolver = kModelResolver;
-    return "source_audio_duplicate_requires_exact_owned_empty_volume_curve_model";
+    if (job.kind==ac::Kind::Duplicate && emptyModelServed() &&
+        ownedVolumeModel(t.before.raw,t.id,ModelPhase::Source)) return nullptr;
+    job.resolver=kModelResolver;
+    return "source_audio_duplicate_volume_curve_owner_unverified";
 }
 
 // inspect_audio_event_geometry:expected_pid=:expected_root=:volume_model=<event_id>[,<event_id>...]   (1..64, level 0)
@@ -217,7 +239,7 @@ static const char* captureModel(uintptr_t event, ModelObservation& row) {
 static void emitModel(FILE* f, const ModelObservation& row, bool emptyAccepted) {
     const ModelRead& m = row.data;
     fprintf(f, "{\"event_id\":\"%llx\",\"volume_model\":\"%s\",\"class_ok\":%s,\"blocks_duplicate\":%s", static_cast<unsigned long long>(m.event + ttp::kGeneric),
-            row.stateText, m.object ? jb(m.classOk) : "null", jb(m.object && !(emptyAccepted && !strcmp(row.stateText, "empty"))));
+            row.stateText, m.object ? jb(m.classOk) : "null", jb(m.object && !(emptyAccepted && hostCurveOwner(m,row.bad))));
     if (row.unknownVt) { fputs(",\"class\":", f); js(f, row.text[0]); }
     else if (m.object) {
         bool first = true;

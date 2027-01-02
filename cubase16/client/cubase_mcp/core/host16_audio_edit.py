@@ -35,6 +35,7 @@ _HANDLE = re.compile(r"[1-9a-f][0-9a-f]{0,15}")
 _TOKEN64 = re.compile(r"[0-9a-f]{64}")
 _BOUNDS_PAGE = 128
 MAX_ITEMS, MAX_BYTES = 128, 8192 - 1            # one list request: events, and bytes of the command line
+CURVE_OWNER_REFUSALS = ('source_audio_duplicate_volume_curve_owner_unverified', 'source_audio_split_volume_curve_owner_unverified')
 MODEL_REFUSALS = ("source_audio_duplicate_requires_exact_owned_empty_volume_curve_model",
                   "source_audio_split_requires_exact_owned_empty_volume_curve_model")
 # The whole request was refused because an event changed since it was read; such a reply names no event reliably.
@@ -995,7 +996,7 @@ def failed_item(reply: dict, count: int) -> int | None:
 def _about_one_event(reply: dict) -> bool:
     if reply.get("ok") is True or C.executed(reply):
         return False
-    return reply.get("error") in MODEL_REFUSALS or failed_item(reply, MAX_ITEMS) is not None and C.cause_of(reply) is not None
+    return reply.get("error") in (MODEL_REFUSALS + CURVE_OWNER_REFUSALS) or failed_item(reply, MAX_ITEMS) is not None and C.cause_of(reply) is not None
 
 
 def event_refusal(session, op: str, reply: dict, refs: list[str]) -> str:
@@ -1005,6 +1006,8 @@ def event_refusal(session, op: str, reply: dict, refs: list[str]) -> str:
     text = (f"Nothing was changed: the bridge refuses to {EDITS[op].label} "
             f"{f'audio event {session.project.id}.{ref}' if ref else 'this audio event'}: {error}"
             + (f" (what resolves it on the bridge side: {resolver})" if resolver else "") + ".")
+    if error in CURVE_OWNER_REFUSALS:
+        return text + " Cubase could not confirm which event and clip own this volume curve. Inspect the current event with audio_event_read."
     if error in MODEL_REFUSALS:
         copy = error == MODEL_REFUSALS[0]
         text += (f" The event has a volume curve object that is not proven empty. {'Copy' if copy else 'Split'} this event in "

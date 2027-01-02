@@ -137,7 +137,8 @@ def _values(session, binding, plugin_id, names, evidence=None):
     # targets. Never parse the displayed number as normalized, or try a setter.
     from ..facade import CubaseStudio
     prefix = f"Plug-in {plugin_id}, automation parameter {binding.parameter_id}"
-    if not values.enabled(session.only) or str(binding.slot).startswith("strip"):
+    if not values.enabled(session.only) or (str(binding.slot).startswith("strip")
+                                            and not getattr(binding, "direct_id", False)):
         raise ValueError(f"{prefix}: this bridge cannot verify option names or display values for this "
                          "slot. Use normalized (0..1) instead. Nothing was written.")
     previous = session.turn.plugin_id

@@ -6,10 +6,34 @@ All releases below target **Cubase Pro 16.0.5.174 on Windows x64**. Build the ma
 
 | Version | Main change | `full` tools | Public bridge ID |
 | --- | --- | ---: | --- |
-| **1.0.0** | Native Part copies, sample replacement, 12 modulator types, notes with CC on empty tracks, Strum strength and WAV loudness | 84 | `0faf5f148a65993d` |
+| **1.1.0** | Key Editor note selection highlighting, full Transpose/Length/Scale Assistant Inspector preferences, dual-edge Strum contour & spread, MIDI cleanup/trim/nudge, audio volume curves & Channel Strip automation | 84 | `8616039c55412bf4` |
+| [1.0.0](https://github.com/XDSK-Phase/cubase-mcp/releases/tag/cubase16-v1.0.0) | Native Part copies, sample replacement, 12 modulator types, notes with CC on empty tracks, Strum strength and WAV loudness | 84 | `0faf5f148a65993d` |
 | [0.10.3](https://github.com/XDSK-Phase/cubase-mcp/releases/tag/cubase16-v0.10.3) | Tempo mode switching, WAV excerpts, MIDI export feedback, crossfades on pitched audio and returning to the previous project | 83 | `5ff8989da003d8b3` |
 | [0.10.1](https://github.com/XDSK-Phase/cubase-mcp/releases/tag/cubase16-v0.10.1) | Native Track Presets save/load, Expression Map project import/assign, Arranger chain in-place repeats, articulated Note Expression fix, close & glue reliability, UX polish | 83 | `7ef89d3d494ad27d` |
 | [0.10.0](https://github.com/XDSK-Phase/cubase-mcp/releases/tag/cubase16-v0.10) | First Cubase 16 source release alongside Cubase 15 | 83 | `3c6be859ddf4a425` |
+
+## [1.1.0] - 2027-01-02
+
+**Upgrade both the Python client (`1.1.0`) and rebuild `CodexMultiBridge16.dll` (`build_id = 8616039c55412bf4`) together.**
+
+### Key Editor note selection & Inspector preferences
+
+- **Real Key Editor note selection (`project_select`)**: Select and highlight MIDI notes natively inside the open Key Editor using `note_ids` and `note_action` (`replace`, `add`, `remove`, `toggle`, `clear`, `all`, `invert`) with optional `part`, `add=true`, and `project_id`. Preserves undo history (`history_unchanged=true`), supports fully qualified note IDs, refuses cleanly when no matching Key Editor is open, and feeds live Inspector operations such as `native_strum_settings`.
+- **Extended Transpose Inspector (`midi_transform_notes(action="native_transpose_settings")`)**: Reads and edits all nine Key Editor Transpose preferences without mutating notes or creating undo steps: `semitones`, `use_range`, `use_scale_correction`, `top_note`, `bottom_note`, `key_note` (`0..11` or `C..B`), `scale_number`, `old_ref_key_note`, and `old_scale_number`, plus live `scale_count`. Orders range updates safely when shifting up or down and refuses inverted bounds pre-write.
+- **Length Inspector (`midi_transform_notes(action="native_length_settings")`)**: Reads `legato_mode`, `legato_sliding`, and `overlap`, and toggles `legato_mode` cleanly (`history_unchanged=true`). `legato_sliding` and `overlap` remain strictly read-only because writing them in Cubase triggers note-length mutations.
+- **Scale Assistant Inspector (`midi_transform_notes(action="native_scale_settings")`)**: Reads and edits Key Editor Scale Assistant preferences without quantizing notes: `root_key` (`0..11` or `C..B`), `scale_number`, `show_scale_guides`, `snap_pitch_editing`, `snap_live_input`, `use_chord_track` (requires a Chord Track with events), and `chord_track_mode` (`0..2`), plus derived read-only `active` and `scale_count`.
+
+### MIDI, Strum, audio & Channel Strip automation
+
+- **Dual-edge Strum Inspector & headless transforms (`midi_transform_notes`)**: Native Key Editor Strum now controls independent `start_enabled`/`end_enabled` switches, `start_slope_pct`/`end_slope_pct`, `target_position_pct`, `keep_end`, and `max_spread` without UI automation; headless `strum` works directly by `note_ids` even with the editor closed.
+- **MIDI note cleanup, trim, nudge & length quantization**: Added native MIDI note cleanup (`delete_doubles`, `delete_overlaps`, `delete_short`), trim/nudge, and length quantization workflows with explicit note-ID targeting and readback verification.
+- **Audio event volume curves & Channel Strip automation**: Preserves per-event audio volume curve envelopes across native copy and split operations, and extends automation reads/writes to Channel Strip and instrument/plug-in parameter lanes.
+
+### Verification summary
+
+- **Native static gates**: Passed all five gates (`raw-memory` 905 files, `GrowIdIndex`, `stack-bounds`, `frames16` 0 violations, `inert16` 0 violations).
+- **Offline unit tests**: 72 / 72 Python tests + 11,130 C++ note-selection planning/mask cases passed.
+- **Live Cubase Pro 16.0.5.174 acceptance (`8616039c55412bf4`)**: Passed all 5 suites end-to-end (real Key Editor note selection across all 7 modes + Strum binding, 9-field Transpose range shifting & guard, Length `legato_mode`, Scale Assistant all 7 writable controls + Chord Track sync + derived `active`, two-edge Strum regression) with zero unintended note mutations and `history_unchanged=true`.
 
 ## [1.0.0] - 2027-01-02
 

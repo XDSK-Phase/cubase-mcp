@@ -336,7 +336,8 @@ static const char* exactNestedOwner(au::WalkReq& q, const awc::Scope& sc, const 
     if (!lane.paramFound || !host16_automation_codec::plugin::rangeOk(lane.range))
         return "automation_exact_plugin_parameter_required";
     if (!au::ownsLane(q, lane) || !lane.paramOwnerAgrees || !lane.param || lane.paramWhy ||
-        strcmp(lane.deviceClass, awf::kInternalEffectClass))
+        (strcmp(lane.deviceClass, awf::kInternalEffectClass) &&
+         (strcmp(lane.deviceClass, host16::strip::kEqClass) || !au::matchedEqLaneDevice(lane))))
         return regular ? "automation_exact_plugin_owner_required" : "automation_fx_exact_plugin_owner_required";
     return nestedPluginOwner(s, t, lane.device, regular);
 }

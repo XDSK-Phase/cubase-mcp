@@ -1247,6 +1247,12 @@ def _split_many(view, s, project, event, path, ref, positions, checkpoint) -> di
                 step.update(left_event_id=f"{project.id}.{halves[0]}", right_event_id=f"{project.id}.{halves[1]}")
                 pieces = pieces - {r} | set(halves)
                 later += [(h, c) for h, c in zip(halves, (cuts[:middle], cuts[middle + 1:])) if c]
+                carry = row.get("carried")
+                if isinstance(carry, dict):
+                    observed = {side: carry[side]["volume_curve"] for side in ("left", "right")
+                                if isinstance(carry.get(side), dict) and isinstance(carry[side].get("volume_curve"), dict)}
+                    if observed:
+                        step["volume_curve"] = observed
                 F._note_split_pieces(dict(step))
             else:
                 if got["status"] == "applied":
@@ -1526,6 +1532,15 @@ def _duplicate_group(view, s, project, events, position, repeat, checkpoint) -> 
         elif stopped and not made[ref]:
             break                            # no placement on any attempted page
         row = _copies_result(s, project, ref, len(seconds), made[ref], pages[ref], end, found, why, grid, tempo)
+        carry = row.get("carried")
+        details = carry if isinstance(carry, list) else [carry]
+        models = [x["volume_curve"] for x in details if isinstance(x, dict)
+                  and isinstance(x.get("volume_curve"), dict)]
+        if models:
+            row["volume_curve"] = dict(models[0])
+            hint = next((v["observation"] for v in models if v.get("observation")), None)
+            if hint:
+                row["volume_curve"]["observation"] = hint
         if end:
             row["stopped_at"].update(count=len(ats), outcome=end["outcome"])
             row["not_run_copies"] = len(seconds) - start - len(ats)
@@ -1540,7 +1555,7 @@ def _duplicate_group(view, s, project, events, position, repeat, checkpoint) -> 
            "read_back": sum(r["read_back"] for r in results),
            "per_event": [{k: r[k] for k in ("source_event_id", "created", "first", "last", "status", "error",
                                             "read_back_note", "read_back", "stopped_at", "unknown_copies",
-                                            "not_run_copies") if k in r} for r in results],
+                                            "not_run_copies", "volume_curve") if k in r} for r in results],
            "new_event_ids": [c["event_id"] for r in results for c in r["copies"]]}
     _paged_note(s, out)
     if note:

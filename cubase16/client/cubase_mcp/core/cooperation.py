@@ -301,6 +301,11 @@ def _uses_ui312(name, args, write, audition, *, browser_open=False, direct_track
         from .host16_versions import WRITES
         if action in WRITES:
             return True
+    if name == "midi_transform_notes" and action in (
+            "native_transpose_settings", "native_length_settings", "native_scale_settings"):
+        # Only an explicitly selected Part depends on selection. Configuration
+        # follows the editor and never uses its selected notes.
+        return args.get("part") == "@selected"
     if write and name == "midi_transform_notes" and action in (
             "native_strum_settings", "native_strum_apply", "native_strum_reset"):
         return True
@@ -391,8 +396,20 @@ def _read_only458(name, args):
         return args.get("play_from") is None and args.get("play_seconds") is None
     if name == "mixer_edit":
         return args.get("preview") is True and args.get("restore_token") is not None
+    if name=="midi_transform_notes" and args.get("preview") is True and args.get("action") in ('strum', 'delete_identical_notes', 'trim_overlaps_same_pitch', 'trim_overlaps_by_onset', 'nudge', 'nudge_start', 'nudge_end', 'reverse_onsets', 'trim_start', 'trim_end', 'quantize_lengths'):
+        return True
+    if name == "midi_transform_notes" and args.get("action") == "native_transpose_settings":
+        return all(args.get(k) is None for k in (
+            "semitones", "use_range", "use_scale_correction",
+            "top_note", "bottom_note", "key_note", "scale_number", "old_ref_key_note", "old_scale_number"))
+    if name == "midi_transform_notes" and args.get("action") == "native_length_settings":
+        return args.get("legato_mode") is None
+    if name == "midi_transform_notes" and args.get("action") == "native_scale_settings":
+        return all(args.get(k) is None for k in (
+            "root_key", "scale_number", "show_scale_guides", "snap_pitch_editing",
+            "snap_live_input", "use_chord_track", "chord_track_mode"))
     if name == "midi_transform_notes" and args.get("action") == "native_strum_settings":
-        return args.get("start_strength_pct") is None and args.get("end_strength_pct") is None
+        return all(args.get(k) is None for k in ("start_strength_pct", "end_strength_pct", 'start_slope_pct', 'end_slope_pct', 'target_position_pct', 'max_spread', 'keep_end', 'start_enabled', 'end_enabled'))
     if name == "midi_compose":
         return args.get("dry_run") is True
     return _offline_query458(name, args)

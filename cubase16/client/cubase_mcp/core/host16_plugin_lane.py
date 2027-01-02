@@ -153,6 +153,12 @@ def keyed_lane_writer(only):
             and project.get("automation_plugin_lane_create_v1") is True)
 
 
+def strip_keyed(only):
+    f = features(only)
+    return (f.get("channel_strip_read_v1") is True and f.get("lane_identity") is True
+            and keyed_lane_writer(only))
+
+
 def _gives_values(session):
     """automation_edit that makes a lane or changes points. Reading and delete_points put no value anywhere."""
     turn = session.turn
@@ -233,7 +239,8 @@ def _by_id(session, parsed, parameter_id):
                 or not _num(ref.get("native_min")) or not _num(ref.get("native_max"))
                 or ref["native_min"] >= ref["native_max"]):
             raise BridgeError("The control and its native lane key disagree.", outcome="not_submitted")
-    slot = "instrument" if instrument else f"modulator{int(parsed['slot'])}" if parsed["kind"] == "modulator" else int(parsed["slot"])
+    slot = ("instrument" if instrument else parsed["kind"]+parsed["slot"]
+            if parsed["kind"] in ("modulator","strip") else int(parsed["slot"]))
     return Binding(session.project.id, track, native, slot, parsed["node"], parsed["ctrl"], parameter_id, key, True, direct_id=True)
 
 
@@ -244,6 +251,9 @@ def resolve(session, parsed, parameter_id):
         if _gives_values(session):
             from .host16_modulator_data import refuse
             refuse(session, parsed[0], [parameter_id])
+    if (getattr(session.turn,"tool",None)=="automation_edit" and parsed["kind"]=="strip"
+            and strip_keyed(session.only)):
+        return _by_id(session, parsed, parameter_id)
     if (getattr(session.turn, "tool", None) == "automation_edit" and parsed["kind"] in ("insert", "instrument", "modulator")
             and keyed_lane_writer(session.only)
             and (features(session.only).get("parameter_route_confirmed") is False
@@ -383,10 +393,21 @@ def resolve_many(session, parsed, parameter_ids):
 
 
 def read(session, parsed, parameter_id):
-    if parsed["kind"] in ("instrument", "insert", "modulator"):
+    if parsed["kind"] in ("instrument", "insert", "modulator", "strip"):
         from .host16_instrument_lane import read as read_instrument
         out = read_instrument(session, parsed, parameter_id)
         if out is not None:
+            if (parsed["kind"]=="strip" and features(session.only).get("parameter_route_confirmed") is False
+                    and not strip_keyed(session.only)):
+                if parameter_id is None:
+                    for item in out["automated_parameters"]:
+                        item["controller_automatable"]=item["writer_eligible"]
+                        item["writer_eligible"]=False
+                else:
+                    for k in ("edit_scope","edit_route","edit_note"):
+                        out.pop(k,None)
+                    out.update(editable=False,writer_eligible=False)
+                out["edit_unavailable_why"]="strip_write_route_not_confirmed"
             ref = out.get("track_ref")
             track_id = f"{session.project.id}.{ref}" if ref else (out.get("automation_read_write") or {}).get("track_id")
             out.update(R.automation_ids(track_id, parsed["ch"]))

@@ -253,6 +253,14 @@ def note_history(command: str, writes: bool, reply: dict, capabilities: Any = ()
             and reply.get("history_unchanged") is True and reply.get("native_Submit_called") is False
             and reply.get("native_Undo_called") is False and not outcome_unknown(reply)):
         return
+    if (op == "set_midi_note_selection" and reply.get("ok") is True
+            and reply.get("selection_verified") is True and reply.get("history_unchanged") is True
+            and not outcome_unknown(reply)):
+        return
+    if (op in ("edit_transpose_settings", "edit_length_settings", "edit_scale_settings")
+            and reply.get("ok") is True and reply.get("history_unchanged") is True
+            and not outcome_unknown(reply)):
+        return
     if op == "select_project_tracks_current" and not outcome_unknown(reply):
         # Cubase 16: a track selection makes no Undo step (the bridge compares the history token on both sides), so it
         # neither splits a fold nor hides the Undo entry of the edit beside it.

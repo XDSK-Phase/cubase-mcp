@@ -1546,7 +1546,31 @@ constexpr Class key{".?AVMKeyEditController@Steinberg@@",0x4419b30,0x4419ed0,6,0
 constexpr Class midi{".?AVPMidiEditInspectorController@Steinberg@@",0x43b2c50,0x43b2d20,6,0x21945b0};
 constexpr Class strum{".?AVMidiStrumController@Steinberg@@",0x43a69d8,0x43a6aa8,4,0x17c6220};
 constexpr Class level{".?AVFloatDefValue@Binding@Steinberg@@",0x4274c70,0x4274ed8,0,0};
+struct Control {
+    uintptr_t value=0;
+    uint32_t tag=0;
+    float plain=0;
+    uint32_t depth=0;
+};
+struct Field {
+    const char* key;
+    const char* wire;
+    const char* json;
+    uint32_t tag;
+};
+constexpr Field contour[]={
+    {"startSlope",":start_slope=","start_slope_pct",2},
+    {"endSlope",":end_slope=","end_slope_pct",6},
+    {"targetPosition",":target_position=","target_position_pct",3},
+    {"keepEnd",":keep_end=","keep_end",8},
+    {"startStrumActive",":start_enabled=","start_enabled",0},
+    {"endStrumActive",":end_enabled=","end_enabled",4}
+};
+constexpr uint32_t kMaxSpreadTag=7u;
 struct Session{
+    int startEnabled=-1, endEnabled=-1;
+    struct { uintptr_t field=0; int32_t current=0; uint32_t depth=0; } maximum;
+    Control extra[6]{};
     Frame b{};
     uint64_t epoch=0;
     uintptr_t root=0,inspector=0,panel=0,start=0,end=0;
@@ -1594,7 +1618,17 @@ static bool linkedPanel(const M& m,uintptr_t p,const Class& type,uintptr_t& resu
 }
 
 // Insert inside pr::strumBindings. No UI, dispatch, control or history calls.
+static Control controlAt(const Session& s,unsigned index) {
+    if(!index)return {s.start,1,s.a,s.da};
+    if(index==1)return {s.end,5,s.bv,s.db};
+    return s.extra[index-2];
+}
+struct Target { bool present=false,set=false; double wanted=0; };
 struct Args {
+    bool spreadRead=false,spreadWrite=false;
+    int32_t spreadChoice=0;
+    Target extra[6]{};
+    bool extended=false;
     unsigned pid=0;
     uintptr_t root=0,part=0;
     bool write=false,anyEvents=false,setStart=false,setEnd=false;
@@ -1604,6 +1638,11 @@ struct Args {
 struct Selection { uintptr_t part=0; std::vector<uintptr_t> ids;
     std::vector<std::pair<uintptr_t,std::vector<uintptr_t>>> extra;
 };
+static Target targetAt(const Args& a,unsigned index) {
+    if(!index)return {true,a.setStart,a.start};
+    if(index==1)return {true,a.setEnd,a.end};
+    return a.extra[index-2];
+}
 static bool parse(const char* wire,bool write,Args& a) {
     a=Args{};
     tr::Run r{};
@@ -1611,6 +1650,22 @@ static bool parse(const char* wire,bool write,Args& a) {
     a.pid=r.pid; a.root=r.root; a.write=write;
     using V=std::string_view;
     V s(wire),part,events,start,end;
+    constexpr V spreadSuffix=":max_spread=";
+    const auto suffixAt=s.find(spreadSuffix);
+    if(suffixAt!=V::npos){
+        a.spreadRead=true;
+        const V word=s.substr(suffixAt+spreadSuffix.size());
+        if(word!="read"){
+            if(!write || word.empty())return false;
+            const auto to=word.data()+word.size();
+            const auto parsed=std::from_chars(word.data(),to,a.spreadChoice);
+            if(parsed.ec!=std::errc{} || parsed.ptr!=to)return false;
+            constexpr int32_t observed[]={0,1,2,3,4};
+            for(const auto v:observed)if(a.spreadChoice==v)a.spreadWrite=true;
+            if(!a.spreadWrite)return false;
+        }
+        s=s.substr(0,suffixAt);
+    }
     auto field=[&](V key,V& v) {
         if (s.substr(0,key.size())!=key) return false;
         s.remove_prefix(key.size());
@@ -1630,8 +1685,29 @@ static bool parse(const char* wire,bool write,Args& a) {
     };
     if (!field(":part=",part) || !field(":events=",events) || (part!="current" && !id(part,a.part))) return false;
     if (write && (!field(":start=",start) || !field(":end=",end) ||
-        !value(start,a.setStart,a.start) || !value(end,a.setEnd,a.end) || (!a.setStart && !a.setEnd))) return false;
-    if (!s.empty()) return false;
+        !value(start,a.setStart,a.start) || !value(end,a.setEnd,a.end))) return false;
+    bool hasTarget=a.setStart||a.setEnd||a.spreadWrite;
+    if(!s.empty()){
+        for(unsigned i=0;i<6;++i){
+            if((i==3 || i==4) && s.empty())break; // Accept both legacy contour formats.
+            V word;
+            if(!field(contour[i].wire,word))return false;
+            if(word=="keep")continue;
+            auto& target=a.extra[i];
+            target.present=true;
+            a.extended=true;
+            if(word=="read")continue;
+            if(!write)return false;
+            if(i>=3){
+                if(word!="on" && word!="off")return false;
+                target.set=true;
+                target.wanted=word=="on"?1.0:0.0;
+            } else if(!value(word,target.set,target.wanted) || !target.set)return false;
+            hasTarget=true;
+        }
+        if(!a.extended)return false;
+    }
+    if (!s.empty() || (write && !hasTarget)) return false;
     a.anyEvents=events=="current";
     if (a.anyEvents || events=="none") return true;
     try {
@@ -1670,23 +1746,44 @@ static void emitFailure(FILE* f,const char* why,bool submitted=false) {
         jb(submitted),jb(submitted),submitted?"unknown":"not_submitted");
     js(f,why?why:"strum_unavailable"); fputc('}',f);
 }
-// Only pass sensed strengths from the native model on the same bound editor and selection.
-static void emitSettings(FILE* f,const Args& a,const Selection& x,double bs,double be,double as,double ae,
-                         bool submitted,bool targetVerified=false) {
-    const bool changed=bs!=as || be!=ae;
+// Both legacy strengths and exactly the requested additional values.
+static void emitSettings(FILE* f,const Args& a,const Selection& x,const Session& before,
+                         const Session& after,bool submitted,bool targetVerified) {
+    char nums[2][8][48]={};
+    const auto count=a.extended?8u:2u;
+    bool changed=false,hit=targetVerified;
+    for(unsigned index=0;index<count;++index){
+        const auto target=targetAt(a,index);
+        if(!target.present)continue;
+        const auto old=controlAt(before,index),now=controlAt(after,index);
+        if(!old.value || old.value!=now.value || old.tag!=now.tag)
+            return emitFailure(f,"strum_receipt_conflict",submitted);
+        changed=changed || old.plain!=now.plain;
+        if(!target.set && old.plain!=now.plain)hit=false;
+        for(unsigned side=0;side<2;++side){
+            const double number=side?now.plain:old.plain;
+            if(!(number>=-100 && number<=100))return emitFailure(f,"strum_value_unavailable",submitted);
+            auto dest=nums[side][index];
+            if(index>=5){
+                if(number!=0.0 && number!=1.0)return emitFailure(f,"strum_flag_unavailable",submitted);
+                snprintf(dest,48,"%s",jb(number==1.0));
+                continue;
+            }
+            auto result=std::to_chars(dest,dest+47,number);
+            if(result.ec!=std::errc{})return emitFailure(f,"strum_value_unavailable",submitted);
+            *result.ptr=0;
+        }
+    }
+    if(a.spreadRead){
+        if(!before.maximum.field || before.maximum.field!=after.maximum.field)
+            return emitFailure(f,"strum_receipt_conflict",submitted);
+        const bool moved=before.maximum.current!=after.maximum.current;
+        changed=changed || moved;
+        if(a.spreadWrite ? after.maximum.current!=a.spreadChoice : moved)hit=false;
+    }
     if (!x.part || !a.root || (a.part && a.part!=x.part) || (!a.anyEvents && a.ids!=x.ids) ||
         (!a.write && submitted) || (changed && !submitted))
         return emitFailure(f,"strum_receipt_conflict",submitted || changed);
-    char nums[4][48]={};
-    const double vals[]={bs,be,as,ae};
-    for (int i=0;i<4;++i) {
-        if (!(vals[i]>=-100 && vals[i]<=100)) return emitFailure(f,"strum_value_unavailable",submitted);
-        auto n=std::to_chars(nums[i],nums[i]+47,vals[i]);
-        if (n.ec!=std::errc{}) return emitFailure(f,"strum_value_unavailable",submitted);
-        *n.ptr=0;
-    }
-    const bool hit=(a.setStart || bs==as) && (a.setEnd || be==ae) &&
-        (targetVerified || ((!a.setStart || a.start==as) && (!a.setEnd || a.end==ae)));
     fprintf(f,"\"ok\":%s,\"operation\":\"%s\",\"project_root\":\"%llx\",\"part_id\":\"%llx\","
         "\"selected_count\":%zu,\"selected_note_ids\":[",jb(hit),a.write?"edit_strum_strength":"inspect_strum_strength",
         static_cast<unsigned long long>(a.root),static_cast<unsigned long long>(x.part),x.ids.size());
@@ -1706,13 +1803,23 @@ static void emitSettings(FILE* f,const Args& a,const Selection& x,double bs,doub
         }
     }
     fprintf(f,"],\"selection_verified\":true,\"settings_source\":\"native_strum_model\",\"submitted\":%s,"
-        "\"changed\":%s,\"before\":{\"start_strength_pct\":%s,\"end_strength_pct\":%s},"
-        "\"after\":{\"start_strength_pct\":%s,\"end_strength_pct\":%s}",jb(submitted),jb(changed),nums[0],nums[1],nums[2],nums[3]);
+        "\"changed\":%s",jb(submitted),jb(changed));
+    for(unsigned side=0;side<2;++side){
+        fprintf(f,",\"%s\":{\"start_strength_pct\":%s,\"end_strength_pct\":%s",side?"after":"before",
+                nums[side][0],nums[side][1]);
+        if(a.extended)for(unsigned i=0;i<6;++i)if(a.extra[i].present)
+            fprintf(f,",\"%s\":%s",contour[i].json,nums[side][i+2]);
+        if(a.spreadRead)fprintf(f,",\"max_spread\":%d",
+            static_cast<int>((side?after:before).maximum.current));
+        fputc('}',f);
+    }
+    if(after.startEnabled>=0)fprintf(f,",\"start_enabled\":%s",jb(after.startEnabled!=0));
+    if(after.endEnabled>=0)fprintf(f,",\"end_enabled\":%s",jb(after.endEnabled!=0));
     if (a.write) fprintf(f,",\"target_verified\":%s",jb(hit));
     if (!hit) fputs(",\"result_unknown\":true,\"error\":\"strum_target_unconfirmed\"",f);
     fputc('}',f);
 }
-// Parameter interface for the two witnessed FloatDefValue members of MidiStrumController.
+// Parameter interface for the witnessed FloatDefValue members of MidiStrumController.
 // Same generic notification methods as the .174 binding family. Always match their own RTTI.
 constexpr calls::CallTarget valueEntry(unsigned slot, const char* name) {
     for(auto row:host16::mixer_write_profile::kTargets) {
@@ -1740,6 +1847,35 @@ static bool validValue(uintptr_t owner,uintptr_t ptr,uint32_t tag,float& plain,u
         rdv(ptr+0x50,plain) && plain>=low && plain<=high && m.same(ptr+0x28,owner) &&
         matchSlot(level.controller,28,0x3aac590);
 }
+// The observed "keepEnd" on this controller is Binding::Value itself, with
+// tag 8. Share the existing .174 Value profile. Do not use FloatDefValue's
+// percent scale, resolve an anonymous switch, or call an internal operation.
+namespace bv=host16::mixer_write_profile;
+constexpr auto toggleClass=bv::kValueClasses[bv::kClassValue];
+constexpr Class toggle{toggleClass.rtti,toggleClass.vt0,toggleClass.vt16,0,0};
+constexpr GateTable toggleTable{bv::kTargets,bv::kTargetCount,nullptr,0};
+// Tag zero is a valid, named Value. Only the pointer expresses absence.
+static bool flagTag(uint32_t tag){return tag==8 || tag==0 || tag==4;}
+static bool validControl(uintptr_t owner,uintptr_t ptr,uint32_t tag,float& plain,uint32_t& depth) {
+    if(!flagTag(tag))return validValue(owner,ptr,tag,plain,depth);
+    M m;
+    uint32_t actual=0,flags=0;
+    if(!ptr || !pair(owner,strum) || !pair(ptr,toggle) ||
+       !m.same(ptr+bv::facts::kOwner,owner) || !rdv(ptr+bv::facts::kTag,actual) || actual!=tag ||
+       !rdv(ptr+bv::facts::kEditDepth,depth) || !rdv(ptr+bv::facts::kFlags,flags) ||
+       !fgate(toggleTable,ptr,"mw.Value@0.slot28",false) ||
+       !matchSlot(toggle.controller,15,targets[0].targetRva) ||
+       !matchSlot(toggle.controller,29,targets[1].targetRva) ||
+       !m.same(ptr+bv::facts::kOwner,owner))return false;
+    plain=(flags & (1u<<bv::facts::kBoolBit))?1.0f:0.0f;
+    return true;
+}
+static bool toggleProtocol(uintptr_t ptr) {
+    // Verify the same internal rows as the established Boolean gesture.
+    for(const auto& row:bv::kTargets)
+        if(row.vtableRva==toggle.primary && !fgate(toggleTable,ptr,row.id,false))return false;
+    return fgate(toggleTable,ptr+bv::facts::kIface,"mw.Value@16.slot28",false);
+}
 static bool gestureProtocol() {
     return matchSlot(level.primary,34,0x1660830) && matchSlot(level.primary,44,0x29f4480) &&
            matchSlot(level.primary,45,0x3a90ca0) && matchSlot(level.primary,46,0x3a91180) &&
@@ -1756,7 +1892,80 @@ static bool attached(const Session& s) {
     return sameOwner(s) && m.same(s.b.unit+632,s.inspector) && linkedPanel(m,s.inspector,midi,inspector) &&
         pair(s.panel,strum);
 }
-static const char* resolve(Session& s) {
+// Only the named .174 StringListValue returned by the same MidiStrumController.
+namespace spreadList {
+namespace sf=host16_stack_filters;
+namespace facts=host16::mixer_write_profile::facts;
+constexpr auto& setter=sf::kTargets[sf::Target];
+static_assert(setter.vtableRva==sf::kListVt && setter.thisOffset==0 &&
+              setter.slot==27 && setter.callable,".174 StringListValue");
+constexpr GateTable familyList{&setter,1,nullptr,0};
+static bool knownGetter() {
+    for(const auto& row:sf::kGetters)
+        if(row.vt==sf::kListVt && row.slot==28)return matchSlot(row.vt,row.slot,row.rva);
+    return false;
+}
+static bool sample(const Session& s,uint32_t& depth,int32_t& value) {
+    M m;
+    uint32_t tag=0;
+    const auto p=s.maximum.field;
+    return p && pair(s.panel,strum) && role(p,sf::kListVt,setter.rttiClass,0) && knownGetter() &&
+           m.same(p+facts::kOwner,s.panel) && rdv(p+facts::kTag,tag) && tag==kMaxSpreadTag &&
+           rdv(p+facts::kEditDepth,depth) && rdv(p+sf::kNumber,value) &&
+           m.same(p+facts::kOwner,s.panel) && role(p,sf::kListVt,setter.rttiClass,0);
+}
+static bool exact(const Session& s,uint32_t expectedDepth) {
+    if(!s.maximum.field)return true;
+    int32_t now=0;
+    uint32_t depth=0;
+    return sample(s,depth,now) && now==s.maximum.current && depth==expectedDepth;
+}
+// The established stack-filter editRows checks on this exact class, spelled
+// out here because the layer-specific implementation is included later.
+static uintptr_t editTarget(const Session& s,bool requireReporting=true) {
+    M m;
+    uintptr_t face=0;
+    uint32_t flags=0;
+    const auto p=s.maximum.field;
+    if(!m.word(p+facts::kIface,face) || !m.table(face) || face<=state.base ||
+       !role(p,face-state.base,setter.rttiClass,facts::kIface) ||
+       (requireReporting && (!matchSlot(face-state.base,29,targets[1].targetRva) ||
+                             !rdv(p+facts::kFlags,flags) || (flags & 0x200000u))))return 0;
+    uintptr_t edit=0;
+    unsigned seen=0;
+    for(const auto& row:bv::kTargets) {
+        const auto slot=row.slot;
+        if(row.vtableRva==toggleClass.vt0) {
+            if(slot!=1 && slot!=2 && slot!=10 && slot!=44 && slot!=45 &&
+               slot!=46 && slot!=47 && slot!=57 && slot!=59 && slot!=60)continue;
+            if(!matchSlot(sf::kListVt,slot,row.targetRva))return 0;
+            ++seen;
+        }else if(row.vtableRva==toggleClass.vt16 && slot==15 && row.callable) {
+            if(!matchSlot(face-state.base,slot,row.targetRva))return 0;
+            edit=state.base+row.targetRva;
+        }else continue;
+        if(!cg::check(state.report.image,state.base,0,&row,row.role==calls::Role::Call,
+                      Reader{},state.base+row.vtableRva).ok)return 0;
+    }
+    return seen==10?edit:0;
+}
+static uintptr_t integerTarget(const Session& s) {
+    return ftarget(familyList,s.maximum.field,setter.id);
+}
+}
+
+// Observe only requested section switches. The strength flag is a separate
+// read-only witness, never a setter or a substitute for a missing switch.
+static bool sectionMatches(const Session& s,unsigned side) {
+    const auto& x=s.extra[4+side];
+    if(!x.value)return true;
+    uint32_t bits=0;
+    const auto strength=controlAt(s,side);
+    const auto enabled=side?s.endEnabled:s.startEnabled;
+    return x.tag==(side?4u:0u) && enabled>=0 && x.plain==static_cast<float>(enabled) &&
+           rdv(strength.value+bv::facts::kFlags,bits) && static_cast<int>((bits>>9)&1u)==enabled;
+}
+static const char* resolve(const Args& a,Session& s) {
     M m;
     uintptr_t ref=0,ins=0,panel=0;
     if(!sameOwner(s) || !m.word(s.b.unit+632,ref) || !linkedPanel(m,ref,midi,ins))
@@ -1767,9 +1976,39 @@ static const char* resolve(Session& s) {
     s.panel=panel-16;
     if(auto why=child(s,s.panel,strum,"startStrength",s.start))return why;
     if(auto why=child(s,s.panel,strum,"endStrength",s.end))return why;
+    if(a.spreadRead){
+        if(auto why=child(s,s.panel,strum,"maxSpread",s.maximum.field))return why;
+        if(!s.maximum.field)return "strum_spread_unavailable";
+    }
+    if(a.extended){
+        for(unsigned i=0;i<6;++i)if(a.extra[i].present){
+            auto& bound=s.extra[i];
+            if(auto why=child(s,s.panel,strum,contour[i].key,bound.value))return why;
+            bound.tag=contour[i].tag;
+        }
+        // Sample after every named lookup. Each key must have its own object on this controller.
+        for(unsigned i=0;i<6;++i)if(a.extra[i].present){
+            auto& bound=s.extra[i];
+            if(!validControl(s.panel,bound.value,bound.tag,bound.plain,bound.depth))
+                return "strum_contour_binding_changed";
+            for(unsigned j=0;j<i+2;++j)if(controlAt(s,j).value==bound.value)
+                return "strum_contour_identity_conflict";
+        }
+    }
+    if(a.spreadRead && !spreadList::sample(s,s.maximum.depth,s.maximum.current))
+        return "strum_spread_binding_changed";
     if(!m.same(s.b.unit+632,ref) || s.start==s.end ||
        !validValue(s.panel,s.start,1,s.a,s.da) || !validValue(s.panel,s.end,5,s.bv,s.db))
         return "strum_strength_binding_changed";
+    // .174, editor Strum only. The two named strengths were bound above.
+    // Reading availability must never affect the existing gesture or verdict.
+    // This is neither the keepEnd value bit nor an instruction to enable a section.
+    uint32_t flags=0;
+    if(rdv(s.start+bv::facts::kFlags,flags))s.startEnabled=(flags & (1u<<9))?1:0;
+    if(rdv(s.end+bv::facts::kFlags,flags))s.endEnabled=(flags & (1u<<9))?1:0;
+    // A missing named Value has already failed validControl above.
+    if(a.extra[4].present && !sectionMatches(s,0))return "strum_start_switch_state_changed";
+    if(a.extra[5].present && !sectionMatches(s,1))return "strum_end_switch_state_changed";
     return nullptr;
 }
 struct NativeState {
@@ -1859,7 +2098,7 @@ static const char* observe(const Args& a,NativeState& st) {
         if(!part)part=s.b.primary+32;
     }
     if(!s.b.primary || s.b.primary+32!=part || !sameOwner(s))return "strum_target_is_not_current_editor_part";
-    if(auto why=resolve(s))return why;
+    if(auto why=resolve(a,s))return why;
     // Named access can pump. Sample the actual note selection only after the last lookup.
     if(!guardedRegistry(reg) || reg.activeRoot!=s.root || !guardedPart(frame,rows,part,reg,false,false) ||
        frame.partId!=part || frame.partEvent!=s.b.primary || !attached(s))
@@ -1869,7 +2108,9 @@ static const char* observe(const Args& a,NativeState& st) {
 }
 static bool same(const NativeState& x,const NativeState& y) {
     const auto& a=x.editor;const auto& b=y.editor;
-    return a.b.same(b.b) && a.epoch==b.epoch && a.root==b.root && a.inspector==b.inspector &&
+    for(unsigned i=0;i<6;++i)
+        if(a.extra[i].value!=b.extra[i].value || a.extra[i].tag!=b.extra[i].tag)return false;
+    return a.maximum.field==b.maximum.field && a.b.same(b.b) && a.epoch==b.epoch && a.root==b.root && a.inspector==b.inspector &&
            a.panel==b.panel && a.start==b.start && a.end==b.end && sameSelection(x.selected,y.selected);
 }
 static float normalized(double pct){return static_cast<float>((pct+100.0)/200.0);}
@@ -1879,16 +2120,28 @@ static bool atTarget(double pct,float actual) {
     return actual==plain || actual==static_cast<float>(pct) ||
         actual==static_cast<float>(static_cast<double>(n)*200.0-100.0);
 }
+static bool reached(double wanted,const Control& observed) {
+    return flagTag(observed.tag) ? wanted==observed.plain : atTarget(wanted,observed.plain);
+}
+static bool busyControls(const Session& s) {
+    return s.maximum.depth || s.da || s.db || s.extra[0].depth || s.extra[1].depth || s.extra[2].depth || s.extra[3].depth || s.extra[4].depth || s.extra[5].depth;
+}
 static const char* update(const Args& a,const NativeState& prev,NativeState& result,
-                          bool first,double wanted,bool& submitted) {
+                          unsigned index,double wanted,bool& submitted) {
     const auto& s=prev.editor;
-    const uintptr_t v=first?s.start:s.end;
-    const auto before=first?s.a:s.bv;
-    if(s.da || s.db)return "the_strum_control_is_being_edited";
-    if(!gestureProtocol())return "native_strength_gesture_unavailable";
+    const auto focus=controlAt(s,index);
+    const uintptr_t v=focus.value;
+    if(!v || busyControls(s))return "the_strum_control_is_being_edited";
+    const bool asToggle=flagTag(focus.tag);
+    if(asToggle ? !toggleProtocol(v) : !gestureProtocol())
+        return asToggle?(focus.tag==8?"native_keep_end_gesture_unavailable":"native_strum_section_gesture_unavailable")
+                       :"native_strength_gesture_unavailable";
     const auto iface=v+16;
-    const auto edit=ftarget(family,iface,targets[0].id);
-    const auto set=ftarget(family,iface,targets[1].id);
+    const auto& gate=asToggle?toggleTable:family;
+    const auto editId=asToggle?"mw.Value@16.slot15":targets[0].id;
+    const auto setId=asToggle?"mw.Value@16.slot29":targets[1].id;
+    const auto edit=ftarget(gate,iface,editId);
+    const auto set=ftarget(gate,iface,setId);
     if(!edit || !set)return "strum_strength_protocol_changed";
     using Edit=void(*)(void*,bool);
     using Set=void(*)(void*,float,bool);
@@ -1896,34 +2149,100 @@ static const char* update(const Args& a,const NativeState& prev,NativeState& res
         suspendNativeRegionCache();wcall();
         reinterpret_cast<Edit>(callAddress(edit))(reinterpret_cast<void*>(iface),down);
     };
+    // Only the original panel, value, tag and edit at depth one can
+    // close this gesture. A lost editor prevents Set, not a matching End.
     auto held=[&](){
         float value=0;uint32_t depth=0;
-        return attached(s) && validValue(s.panel,v,first?1:5,value,depth) && depth==1 && ftarget(family,iface,targets[0].id)==edit;
+        return validControl(s.panel,v,focus.tag,value,depth) && depth==1 && ftarget(gate,iface,editId)==edit;
     };
     auto exact=[&](bool active) {
-        float va=0,vb=0;uint32_t da=0,db=0;
-        return attached(s) && validValue(s.panel,s.start,1,va,da) && validValue(s.panel,s.end,5,vb,db) &&
-            va==s.a && vb==s.bv && da==unsigned(active&&first) && db==unsigned(active&&!first);
+        if(!attached(s) || !spreadList::exact(s,0))return false;
+        for(unsigned j=0;j<(a.extended?8u:2u);++j){
+            const auto ref=controlAt(s,j);
+            if(!ref.value)continue;
+            float value=0;uint32_t depth=0;
+            if(!validControl(s.panel,ref.value,ref.tag,value,depth) || value!=ref.plain ||
+               depth!=unsigned(active&&index==j))return false;
+        }
+        return sectionMatches(s,0) && sectionMatches(s,1);
     };
     if(!exact(false))return "strum_editor_changed_before_edit";
     submitted=true;
     gesture(true);
     if(!held())return "strum_begin_unconfirmed";
+    if(!attached(s)){
+        if(held())gesture(false);
+        return "strum_editor_changed_after_begin";
+    }
     const auto why=observe(a,result);
-    if(why || !same(prev,result) || (first?result.editor.a:result.editor.bv)!=before ||
-        result.editor.a!=s.a || result.editor.bv!=s.bv ||
-        ftarget(family,iface,targets[1].id)!=set || !exact(true) || !held()){
+    bool different=false;
+    if(!why)for(unsigned j=0;j<(a.extended?8u:2u);++j)
+        if(controlAt(s,j).plain!=controlAt(result.editor,j).plain)different=true;
+    if(why || !same(prev,result) || different ||
+        ftarget(gate,iface,setId)!=set || (asToggle && !toggleProtocol(v)) || !exact(true) || !held()){
         if(held())gesture(false);
         return why?why:"strum_target_changed_during_begin";
     }
     suspendNativeRegionCache();wcall();
-    reinterpret_cast<Set>(callAddress(set))(reinterpret_cast<void*>(iface),normalized(wanted),true);
+    reinterpret_cast<Set>(callAddress(set))(reinterpret_cast<void*>(iface),asToggle?static_cast<float>(wanted):normalized(wanted),true);
     if(!held())return "strum_could_not_confirm_original_control";
     gesture(false);
     if(auto err=observe(a,result))return err;
-    if(!same(prev,result) || result.editor.da || result.editor.db)return "strum_edit_context_changed";
+    if(!same(prev,result) || busyControls(result.editor))return "strum_edit_context_changed";
     return nullptr;
 }
+namespace spreadList {
+static bool sameOtherControls(const Session& a,const Session& b) {
+    constexpr unsigned count=sizeof(contour)/sizeof(contour[0])+2;
+    for(unsigned i=0;i<count;++i){
+        const auto old=controlAt(a,i),now=controlAt(b,i);
+        if(old.plain!=now.plain || old.depth!=now.depth)return false;
+    }
+    return true;
+}
+static const char* updateMaximum(const Args& a,const NativeState& before,NativeState& result,
+                                 bool& submitted) {
+    const auto& s=before.editor;
+    const auto p=s.maximum.field;
+    if(!p || busyControls(s) || !attached(s) || !exact(s,0))return "strum_spread_changed_before_edit";
+    const auto edit=editTarget(s),set=integerTarget(s);
+    if(!edit || !set)return "strum_spread_protocol_changed";
+    const auto iface=p+facts::kIface;
+    auto tell=[&](bool on) {
+        suspendNativeRegionCache();wcall();
+        reinterpret_cast<void(*)(void*,bool)>(callAddress(edit))(reinterpret_cast<void*>(iface),on);
+    };
+    // Only the still-identical object, panel owner, tag, depth and edit route
+    // can close our begin. A focus change denies a setter but not this close.
+    auto held=[&] {
+        uint32_t depth=0;
+        int32_t value=0;
+        return sample(s,depth,value) && depth==1 && editTarget(s,false)==edit;
+    };
+    submitted=true;
+    tell(true);
+    if(!held())return "strum_spread_begin_unconfirmed";
+    if(!attached(s)){
+        if(held())tell(false);
+        return "strum_spread_editor_changed";
+    }
+    const auto reason=observe(a,result);
+    if(reason || !same(before,result) || !sameOtherControls(s,result.editor) ||
+       result.editor.maximum.current!=s.maximum.current || result.editor.maximum.depth!=1 ||
+       !attached(s) || !exact(s,1) || integerTarget(s)!=set || editTarget(s)!=edit || !held()){
+        if(held())tell(false);
+        return reason?reason:"strum_spread_changed_during_begin";
+    }
+    suspendNativeRegionCache();wcall();
+    reinterpret_cast<sf::SetInt>(callAddress(set))(reinterpret_cast<void*>(p),a.spreadChoice);
+    if(!held())return "strum_spread_could_not_confirm_original_control";
+    tell(false);
+    if(auto why=observe(a,result))return why;
+    if(!same(before,result) || busyControls(result.editor))return "strum_spread_context_changed";
+    return nullptr;
+}
+}
+
 static void handle(FILE* f,const char* wire,bool write) {
     Args a;
     if(!parse(wire,write,a))return emitFailure(f,"invalid_strum_request");
@@ -1931,34 +2250,69 @@ static void handle(FILE* f,const char* wire,bool write) {
     if(auto why=hostCallRefusal())return emitFailure(f,why);
     const char* error=nullptr;
     bool submitted=false;
-    NativeState states[3];
+    bool siblingChanged=false;
+    NativeState states[sizeof(contour)/sizeof(contour[0])+4];
     auto& orig=states[0];
     unsigned last=0;
     auto body=[&] {
         if((error=observe(a,orig)))return;
         if(!a.write)return;
-        for(unsigned i=0;i<2;++i){
-            if(!(i==0?a.setStart:a.setEnd))continue;
-            const auto wanted=i==0?a.start:a.end;
+        if(a.spreadWrite && a.spreadChoice!=orig.editor.maximum.current &&
+           (!spreadList::editTarget(orig.editor) || !spreadList::integerTarget(orig.editor))){
+            error="strum_spread_protocol_changed";return;
+        }
+        // Picking a different maximum alone does not re-strum existing notes.
+        // Never send a following gesture against an old or unconfirmed grid.
+        if(a.spreadWrite && a.spreadChoice!=states[last].editor.maximum.current){
+            error=spreadList::updateMaximum(a,states[last],states[last+1],submitted);
+            if(error)return;
+            ++last;
+            if(!spreadList::sameOtherControls(states[last-1].editor,states[last].editor) ||
+               a.spreadChoice!=states[last].editor.maximum.current){
+                siblingChanged=true;
+                return;
+            }
+        }
+        const unsigned count=a.extended?8u:2u;
+        // Use the current grid first, then explicit section toggles, then
+        // the existing strengths and contours. Never issue an implicit Apply.
+        constexpr unsigned order[]={6,7,0,1,2,3,4,5};
+        static_assert(sizeof(order)/sizeof(order[0])==sizeof(contour)/sizeof(contour[0])+2);
+        for(unsigned step=0;step<count;++step){
+            const auto i=a.extended?order[step]:step;
+            const auto target=targetAt(a,i);
+            if(!target.set)continue;
             const auto& p=states[last].editor;
-            if(atTarget(wanted,i==0?p.a:p.bv))continue;
-            error=update(a,states[last],states[last+1],i==0,wanted,submitted);
+            if(reached(target.wanted,controlAt(p,i)))continue;
+            error=update(a,states[last],states[last+1],i,target.wanted,submitted);
             if(error)return;
             ++last;
             const auto& b=states[last].editor;
-            if(!atTarget(wanted,i==0?b.a:b.bv) || (i==0?p.bv!=b.bv:p.a!=b.a))break;
+            for(unsigned j=0;j<count;++j)if(j!=i && controlAt(p,j).plain!=controlAt(b,j).plain){
+                siblingChanged=true;
+                return;
+            }
+            if(a.spreadRead && p.maximum.current!=b.maximum.current){
+                siblingChanged=true;return;
+            }
+            if(!reached(target.wanted,controlAt(b,i)))return;
         }
     };
     if(!H16_GUARD(body,"strum_percentages"))error="strum_access_fault";
     if(error)return emitFailure(f,error,submitted);
     const auto& after=states[last].editor;
-    const bool confirmed=(!a.setStart || atTarget(a.start,after.a)) && (!a.setEnd || atTarget(a.end,after.bv));
-    emitSettings(f,a,orig.selected,orig.editor.a,orig.editor.bv,after.a,after.bv,submitted,confirmed);
+    bool confirmed=!siblingChanged;
+    for(unsigned i=0;i<(a.extended?8u:2u);++i){
+        const auto target=targetAt(a,i);
+        if(target.set && !reached(target.wanted,controlAt(after,i)))confirmed=false;
+    }
+    emitSettings(f,a,orig.selected,orig.editor,after,submitted,confirmed);
 }
 
-}
+#include "host16_inspector_settings.inc"
+}  // namespace strumBindings
 
-static constexpr const char* kWiredOps[] = {"inspect_strum_strength", "edit_strum_strength", "inspect_project_chords","edit_project_chords","edit_midi_lyrics","inspect_arranger_sections","edit_arranger_sections","edit_arranger_chain","inspect_project_prompts", "answer_project_prompt", "open_project", "inspect_project_windows", "inspect_native_project_path", "inspect_project_history_tops",
+static constexpr const char* kWiredOps[] = {"inspect_strum_strength", "inspect_transpose_settings", "edit_transpose_settings", "inspect_length_settings", "edit_length_settings", "inspect_scale_settings", "edit_scale_settings", "edit_strum_strength", "inspect_project_chords","edit_project_chords","edit_midi_lyrics","inspect_arranger_sections","edit_arranger_sections","edit_arranger_chain","inspect_project_prompts", "answer_project_prompt", "open_project", "inspect_project_windows", "inspect_native_project_path", "inspect_project_history_tops",
     "set_transport_position", "transport_stop", "transport_return_to_zero", "save_project_copy",
                                             "transport_play", "set_transport_playback", "inspect_transport_playback", "transport_phrase_begin",   // R18-F: + 4
                                             "save_native_project"};   // R18-F: W16 (set_transport_locators: NOT owned here, R18-B tracks lane)
@@ -1981,6 +2335,12 @@ static void dispatch(FILE* f, const char* op, size_t n) {
     if (is("edit_arranger_sections")) return ranges420::handle(f,wire,true);
     if (is("edit_arranger_chain")) return chain424::handle(f,wire);
     if (is("inspect_strum_strength")) return strumBindings::handle(f,wire,false);
+    if (is("inspect_transpose_settings")) return strumBindings::transposeModel::handle(f,wire,false);
+    if (is("edit_transpose_settings")) return strumBindings::transposeModel::handle(f,wire,true);
+    if (is("inspect_length_settings")) return strumBindings::lengthModel::handle(f,wire,false);
+    if (is("edit_length_settings")) return strumBindings::lengthModel::handle(f,wire,true);
+    if (is("inspect_scale_settings")) return strumBindings::scaleModel::handle(f,wire,false);
+    if (is("edit_scale_settings")) return strumBindings::scaleModel::handle(f,wire,true);
     if (is("edit_strum_strength")) return strumBindings::handle(f,wire,true);
     if (is("open_project")) return opn::open(f, op);
     if (is("inspect_native_project_path") || is("inspect_project_history_tops")) return doc16::read(f,wire,is("inspect_native_project_path"));

@@ -122,14 +122,79 @@ def routed16(name: str, *, first: bool = False):
                     only = _census16(self)
                     if only is None:
                         raise BridgeError("Step Modulator step_values needs Cubase 16.", outcome="not_submitted")
+            if name=="midi_transform_notes":
+                op=args[0] if args else kwargs.get("action")
+                t_prefs={k:kwargs.pop(k) for k in ("use_range","use_scale_correction","top_note","bottom_note","key_note","old_ref_key_note","old_scale_number") if k in kwargs}
+                l_prefs={k:kwargs.pop(k) for k in ("legato_mode",) if k in kwargs}
+                s_prefs={k:kwargs.pop(k) for k in ("root_key","show_scale_guides","snap_pitch_editing","snap_live_input","use_chord_track","chord_track_mode") if k in kwargs}
+                scale_num=kwargs.pop("scale_number",None)
+                if op=="native_transpose_settings":
+                    if len(args)>1 or (args and "action" in kwargs):
+                        raise TypeError("Pass one action, then named settings.")
+                    if any(v is not None for k,v in kwargs.items() if k not in ("action","part","semitones","checkpoint")) or any(v is not None for v in (*l_prefs.values(),*s_prefs.values())):
+                        raise ValueError("Use only part and transpose preference fields with native_transpose_settings.")
+                    from .core import host16_transpose_settings
+                    return host16_transpose_settings.run(self,_census16(self),part=kwargs.get("part"),
+                            semitones=kwargs.get("semitones"),scale_number=scale_num,
+                            checkpoint=kwargs.get("checkpoint"),**t_prefs)
+                if any(v is not None for v in t_prefs.values()):
+                    raise ValueError("Transpose settings require native_transpose_settings.")
+                if op=="native_length_settings":
+                    if len(args)>1 or (args and "action" in kwargs):
+                        raise TypeError("Pass one action, then named settings.")
+                    if scale_num is not None or any(v is not None for k,v in kwargs.items() if k not in ("action","part","checkpoint")) or any(v is not None for v in s_prefs.values()):
+                        raise ValueError("Use only part and legato_mode with native_length_settings.")
+                    from .core import host16_length_settings
+                    return host16_length_settings.run(self,_census16(self),part=kwargs.get("part"),
+                            checkpoint=kwargs.get("checkpoint"),**l_prefs)
+                if any(v is not None for v in l_prefs.values()):
+                    raise ValueError("Length settings require native_length_settings.")
+                if op=="native_scale_settings":
+                    if len(args)>1 or (args and "action" in kwargs):
+                        raise TypeError("Pass one action, then named settings.")
+                    if any(v is not None for k,v in kwargs.items() if k not in ("action","part","checkpoint")):
+                        raise ValueError("Use only part and Scale Assistant fields with native_scale_settings.")
+                    from .core import host16_scale_settings
+                    return host16_scale_settings.run(self,_census16(self),part=kwargs.get("part"),
+                            scale_number=scale_num,checkpoint=kwargs.get("checkpoint"),**s_prefs)
+                if any(v is not None for v in s_prefs.values()):
+                    raise ValueError("Scale Assistant settings require native_scale_settings.")
+                if scale_num is not None:
+                    raise ValueError("Use scale_number with native_transpose_settings or native_scale_settings.")
+                for field in ("end_strength","end_slope"):
+                    if kwargs.get(field) is None:
+                        kwargs.pop(field,None)
+                if "end_strength" in kwargs or "end_slope" in kwargs:
+                    if op!="strum" or "end_strength" not in kwargs:
+                        raise ValueError("Use end_strength and optional end_slope with action='strum'.")
+                    if only is None:
+                        only=_census16(self)
+                    if only is None:
+                        raise BridgeError("Two-edge timing needs Cubase 16.",outcome="not_submitted")
+                if kwargs.get("pitch_range") is not None:
+                    if op!="transpose":
+                        raise ValueError("Use pitch_range with transpose.")
+                    only=_census16(self)
+                    if only is None:
+                        raise BridgeError("pitch_range requires Cubase 16.",outcome="not_submitted")
+                else:
+                    kwargs.pop("pitch_range",None)
+                if op in ('delete_identical_notes', 'trim_overlaps_same_pitch', 'trim_overlaps_by_onset', 'nudge', 'nudge_start', 'nudge_end', 'reverse_onsets', 'trim_start', 'trim_end', 'quantize_lengths'):
+                    only=_census16(self)
+                    if only is None:
+                        raise BridgeError("This timing or note cleanup operation requires Cubase 16.",outcome="not_submitted")
+                elif "cut_line" in kwargs:
+                    raise ValueError("Use cut_line with trim_start or trim_end.")
+                elif "shift_ticks" in kwargs:
+                    raise ValueError("Use shift_ticks with a nudge action.")
             if name == "midi_transform_notes" and "preview" in kwargs:
                 preview = kwargs.pop("preview")
                 if type(preview) is not bool:
                     raise ValueError("preview must be true or false.")
                 if preview:
-                    if (args[0] if args else kwargs.get("action")) != "strum":
+                    if (args[0] if args else kwargs.get("action")) not in ('strum', 'delete_identical_notes', 'trim_overlaps_same_pitch', 'trim_overlaps_by_onset', 'nudge', 'nudge_start', 'nudge_end', 'reverse_onsets', 'trim_start', 'trim_end', 'quantize_lengths'):
                         raise ValueError("Use preview only with action='strum'. No edit sent.")
-                    only = _census16(self)
+                    only = only if only is not None else _census16(self)
                     if only is None:
                         raise BridgeError("Cannot identify the Cubase 16 project. No edit sent.", outcome="not_submitted")
                     kwargs["preview"] = True
@@ -137,6 +202,9 @@ def routed16(name: str, *, first: bool = False):
                 action = args[0] if args else kwargs.get("action")
                 begin = kwargs.pop("start_strength_pct", None)
                 tail = kwargs.pop("end_strength_pct", None)
+                contour = {k:kwargs.pop(k) for k in ("strum_fields", "max_spread", "keep_end", "start_enabled", "end_enabled", 'start_slope_pct', 'end_slope_pct', 'target_position_pct') if k in kwargs}
+                if action != "native_strum_settings" and any(v is not None for v in contour.values()):
+                    raise ValueError("Strum panel fields require native_strum_settings.")
                 if action == "native_strum_settings":
                     if len(args) > 1 or (args and "action" in kwargs):
                         raise TypeError("Pass one action, then named settings.")
@@ -154,7 +222,7 @@ def routed16(name: str, *, first: bool = False):
                                           "No edit sent.", outcome="not_submitted")
                     from .core.host16_strum_settings import run
                     return run(self, only, part=kwargs.get("part"), event_ids=kwargs.get("event_ids"),
-                               start_strength_pct=begin, end_strength_pct=tail, checkpoint=kwargs.get("checkpoint"))
+                               start_strength_pct=begin, end_strength_pct=tail, checkpoint=kwargs.get("checkpoint"), **contour)
                 if begin is not None or tail is not None:
                     raise ValueError("Strength percentages require action='native_strum_settings'. No edit sent.")
             if name == "markers_edit" and kwargs.get("marker_type")=="arranger_chain":
@@ -209,6 +277,14 @@ def routed16(name: str, *, first: bool = False):
                         raise BridgeError("A mixed note and CC gesture needs a verified Cubase 16 session. "
                                           "No notes or controls were sent.", outcome="not_submitted")
                     kwargs["controls"] = controls
+            if name == "project_select":
+                if any(kwargs.get(k) is not None for k in ("part", "note_ids", "note_action", "project_id")):
+                    if args:
+                        raise ValueError("Pass note selection arguments by keyword.")
+                    from .core.host16_note_selection import run
+                    return run(self, **kwargs)
+                for k in ("part", "note_ids", "note_action", "project_id"):
+                    kwargs.pop(k, None)
             if name == "project_select" and "range_action" in kwargs:
                 if kwargs["range_action"] is None:
                     kwargs.pop("range_action")
@@ -423,6 +499,14 @@ def routed16(name: str, *, first: bool = False):
             params = [p.replace(default=None) if p.name == "parameters" else p for p in sig.parameters.values()]
             values = Parameter("step_values", Parameter.KEYWORD_ONLY, default=None, annotation=list[float | None] | None)
             method.__signature__ = sig.replace(parameters=[*params, values])
+        if name == "project_select":
+            from inspect import Parameter, signature
+            sig = signature(fn)
+            params = [Parameter(k, Parameter.KEYWORD_ONLY, default=None, annotation=kind)
+                      for k, kind in (("part", str | None), ("note_ids", list[str] | str | None),
+                                      ("note_action", str | None), ("project_id", str | None))
+                      if k not in sig.parameters]
+            method.__signature__ = sig.replace(parameters=[*sig.parameters.values(), *params])
         if name == "midi_transform_notes":
             # preview475: named_positions binds this wrapper before 16 dispatch.
             # Keep the keyword intact even when a marker rewrites start/end.
@@ -431,8 +515,22 @@ def routed16(name: str, *, first: bool = False):
             if "preview" not in sig.parameters and all(p.kind != Parameter.VAR_KEYWORD for p in sig.parameters.values()):
                 flag = Parameter("preview", Parameter.KEYWORD_ONLY, default=False, annotation=bool)
                 strengths = [Parameter(k, Parameter.KEYWORD_ONLY, default=None, annotation=float | None)
-                             for k in ("start_strength_pct", "end_strength_pct")]
-                method.__signature__ = sig.replace(parameters=[*sig.parameters.values(), flag, *strengths])
+                             for k in ("start_strength_pct", "end_strength_pct", 'start_slope_pct', 'end_slope_pct', 'target_position_pct')]
+                strengths.append(Parameter("strum_fields",Parameter.KEYWORD_ONLY,default=None,annotation=list[str] | None))
+                strengths.extend(Parameter(k,Parameter.KEYWORD_ONLY,default=None,annotation=float | None) for k in ("end_strength","end_slope"))
+                strengths.append(Parameter("max_spread",Parameter.KEYWORD_ONLY,default=None,annotation=str | None))
+                strengths.extend(Parameter(k,Parameter.KEYWORD_ONLY,default=None,annotation=bool | None) for k in ("start_enabled", "end_enabled"))
+                strengths.append(Parameter("keep_end",Parameter.KEYWORD_ONLY,default=None,annotation=bool | None))
+                strengths.extend(Parameter(k,Parameter.KEYWORD_ONLY,default=None,annotation=bool | None)
+                                 for k in ("use_range","use_scale_correction","legato_mode","show_scale_guides","snap_pitch_editing","snap_live_input","use_chord_track"))
+                strengths.extend(Parameter(k,Parameter.KEYWORD_ONLY,default=None,annotation=int | None)
+                                 for k in ("top_note","bottom_note","scale_number","old_scale_number","chord_track_mode"))
+                strengths.extend(Parameter(k,Parameter.KEYWORD_ONLY,default=None,annotation=int | str | None)
+                                 for k in ("key_note","old_ref_key_note","root_key"))
+                delta=Parameter("shift_ticks",Parameter.KEYWORD_ONLY,default=None,annotation=float | None)
+                method.__signature__ = sig.replace(parameters=[*sig.parameters.values(), flag, delta,
+                    Parameter("pitch_range",Parameter.KEYWORD_ONLY,default=None,annotation=list[int] | None),
+                    Parameter("cut_line", Parameter.KEYWORD_ONLY,default=None,annotation=list[dict] | None), *strengths])
         if name == "midi_add_notes":
             # @wraps would present 15's unextended, note-only signature to
             # named_positions even though this wrapper handles controls.
@@ -861,7 +959,7 @@ def midi_edit_notes(studio, only, edits, *, part=None, checkpoint=None):
 
 def midi_transform_notes(studio, only, action, *, part=None, event_ids=None, start=None, end=None, anchor=None,
                          checkpoint=None, preview=False, **params):
-    if type(preview) is not bool or preview and action != "strum":
+    if type(preview) is not bool or preview and action not in ('strum', 'delete_identical_notes', 'trim_overlaps_same_pitch', 'trim_overlaps_by_onset', 'nudge', 'nudge_start', 'nudge_end', 'reverse_onsets', 'trim_start', 'trim_end', 'quantize_lengths'):
         raise ValueError("Use preview only with action='strum'. No edit sent.")
     from types import SimpleNamespace
     if action in ("native_strum_reset", "native_strum_apply"):
@@ -873,6 +971,15 @@ def midi_transform_notes(studio, only, action, *, part=None, event_ids=None, sta
     from .core import batch_scope
     _w()._require_writes(only)
     with studio.mailbox.session() as session, batch_scope.fresh_reads():
+        if action in ('delete_identical_notes', 'trim_overlaps_same_pitch', 'trim_overlaps_by_onset', 'nudge', 'nudge_start', 'nudge_end', 'reverse_onsets', 'trim_start', 'trim_end', 'quantize_lengths'):
+            from .core import host16_selected_notes as selected
+            engine=_w().TransformEngine(session,only,part,"midi_transform_notes",
+                                        event_fields_only=False)
+            return selected.execute(engine,action,event_ids=event_ids,start=start,end=end,
+                                    anchor=anchor,cut_line=params.get("cut_line"),
+                                    grid_division=params.get("grid_division","1/16"),strength=params.get("strength",1),
+                                    gap_ticks=params.get("gap_ticks") or 0,shift_ticks=params.get("shift_ticks"),
+                                    preview=preview,checkpoint=checkpoint)
         # These plans use only the verified pitches, velocities and existing
         # project ticks. In particular, a velocity ramp uses relative onsets.
         fields_only = (action in ("transpose", "velocity_scale", "velocity_ramp")
@@ -902,6 +1009,7 @@ def midi_transform_notes(studio, only, action, *, part=None, event_ids=None, sta
     # The shared transform planner only projects 15 fields. The per-call engine retains the actual 16 receipt.
     receipt = getattr(engine, "readback", {})
     out.update({k: receipt[k] for k in ("pending_receipt", "stored_ticks_exact", "part_verification",
+                "native_score_changes", "lyric_event_changes",
                 "one_host_undo_step", "history_ownership", "submitted", "session_changed", "state_unknown",
                 "effect_verified", "history_entry_is_ours", "undo_bracket", "verified_by", "receipt_kept", "note")
                 if k in receipt})

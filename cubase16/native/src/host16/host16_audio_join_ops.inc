@@ -725,10 +725,11 @@ static bool splitModelServed() {
     return kSplitEmptyVolumeModelProfile;
 #endif
 }
-static const char* splitModel(const Target& t) {   // nullptr: no curve object, or the gate is open and the object is proven empty
-    if (!t.before.raw.model || (splitModelServed() && modelEmpty(t.id - ttp::kGeneric, ModelPhase::Source))) return nullptr;
-    job.resolver = "E-A4 for the source event, then E-B2: split an event with an empty volume curve object by hand on 16 and read volume_model= of both halves";
-    return "source_audio_split_requires_exact_owned_empty_volume_curve_model";
+static const char* splitModel(const Target& t) {
+    if (!t.before.raw.model || (splitModelServed() &&
+        ownedVolumeModel(t.before.raw,t.id,ModelPhase::Source))) return nullptr;
+    job.resolver=kModelResolver;
+    return "source_audio_split_volume_curve_owner_unverified";
 }
 static const char* splitCheck() {
     failedItem = -1; memset(splitPlan, 0xff, sizeof(splitPlan)); memset(&along, 0, sizeof(along));
@@ -856,13 +857,15 @@ static const char* splitQueue() {
         if (!enqueue(m)) return at(i, failure());
         if (why) return at(i, why);
     }
-    for (unsigned i = 0; i < join.items; ++i) if (const char* why = splitModel(job.target[i])) return at(i, why);   // still empty with everything queued
+    for (unsigned i = 0; i < join.items; ++i) if (const char* why = splitModel(job.target[i])) return at(i, why);   // still owned with everything queued
     return membersUnchanged() ? nullptr : "audio_split_queue_or_project_changed_before_submit";   // split:286
 }
 static const char* halfOf(const Target& t, const ac::Frame& made) {   // nullptr: this new event carries what the split event had
     static ac::Frame half; half = made; const ac::scope::Raw& s = t.before.raw;
     if (!((half.raw.flags ^ s.flags) & kCopyFlags & ~kCopyReported)) half.raw.flags = s.flags;
-    if (made.raw.model && (made.raw.model == s.model || !modelEmpty(made.raw.object, ModelPhase::Bound))) return "volume_curve_object_is_not_its_own_empty_one";   // its observer must be this half, so two halves cannot share one
+    // Each half has its own observer. Its list can be empty even if the source had points.
+    if (made.raw.model && (made.raw.model==s.model ||
+        !ownedVolumeModel(made.raw,made.raw.event,ModelPhase::Bound))) return "split_volume_curve_owner_unverified";
     return differenceById312(t.before, half, ac::kIdentity | ac::kStart | ac::kLength | ac::kOffset | ac::kStartMode | ac::kFadeIn | ac::kFadeOut | ac::kAttributes | ac::kSnap);
 }
 static const char* findHalves(unsigned i, bool (&used)[ac::kMaxCreated]) {   // the host makes the events: they are told apart by content, never by order
@@ -960,6 +963,7 @@ static void emitCarried(FILE* f, const ac::Frame& s, const ac::Frame& v) {   // 
         else fputs("{\"present\":false},", f);
         fprintf(f, "\"fade_%s_same_content_as_source\":%s,", kSide[k], jb(ac::sameFade(s.fade[k], d, true)));
     }
+    if (s.raw.model) fputs("\"volume_curve\":{\"via\":\"host_split\",\"point_values_verified\":false},",f);
     fprintf(f, "\"fade_objects_shared_with_source\":%s,\"flags\":\"%x\",\"source_flags\":\"%x\",\"lock_or_group_bits\":\"%x\",\"source_lock_or_group_bits\":\"%x\",\"snap_point\":%.17g,\"source_snap_point\":%.17g,\"attributes\":%d,\"source_attributes\":%d,\"crossfade_linked\":%s}",
             jb((s.fade[0].object && s.fade[0].object == v.fade[0].object) || (s.fade[1].object && s.fade[1].object == v.fade[1].object)), v.raw.flags, s.raw.flags, v.raw.flags & kCopyReported, s.raw.flags & kCopyReported,
             v.raw.snap, s.raw.snap, v.attributes, s.attributes, jb(ac::linked(v)));

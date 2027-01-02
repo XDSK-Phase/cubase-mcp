@@ -173,6 +173,11 @@ def read(s,rest,*,writes=False,instrument="", metadata_only=False):
             or wanted is not None and result.get("table_complete") is not True
             or type(result.get("parameter_count")) is not int or result["parameter_count"]<0
             or result.get("write_attempted") or result.get("setter_calls")):
+        if kind=="strip":
+            raise BridgeError(f"Channel Strip instance changed or SDK read was incomplete. "
+                              f"Use channel_strip_read(channel='{parsed['ch']}', slot_index={slot}) for the current plugin_id.",
+                              request_id=result.get("id") if isinstance(result, dict) else None,
+                              outcome="not_submitted")
         raise _bad("incomplete SDK read or controller identity")
     params = result.get("parameters")
     if not isinstance(params,list) or any(not isinstance(q,dict) or type(q.get("id")) is not int for q in params):

@@ -115,6 +115,22 @@ class NoteTransformParams:
     max_spread_ticks: int = 30
     fixed_note_ends: bool = False
     velocity_slope: int = 0
+    pitch_range: list[int] | None = None
+    end_strength: float | None = None
+    end_slope: float | None = None
+
+
+def _fold_pitch(pitch, bottom, top, pcs=None):
+    # Scale intervals repeat every octave. Snap on an interior octave so
+    # e.g. 120 + 12 keeps its pitch class before bringing it into the range.
+    if pcs is not None:
+        center = 60 + pitch % 12
+        pitch += snap_pitch_to_scale(center, pcs) - center
+    if pitch > top:
+        pitch -= 12 * ((pitch - top + 11) // 12)
+    if pitch < bottom:
+        pitch += 12 * ((bottom - pitch + 11) // 12)
+    return max(bottom, min(top, pitch))
 
 
 class TransformNotesResult(TypedDict):
@@ -196,6 +212,13 @@ def transform_midi_notes(
     midi_fast = engine or midi_fast
     if preview_strum and (params.action != "strum" or engine is None):
         raise ValueError("Only a Cubase 16 strum plan can be previewed here.")
+    dual_strum = params.end_strength is not None
+    if dual_strum or params.end_slope is not None:
+        if not dual_strum or params.action != "strum" or engine is None:
+            raise ValueError("Use end_strength and optional end_slope with Cubase 16 action='strum'.")
+        for value in (params.end_strength, params.end_slope):
+            if value is not None and (type(value) not in (float,int) or not -1 <= value <= 1):
+                raise ValueError("end_strength and end_slope must be numeric ratios from -1 to 1.")
     stretch = params.action == "scale_length" and (params.anchor is not None or params.include_controllers)
     controllers: list[tuple[str, float]] = []
     snap = None
@@ -290,11 +313,19 @@ def transform_midi_notes(
         if not -127 <= params.semitones <= 127:
             raise ValueError("semitones must be in -127..127.")
         scale_pcs = parse_scale(params.scale) if params.scale else None
+        bounds = params.pitch_range
+        if bounds is not None and (engine is None or not isinstance(bounds, (tuple, list)) or len(bounds) != 2
+                                   or any(type(q) is not int for q in bounds) or not 0 <= bounds[0] <= bounds[1] <= 127):
+            raise ValueError("On 16 use pitch_range=[low, high], two MIDI pitches in ascending order (0..127).")
         for row, p_start, _ in targets:
             cur_p = int(row["note_pitch"])
-            new_p = max(0, min(127, cur_p + params.semitones))
-            if scale_pcs is not None:
-                new_p = snap_pitch_to_scale(new_p, scale_pcs)
+            raw = cur_p + params.semitones
+            if bounds is not None:
+                new_p = _fold_pitch(raw, bounds[0], bounds[1], scale_pcs)
+            else:
+                new_p = max(0, min(127, raw))
+                if scale_pcs is not None:
+                    new_p = snap_pitch_to_scale(new_p, scale_pcs)
             if new_p != cur_p:
                 planned_ticks.append((row["event_id"], new_p, None, None, None, p_start))
 
@@ -351,7 +382,10 @@ def transform_midi_notes(
             planned_ticks.append((row["event_id"], None, new_v, st, en, p_start))
 
     elif params.action == "legato":
-        if params.gap_ticks < 0:
+        blend = params.strength if engine is not None else 1.0
+        if not 0.0 <= blend <= 1.0:
+            raise ValueError("Use a legato strength from 0 (original) to 1 (reach the requested gap).")
+        if engine is None and params.gap_ticks < 0:
             raise ValueError("gap_ticks must be >= 0.")
         # Group simultaneous chord onsets (within 2 ticks) so chord notes extend cleanly to the next chord onset!
         onset_groups: list[float] = []
@@ -368,6 +402,9 @@ def transform_midi_notes(
             if next_onset is None:
                 break
             new_dur = max(1.0, (next_onset - p_start) - float(params.gap_ticks))
+            # Keep the exact original at zero and the established full-strength path at one.
+            if blend < 1.0:
+                new_dur = dur + (new_dur - dur) * blend
             if abs(new_dur - dur) <= 1e-6:
                 continue
             st_key = round(p_start) if abs(p_start - round(p_start)) < 1e-6 else p_start
@@ -446,7 +483,9 @@ def transform_midi_notes(
     fast_ticks = planned_ticks
     if params.action == "humanize" or (params.action == "quantize" and not params.quantize_ends):
         fast_ticks = [(eid,p,v,st,None,orig) for eid,p,v,st,_en,orig in planned_ticks]
-    fast = midi_fast.planned_note_ticks(session, part, fast_ticks, checkpoint, moves=cc_moves, sub_tick=stretch)
+    fast = midi_fast.planned_note_ticks(session, part, fast_ticks, checkpoint, moves=cc_moves, sub_tick=stretch or dual_strum)
+    if fast is None and dual_strum:
+        raise BridgeError("No 16 timing receipt. This plan cannot be retried through a second path.")
     if fast is None and cc_moves:
         raise BridgeError("The stretch could not be expressed as one MIDI engine edit. Nothing was sent.",
                           outcome="not_submitted")
@@ -623,6 +662,8 @@ def _plan_strum(params: NoteTransformParams, grid: ScoreGrid, targets: list, pla
             chords[-1].append(item)
         else:
             chords.append([item])
+    if params.end_strength is not None:
+        return _plan_strum_edges(params, chords, planned, ticks_to_map, summary_out)
     count = 0
     chord_spreads: list[int] = []
     adjacent_gaps: list[int] = []
@@ -709,7 +750,7 @@ def _preview_strum472(part_id, targets, plans, summary, chords, edit):
         if start is not None:
             edit.local(start, f"note {key}")
         start = begin if start is None else start
-        end = begin + length if end is None else end
+        end = start + length if end is None else end
         if end <= start:
             raise ValueError(f"Note {key} must end after its start.")
         before_v = int(row["note_velocity_projection"])
@@ -721,3 +762,86 @@ def _preview_strum472(part_id, targets, plans, summary, chords, edit):
                 timing_basis="project_ticks", part_id=part_id, matched_note_count=len(targets),
                 planned_count=len(planned), planned=planned, chords=chords, strum_summary=summary,
                 changed_count=0, changed=[], submitted=False, writes_performed=0, batches=[])
+
+
+def _strum_fraction(x, bend):
+    # Empirical fit to observed geometry. Invert x=t-b*t*(1-t) on [0,1].
+    # Rationalise the root near zero. Reflection avoids cancellation at x=1.
+    if x == 0 or x == 1 or bend == 0:
+        return x
+    if bend < 0:
+        return 1.0 - _strum_fraction(1.0 - x, -bend)
+    t = 2.0*x / (1.0 - bend + math.sqrt((1.0-bend)**2 + 4.0*bend*x))
+    return 2.0*t - x
+
+
+def _strum_edge(n, strength, bend, limit):
+    span = abs(strength) * limit * (n-1)
+    curve = [span * _strum_fraction(i/(n-1), bend) for i in range(n)]
+    # Preserve the existing API's upper bound on a single adjacent gap.
+    largest = max(b-a for a,b in zip(curve,curve[1:]))
+    if largest > limit:
+        curve = [x * limit / largest for x in curve]
+    if strength < 0:
+        curve.reverse()
+    return curve
+
+
+def _plan_strum_edges(params, chords, planned, ticks_to_map, summary_out):
+    """Optional two-edge note timing. Use only the caller's selected musical events."""
+    limit = params.max_spread_ticks
+    attack, release = params.strength, params.end_strength
+    start_spans, end_spans, gaps = [], [], []
+    moved = groups = changed = 0
+    for chord in chords:
+        n = len(chord)
+        if n < 2:
+            continue
+        groups += 1
+        order = sorted(chord, key=lambda item:(int(item[0]["note_pitch"]), item[0]["event_id"]))
+        on = _strum_edge(n, attack, params.slope, limit)
+        off = _strum_edge(n, release, params.end_slope or 0.0, limit)
+        lead = chord[0][1] - max(on) * ((100.0-params.position_pct)/200.0)
+        tail_span = max(off)
+        local = False
+        for i,(row, previous, length) in enumerate(order):
+            note = row["event_id"]
+            start = lead + on[i] if attack and limit else previous
+            # An explicit release curve uses original ends as its anchors.
+            # Otherwise sustain the duration or keep the original note-off.
+            if release and limit:
+                end = (previous + length) + (off[i]-tail_span)
+            elif params.fixed_note_ends:
+                end = previous + length
+            else:
+                end = start + length
+            if not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end):
+                raise ValueError(f"Note {note}: invalid strum interval [{start:g},{end:g}). "
+                                 "Reduce the spread or change position_pct. Nothing was sent.")
+            ordinal = n-1-i if attack < 0 else i
+            velocity = int(row["note_velocity_projection"])
+            new = max(1,min(127,velocity + _whole(params.velocity_slope * ordinal / (n-1)))) if params.velocity_slope else velocity
+            start_moved = start != previous
+            resized = abs((end-start)-length) > 1e-6
+            if not start_moved and not resized and new == velocity:
+                continue
+            if start_moved or resized:
+                moved += 1
+                ticks_to_map.update((start,end))
+            local = True
+            planned.append((note, None, new if velocity != new else None, start if start_moved else None,
+                            end if resized else None, previous))
+        changed += int(local)
+        start_spans.append(max(on))
+        end_spans.append(tail_span)
+        gaps.extend(abs(b-a) for a,b in zip(on,on[1:]))
+    if summary_out is not None:
+        summary_out.update(chords_strummed=changed, notes_moved=moved,
+                           timing_model="quadratic_note_timing", timing_origin="current_note_positions",
+                           inspector_edited=False, native_offsets_written=False,
+                           max_spread_ticks_unit="adjacent_note_gap", adjacent_gap_limit_ticks=limit,
+                           adjacent_gap_ticks_min=min(gaps,default=0), adjacent_gap_ticks_max=max(gaps,default=0),
+                           spread_ticks_unit="first_to_last_note", spread_ticks_min=min(start_spans,default=0),
+                           spread_ticks_max=max(start_spans,default=0),
+                           release_offset_span_ticks_max=max(end_spans,default=0))
+    return groups

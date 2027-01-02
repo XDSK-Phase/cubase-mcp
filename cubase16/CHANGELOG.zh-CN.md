@@ -6,10 +6,34 @@
 
 | 版本 | 主要变化 | `full` 工具数 | 公开版原生桥 ID |
 | --- | --- | ---: | --- |
-| **1.0.0** | 原生整块复制、批量换样、12 类调制器、空轨混写、扫弦强度与文件响度 | 84 | `0faf5f148a65993d` |
+| **1.1.0** | 钢琴卷帘窗真实选音高亮、移调/长度/音阶助手检查器偏好、双端扫弦完整控件、MIDI 清理/修剪/微移、音频包络保留与通道条自动化 | 84 | `8616039c55412bf4` |
+| [1.0.0](https://github.com/XDSK-Phase/cubase-mcp/releases/tag/cubase16-v1.0.0) | 原生整块复制、批量换样、12 类调制器、空轨混写、扫弦强度与文件响度 | 84 | `0faf5f148a65993d` |
 | [0.10.3](https://github.com/XDSK-Phase/cubase-mcp/releases/tag/cubase16-v0.10.3) | 切换固定速度和速度轨、预览 WAV 片段、导出提示、保留变调的交叉淡化与多工程切回 | 83 | `5ff8989da003d8b3` |
 | [0.10.1](https://github.com/XDSK-Phase/cubase-mcp/releases/tag/cubase16-v0.10.1) | 原生轨道预设保存/直载、表情映射工程导入与指派、编曲播放链原位改重复次数、含奏法单音表情修复、关闭/粘合稳定性与界面回执润色 | 83 | `7ef89d3d494ad27d` |
 | [0.10.0](https://github.com/XDSK-Phase/cubase-mcp/releases/tag/cubase16-v0.10) | Cubase 16 首个公开源码版本（与 Cubase 15 共存） | 83 | `3c6be859ddf4a425` |
+
+## [1.1.0] - 2027-01-02
+
+**请同步升级 Python 客户端至 `1.1.0` 并重新编译原生桥 `CodexMultiBridge16.dll`（`build_id = 8616039c55412bf4`）。**
+
+### 钢琴卷帘窗真实选音与检查器偏好
+
+- **钢琴卷帘窗真实音符选区高亮（`project_select`）**：在已打开的钢琴卷帘窗内通过 `note_ids` 与 `note_action`（`replace` / `add` / `remove` / `toggle` / `clear` / `all` / `invert`）原生高亮选中 MIDI 音符，支持完整音符 ID 与 `add=true`，全程不新增撤销步（`history_unchanged=true`），未打开对应编辑器时安全拒绝，并可直接联动 `native_strum_settings` 等实时检查器操作。
+- **完整移调检查器偏好（`midi_transform_notes(action="native_transpose_settings")`）**：在零音符改动、零撤销步前提下读写全部 9 项移调面板偏好：`semitones`、`use_range`、`use_scale_correction`、`top_note`、`bottom_note`、`key_note`（`0..11` 或 `C..B`）、`scale_number`、`old_ref_key_note`、`old_scale_number` 及实时 `scale_count`；区间整体上下移自动排序防夹紧，写入前拦截倒置边界。
+- **长度检查器偏好（`midi_transform_notes(action="native_length_settings")`）**：读取 `legato_mode`、`legato_sliding`、`overlap`，并无痕切换 `legato_mode`（`history_unchanged=true`）；`legato_sliding` 与 `overlap` 严格只读以防误触 Cubase 音符编辑命令。
+- **音阶助手偏好（`midi_transform_notes(action="native_scale_settings")`）**：在不量化音符的前提下读写钢琴卷帘窗音阶助手全部 7 项偏好：`root_key`（`0..11` 或 `C..B`）、`scale_number`、`show_scale_guides`、`snap_pitch_editing`、`snap_live_input`、`use_chord_track`（需工程含带事件的和弦轨）、`chord_track_mode`（`0..2`），并返回派生只读状态 `active` 与 `scale_count`。
+
+### 双端扫弦、MIDI 编修、音频包络与通道条自动化
+
+- **双端扫弦面板与无窗口扫弦（`midi_transform_notes`）**：打通起音/尾音独立开关（`start_enabled`/`end_enabled`）、两端斜率曲线、起音位置、固定尾端（`keep_end`）与最大展开间距（`max_spread`），摆脱界面点击依赖；关闭编辑器后也可直接按 `note_ids` 执行双端扫弦。
+- **MIDI 清理、修剪、微移与时值量化**：新增去重音、消重叠、去短音、修剪、微移与长度量化链路，支持明确音符编号与读写核验。
+- **音频音量包络与通道条自动化**：原生复制与切分音频事件时保留事件音量包络曲线；扩展自动化读写对通道条及乐器/插件参数轨的支持。
+
+### 验证摘要
+
+- **原生静态门禁**：全部 5 项门禁零违规通过（`raw-memory` 905 文件、`GrowIdIndex`、`stack-bounds`、`frames16` 0 违规、`inert16` 0 违规）。
+- **离线单测**：72 / 72 项 Python 单元测试 + 11,130 组 C++ 选音规划与掩码用例全部通过。
+- **Cubase Pro 16.0.5.174 实机验收（`8616039c55412bf4`）**：5 组实机套件全部 100% 通过（7 种卷帘窗选音模式 + 扫弦联动、移调 9 项读写与区间移动/防倒置拦截、长度 `legato_mode` 切换恢复、音阶助手全部 7 项与和弦轨联动及派生 `active`、双端扫弦回归），零音符误改且全程 `history_unchanged=true`。
 
 ## [1.0.0] - 2027-01-02
 

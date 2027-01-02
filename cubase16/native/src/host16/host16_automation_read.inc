@@ -287,19 +287,34 @@ static void walkPoints(Snapshot& s, LaneRow& L, const WalkReq& q, const ap::Conf
 // R18-A>> pass 2 (O10): plugin lane -> VstParamValue, memory only (the host's own lane -> parameter route 16 0x18a6df0 is
 // device.slot59(key) = VstCtrlInternalEffect 0x2068cb0 -> unit scan 0x2067a20 / 0x209afe0 -> unit slot 59 0x209b7b0; those
 // write a cursor and rewrite the parameter's owner / key, so they are NEVER called: the same arrays are read instead).
-// device D = [[lane+0x50]+0xc8] must be VstCtrlInternalEffect@0; units = D's VstUnitNode children (CmArray [+0x38], count
+// device D = [[lane+0x50]+0xc8] must be VstCtrlInternalEffect@0 or verified VstCtrlEQ@0; units = D's VstUnitNode children (CmArray [+0x38], count
 // [+0x1c], items [+0x20]) and theirs, depth-first; parameters = [U+0x250][j], j < [U+0x268]; exactly one VstParamValue@0
 // with [+0x24] == the lane key; [+0xc0] must equal it too; [+0x28] == D is reported (the unit lookup rewrites it).
+// VstCtrlEQ has its own handler and access identities. Use the same three
+// class tests as the Strip parameter reader; leave the unit/key, channel,
+// wrapper, active controller and lane ownership tests in their original paths.
+static bool matchedEqLaneDevice(const LaneRow& L) {
+    namespace mxp = host16::mixer_write_profile::facts;
+    namespace eqp = host16::strip;
+    uintptr_t handler = 0, access = 0;
+    return L.deviceRead && !L.deviceThisOffset && mr::heapObject(L.device) &&
+           vtIs(L.device, 0, eqp::kEqVt0, eqp::kEqClass, 0) &&
+           rdv(L.device + mxp::kNodeHandler, handler) && handler == state.base + eqp::kEqHandlerVt &&
+           rdv(L.device + mxp::kNodeAccess, access) && access == state.base + eqp::kEqAccessVt;
+}
 static uintptr_t liveLaneController(const LaneRow& L) {
     namespace mf = host16::mixer_write_profile::facts;
     if (!L.ownerIsAutomationTrack || !L.deviceRead || L.deviceThisOffset || !mr::heapObject(L.device)) return 0;
     uintptr_t vt = 0, access = 0, wrapper = 0, controller = 0, cv = 0;
-    if (!rdv(L.device,vt) || vt != state.base + mf::kInternalEffectVt0 ||
-        !rdv(L.device + mf::kNodeAccess,access) || access != state.base + mf::kAccessVt ||
+    if (!rdv(L.device,vt)) return 0;
+    const bool eq = vt == state.base + host16::strip::kEqVt0;
+    if ((eq ? !matchedEqLaneDevice(L) : vt != state.base + mf::kInternalEffectVt0) ||
+        !rdv(L.device + mf::kNodeAccess,access) || access != state.base + (eq ? host16::strip::kEqAccessVt : mf::kAccessVt) ||
         !rdv(L.device + mf::kNodeAccess + mf::kAccessWrapper,wrapper) || !mr::heapObject(wrapper) ||
         !rdv(wrapper,vt) || vt != state.base + mf::kWrapperVt ||
         !rdv(wrapper + mf::kWrapperController,controller) || !objectAddressOk(controller) || !rdv(controller,cv) ||
-        !cv || (cv >= state.base && cv < state.base + state.report.image.size)) return 0;
+        !cv || (cv >= state.base && cv < state.base + state.report.image.size &&
+                    (!eq || cv == state.base + mf::kMissingControllerVt))) return 0;
     return controller;
 }
 struct ParamPage {
@@ -337,7 +352,7 @@ template<class Sink> static void visitParams217(LaneRow& L, Sink* page) {
     L.paramTried = true;
     if (L.key < awf::kFirstPluginKey) { L.paramWhy = "native_key_below_the_plugin_parameter_range"; return; }
     if (!L.deviceRead || !L.device) { L.paramWhy = "plugin_lane_owner_device_unread"; return; }
-    if (!vtIs(L.device, 0, awf::kInternalEffectVtRva, awf::kInternalEffectClass, 0)) { L.paramWhy = "plugin_lane_device_is_not_a_vst3_internal_effect"; return; }
+    if (!vtIs(L.device, 0, awf::kInternalEffectVtRva, awf::kInternalEffectClass, 0) && !matchedEqLaneDevice(L)) { L.paramWhy = "plugin_lane_device_is_not_a_vst3_internal_effect"; return; }
     struct Item { uintptr_t unit; unsigned depth; };
     static Item stack[64];
     unsigned sp = 0, matches = 0;
@@ -944,7 +959,7 @@ static void emitPluginParameter(FILE* f, const LaneRow& L, const ap::Confirm& c)
     if (L.paramFound) hex(f, L.param); else fputs("null", f);
     if (L.paramFound) fprintf(f, ",\"native_min\":%.9g,\"native_max\":%.9g,\"value_mode\":%u,\"stepped\":%s,\"owner_field_is_device\":%s,\"units_walked\":%u", static_cast<double>(L.range.min),
                               static_cast<double>(L.range.max), L.range.mode, jb(host16_automation_codec::plugin::steppedMode(L.range)), jb(L.paramOwnerAgrees), L.paramUnits);
-    fputs(",\"route\":\"[[lane+0x50]+0xc8] VstCtrlInternalEffect -> VstUnitNode tree -> VstParamValue key +0x24\"}", f);
+    fputs(",\"route\":\"[[lane+0x50]+0xc8] VstCtrlInternalEffect/VstCtrlEQ -> VstUnitNode tree -> VstParamValue key +0x24\"}", f);
 }
 // R18-A<<
 

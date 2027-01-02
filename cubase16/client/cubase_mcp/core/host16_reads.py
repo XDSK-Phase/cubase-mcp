@@ -211,7 +211,7 @@ def advertised_features(chain: dict, *, trial: bool | None = None) -> dict:
     extra_flags = {
         "audio_event_features": ("part_child_properties", "part_child_replace_clip", "bounds_write_token"),
         "midi_features": ("creation_binding_v1", "edit_context_v1", "shared_follow_v1", "row_page_v1", "lane_page_v1",
-                          "editor_event_marks_v1", "native_strum_settings_v1"),
+                          "editor_event_marks_v1", "note_selection_v1", "native_strum_settings_v1", "native_strum_contour_v1", "native_strum_keep_end_v1", "native_strum_spread_v1", "native_strum_enables_v1", "native_transpose_settings_v1", "native_transpose_amount_write_v1", "native_transpose_range_v1", "native_transpose_scale_v1", "native_length_settings_v1", "native_scale_settings_v1"),
         "midi_part_features": ("cooperative_part_move",),
         "plugin_lifecycle": ("selection_service_observation_v1", "setfx_observation_v1", "setfx_occupied_insert_v1"),
         "mixer_write": ("routing_assign_open", "routing_prepare_open", "mix_frames_v1", "write_on_gesture_v1",
@@ -379,9 +379,11 @@ def status_capabilities16(raw: dict) -> dict:
     put("midi_part_background_glue", flag(pr,"part_glue_v1"), flag(pr,"part_select"), flag(pr,"clip_select_v1"))
     put("midi_part_shared_copy", flag(pr,"part_shared_copy_v1"))
     put("smf_headless_io", flag(part,"smf_import"), flag(part,"smf_export"))
-    copy(mid, {"note_expression_read": "expression_points", "strum_read": "strum",
+    copy(mid, {"midi_note_selection": "note_selection_v1", "note_expression_read": "expression_points", "strum_read": "strum",
                "strum_editor": "strum_editor_v1", "midi_shared_follow": "shared_follow_v1",
-               "native_strum_settings": "native_strum_settings_v1"})
+               "native_strum_settings": "native_strum_settings_v1", "native_strum_contour": "native_strum_contour_v1", "native_strum_keep_end": "native_strum_keep_end_v1", "native_strum_spread": "native_strum_spread_v1", "native_strum_enables": "native_strum_enables_v1",
+               "native_transpose_settings": "native_transpose_settings_v1", "native_transpose_amount_write": "native_transpose_amount_write_v1", "native_transpose_range": "native_transpose_range_v1", "native_transpose_scale": "native_transpose_scale_v1",
+               "native_length_settings": "native_length_settings_v1", "native_scale_settings": "native_scale_settings_v1"})
     # Do not infer an expression writer from a successful per-note census.
     batch = both(flag(pr,"midi_batch_edit_v1"), flag(mid,"edit_acquisition_confirmed"))
     put("midi_edit_delete", batch)

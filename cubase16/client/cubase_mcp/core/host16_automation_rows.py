@@ -489,6 +489,37 @@ def _device202(scope, key):
     return dict(scope)
 
 
+def _lane_refusal_proof(d):
+    """After _fresh and _nothing_sent, accept only the pre-call autoError shape.
+
+    Batch timing is emitted by host_minimal_service before the op and carries
+    no effect evidence. In particular a cleanup or receipt frame is not this
+    shape, even if the issuer also reported mutation_submitted=false.
+    """
+    from .prewrite_refusals import _W8_REFUSAL_KEYS, _conflicts_with_refusal, _typed
+    if (not d.keys() <= _W8_REFUSAL_KEYS | {"timing", "main_thread_us"}
+            or d.get("ok") is not False or type(d.get("id")) is not int or d["id"] <= 0
+            or d.get("project_touched") is not False or d.get("mutation_submitted") is not False
+            or d.get("modulation_step_still_open", False) is not False
+            or type(d.get("host_calls_this_request")) is not int or d["host_calls_this_request"] != 0
+            or d.get("host_verified_on_build") is not False
+            or type(d.get("write_level")) is not int or d["write_level"] < 0
+            or not isinstance(d.get("write_level_name"), str)
+            or not isinstance(d.get("error"), str) or not d["error"].strip()
+            or any(k in d and not isinstance(d[k], str) for k in ("detail", "also"))
+            or not _typed(d) or _conflicts_with_refusal(d)):
+        return None
+    if "timing" in d or "main_thread_us" in d:
+        t, elapsed = d.get("timing"), d.get("main_thread_us")
+        if (not isinstance(t, dict) or set(t) != {"pickup", "yield_for_ui"}
+                or t["pickup"] not in ("event", "timer")
+                or type(t["yield_for_ui"]) is not int or t["yield_for_ui"] < 0
+                or "main_thread_us" not in d
+                or elapsed is not None and (type(elapsed) is not int or elapsed < 0)):
+            return None
+    return (ENSURE, str(d["id"]), d["error"])
+
+
 class Rows(G.Gesture):
     """The point gesture for every row kind, lane kind, curve type and the creation of a missing lane."""
 
@@ -848,9 +879,15 @@ class Rows(G.Gesture):
                 break
             session.ladder.ensure(level[1])
         if self._nothing_sent(d):
-            if C.cause_of(d) is not None:
-                raise session.ladder.refuse_reply("creating this automation lane", d)
-            raise _stopped(str(d["error"]), d)
+            error = (session.ladder.refuse_reply("creating this automation lane", d)
+                     if C.cause_of(d) is not None else _stopped(str(d["error"]), d))
+            if (op == ENSURE and wire.startswith(ENSURE + ":") and not self.lane202
+                    and self.lane_receipt is None and not self.open
+                    and session.turn.uncertain_write is None and session.turn.pending_receipt is None):
+                proof = _lane_refusal_proof(d)
+                if proof is not None and isinstance(error, BridgeError) and error.request_id == d["id"]:
+                    error._refused_ensure_lane = proof
+            raise error
         try:
             need(not outcomes.uncertain(d), "uncertain lane creation")
             exact(d, ok=True, error=None)
@@ -1438,6 +1475,7 @@ def route(name, studio, only, args, kwargs):
 
     options, evidence = {}, []
     def owner(s):
+        s.turn.lane_action = action
         return prepare(s, resolve(s, parsed, parameter_id), plugin_id, action, kw, options, evidence)
 
     binding = F16._with_session(studio, only, "automation_edit", owner)
