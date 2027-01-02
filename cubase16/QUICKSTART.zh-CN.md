@@ -2,9 +2,11 @@
 
 [English](QUICKSTART.md) · [16 版客户端说明](README.md) · [安装与回退](native/INSTALL.zh-CN.md) · [仓库首页](../README.zh-CN.md)
 
-**客户端 1.0.0 适配 Windows x64 上的 Cubase Pro 16.0.5.174。** 请自行准备该版本的授权宿主。发行源码包含 Python 客户端和原生桥源码，桥需要在本机构建。另见[使用说明](../NOTICE.md)和[贡献者记录](../CONTRIBUTORS.md)。
+**客户端 1.1.0 适配 Windows x64 上的 Cubase Pro 16.0.5.174。** 请自行准备该版本的授权宿主。发行源码包含 Python 客户端和原生桥源码，桥需要在本机构建。另见[使用说明](../NOTICE.md)和[贡献者记录](../CONTRIBUTORS.md)。
 
 第一次可以直接请助手“找出两条都叫 Atlas 的采样器轨。各自用哪份采样，起止位置和音高包络是什么？先别改，也别播放。”助手可以在一个批次里读出轨道和乐器槽，再用通道 ID 区分同名实例。
+
+本版原生桥 ID 为 `8616039c55412bf4`。请从同一个 [1.1.0 版本](https://github.com/XDSK-Phase/cubase-mcp/releases/tag/cubase16-v1.1.0) 安装客户端并构建桥。
 
 ## 1. 安装 Python 客户端
 

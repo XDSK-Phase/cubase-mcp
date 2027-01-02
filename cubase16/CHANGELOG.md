@@ -25,15 +25,15 @@ All releases below target **Cubase Pro 16.0.5.174 on Windows x64**. Build the ma
 
 ### MIDI, Strum, audio & Channel Strip automation
 
-- **Dual-edge Strum Inspector & headless transforms (`midi_transform_notes`)**: Native Key Editor Strum now controls independent `start_enabled`/`end_enabled` switches, `start_slope_pct`/`end_slope_pct`, `target_position_pct`, `keep_end`, and `max_spread` without UI automation; headless `strum` works directly by `note_ids` even with the editor closed.
-- **MIDI note cleanup, trim, nudge & length quantization**: Added native MIDI note cleanup (`delete_doubles`, `delete_overlaps`, `delete_short`), trim/nudge, and length quantization workflows with explicit note-ID targeting and readback verification.
+- **Dual-edge Strum Inspector & headless transforms (`midi_transform_notes`)**: Native Key Editor Strum now controls independent `start_enabled`/`end_enabled` switches, `start_slope_pct`/`end_slope_pct`, `target_position_pct`, `keep_end`, and `max_spread` without UI automation; headless `strum` works directly by passing the `note_ids` returned by `midi_read_notes` as `event_ids` even with the editor closed.
+- **MIDI note editing** uses `delete_identical_notes` for exact duplicates and `trim_overlaps_same_pitch` or `trim_overlaps_by_onset` for overlapping notes. Use `event_ids` to target particular notes for trimming, nudging and length quantization.
 - **Audio event volume curves & Channel Strip automation**: Preserves per-event audio volume curve envelopes across native copy and split operations, and extends automation reads/writes to Channel Strip and instrument/plug-in parameter lanes.
 
 ### Verification summary
 
 - **Native static gates**: Passed all five gates (`raw-memory` 905 files, `GrowIdIndex`, `stack-bounds`, `frames16` 0 violations, `inert16` 0 violations).
 - **Offline unit tests**: 72 / 72 Python tests + 11,130 C++ note-selection planning/mask cases passed.
-- **Live Cubase Pro 16.0.5.174 acceptance (`8616039c55412bf4`)**: Passed all 5 suites end-to-end (real Key Editor note selection across all 7 modes + Strum binding, 9-field Transpose range shifting & guard, Length `legato_mode`, Scale Assistant all 7 writable controls + Chord Track sync + derived `active`, two-edge Strum regression) with zero unintended note mutations and `history_unchanged=true`.
+- **Cubase Pro 16.0.5.174 live results** (`8616039c55412bf4`). The five suites covered all seven Key Editor selection modes and Strum selection readback, Transpose range changes, Length preferences, Scale Assistant with chord events, and a dual-edge Strum preview. All seven selection modes reported `history_unchanged=true`. The five pitches and note count were unchanged at the inspector checkpoints. The preview did not commit timing changes.
 
 ## [1.0.0] - 2027-01-02
 

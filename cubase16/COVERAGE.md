@@ -1,6 +1,24 @@
-# Cubase 16 MCP 1.0.0 可以做什么？
+# Cubase 16 MCP 可以做什么？
 
-[中文安装](QUICKSTART.zh-CN.md) · [English guide](QUICKSTART.md) · [实测清单与评分下载](https://github.com/XDSK-Phase/cubase-mcp/releases/tag/cubase16-v1.0.0)
+[中文安装](QUICKSTART.zh-CN.md) · [English guide](QUICKSTART.md) · [1.0.0 实测清单与评分下载](https://github.com/XDSK-Phase/cubase-mcp/releases/tag/cubase16-v1.0.0)
+
+## 1.1.0 新增实测
+
+**Windows x64 · Cubase Pro 16.0.5.174 · Python 客户端 1.1.0 · 原生桥 `8616039c55412bf4`** · [发行说明](https://github.com/XDSK-Phase/cubase-mcp/releases/tag/cubase16-v1.1.0)
+
+本版在同一份五音测试工程中完成了五组专项验证。下方保留 1.0.0 的覆盖数据和盲测分数，新增验证单独列出。
+
+| 操作 | 在 Cubase 里验证的结果 |
+| --- | --- |
+| `project_select` | 已打开的钢琴卷帘窗中，替换、追加、减选、切换、反选、全选和清空均返回预期选区。清空后仍有五颗音。再次用完整 ID 选中四颗音，Strum 检查器读到四颗。 |
+| `native_transpose_settings` | 读写九项设置，包括同时向上或向下移动音域上下限，检查倒置边界。 |
+| `native_length_settings` | 切换并恢复 `legato_mode`。`legato_sliding` 和 `overlap` 在这个设置入口只读。 |
+| `native_scale_settings` | 七个可写项、派生状态 `active` 及和弦轨联动。验证联动时工程中有和弦事件。 |
+| `strum` | 预演双端扫弦。此组没有提交音符时值变更。 |
+
+后三种设置和扫弦均使用 `midi_transform_notes`。在移调、长度和音阶助手的检查点，五颗音的数量和音高保持不变。测试中七种选音操作均回报 `history_unchanged=true`。
+
+## 1.0.0 历史覆盖数据
 
 **原表 356 项，累计 348 项实测通过（97.8%）。** 334 项首次由独立会话完成，14 项由维护者在真实工程补测。剩余 2 项需要人动界面，6 项未触发条件。表外另列 26 项能力，部分是原操作的新用法，不重复计入原表。
 
